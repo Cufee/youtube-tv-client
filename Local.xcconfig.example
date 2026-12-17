@@ -1,0 +1,11 @@
+// Copy to Local.xcconfig for device builds. Never put credentials here.
+// DEVELOPMENT_TEAM = YOURTEAMID
+// TV_BUNDLE_ID = org.example.myapp.tv
+// MAC_BUNDLE_ID = org.example.myapp.mac
+
+// Optional: use a stable signing identity on Mac for Keychain access across builds.
+// CODE_SIGN_STYLE[sdk=macosx*] = Manual
+// CODE_SIGN_IDENTITY[sdk=macosx*] = Apple Development
+
+// Optional macOS launcher integration. This shares viewing data with that folder.
+// LAUNCHER_FEED_PATH = ~/Library/Application Support/ExampleLauncher/TopShelf

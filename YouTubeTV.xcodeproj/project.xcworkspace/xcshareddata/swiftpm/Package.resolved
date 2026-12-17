@@ -1,0 +1,33 @@
+{
+  "originHash" : "187c7ab567bb20e066930955ec5c3ce74701963450b0257686cff59674d233d0",
+  "pins" : [
+    {
+      "identity" : "mpvkit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/mpvkit/MPVKit",
+      "state" : {
+        "revision" : "98c3453e252922e3136422da3fbb2e341ed9edc8",
+        "version" : "1.1.0-n9.0.2"
+      }
+    },
+    {
+      "identity" : "tv-kit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/Cufee/tv-kit.git",
+      "state" : {
+        "revision" : "1194f41bf12d5495941ee32ead4b05cc46344875",
+        "version" : "0.3.25"
+      }
+    },
+    {
+      "identity" : "youtube-tv-apple",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/Cufee/youtube-tv-apple.git",
+      "state" : {
+        "revision" : "90444f1a2b2605228bbcfb8702e031e720543cf8",
+        "version" : "0.3.1"
+      }
+    }
+  ],
+  "version" : 3
+}

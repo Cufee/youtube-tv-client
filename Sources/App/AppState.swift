@@ -1,0 +1,2264 @@
+import Foundation
+import SwiftUI
+import class TVPlayerKit.PlayerUIModel
+import YouTubeTVKit
+
+extension ProcessInfo {
+    static let isTestRun = processInfo.arguments.contains("--fixture-url") || processInfo.environment["XCTestConfigurationFilePath"] != nil
+
+    static func fixtureURL(in args: [String]) -> URL? {
+        guard let index = args.firstIndex(of: "--fixture-url"), args.indices.contains(index + 1),
+              let url = URL(string: args[index + 1]), url.scheme == "http",
+              ["127.0.0.1", "localhost", "[::1]"].contains(url.host),
+              url.user == nil, url.password == nil else { return nil }
+        return url
+    }
+}
+
+enum StillWatchingLimit: Int, CaseIterable {
+    case two = 2, three = 3, five = 5, never = 0
+
+    var title: String { self == .never ? "Never" : "\(rawValue) videos" }
+}
+
+extension UserDefaults {
+    /// Where the app keeps its settings. Everything the app saves in defaults goes through here.
+    ///
+    /// A launch against the fixture server (`--fixture-url`) gets a store of its own, so a test
+    /// run never reads or changes the viewer's settings. On a Mac those are the real user's:
+    /// redirecting the home folder does not redirect defaults.
+    ///
+    /// `UserDefaults` is thread-safe, which the compiler cannot see.
+    public nonisolated(unsafe) static let app: UserDefaults = {
+        let name = fixtureSuiteName(isTestRun: ProcessInfo.isTestRun, bundleID: Bundle.main.bundleIdentifier)
+        return name.flatMap(UserDefaults.init(suiteName:)) ?? .standard
+    }()
+
+    /// The fixture store's name, for a launch that uses one.
+    static func fixtureSuiteName(isTestRun: Bool, bundleID: String?) -> String? {
+        guard isTestRun, let bundleID else { return nil }
+        return bundleID + ".fixture"
+    }
+}
+
+/// Isolated catalog state for Search so typing doesn't invalidate Home or Library views.
+@MainActor
+@Observable
+public final class SearchCatalog {
+    public var query: String = ""
+    public var results: ShelfLoadState<YouTubeVideo> = .empty(reason: "Search YouTube videos or channels.")
+    public var channels: [YouTubeChannel] = []
+    public var continuationToken: String?
+    public var isLoadingMore: Bool = false
+    /// What the system's keyboard offers under the field for the query so far.
+    public var suggestions: [String] = []
+    private var searchTask: Task<Void, Never>?
+    /// Bumped by each search, so a next page asked for under an earlier query is dropped.
+    private var generation = 0
+    private var suggestionTask: Task<Void, Never>?
+    /// The query `suggestions` are for, or are being asked for.
+    private var suggestedQuery = ""
+
+    /// Asks for suggestions once the query has stood for a moment. The ones for the query before
+    /// go at once: while a slow answer was awaited they stayed, and could be chosen, under
+    /// results that were already for the new query. An answer for a query that has since changed
+    /// is dropped.
+    public func suggest(using browseClient: PublicYouTubeBrowseClient) {
+        suggestionTask?.cancel()
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if q != suggestedQuery {
+            suggestedQuery = q
+            suggestions = []
+        }
+        guard !q.isEmpty else { return }
+        suggestionTask = Task {
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
+            let found = await browseClient.searchSuggestions(for: q)
+            guard !Task.isCancelled, query.trimmingCharacters(in: .whitespacesAndNewlines) == q else { return }
+            suggestions = found
+        }
+    }
+
+    public func search(using browseClient: PublicYouTubeBrowseClient) {
+        searchTask?.cancel()
+        generation += 1
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else {
+            channels = []
+            continuationToken = nil
+            isLoadingMore = false
+            results = .empty(reason: "Search YouTube videos or channels.")
+            return
+        }
+        continuationToken = nil
+        isLoadingMore = false
+        results = .pending
+        searchTask = Task {
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            do {
+                let res = try await browseClient.search(query: q)
+                guard !Task.isCancelled else { return }
+                channels = res.channels
+                continuationToken = res.continuationToken
+                if res.videos.isEmpty && res.channels.isEmpty {
+                    results = .empty(reason: "No videos or channels matched “\(q)”.")
+                } else if res.videos.isEmpty {
+                    results = .empty(reason: "No videos matched “\(q)”.")
+                } else {
+                    results = .loaded(res.videos)
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                channels = []
+                continuationToken = nil
+                results = .failed(message: error.localizedDescription, retryCount: 1)
+            }
+        }
+    }
+
+    /// Adds the next page of results. The page is dropped when another search started while it
+    /// was on its way: it belonged to the earlier query. A page that adds nothing `visible` lets
+    /// focus rest on the same last card, which asks no more, so the next one is fetched at once
+    /// (up to three).
+    public func loadMore(
+        using browseClient: PublicYouTubeBrowseClient,
+        visible: ([YouTubeVideo]) -> [YouTubeVideo] = { $0 }
+    ) async {
+        guard !isLoadingMore, continuationToken != nil else { return }
+        let started = generation
+        isLoadingMore = true
+        defer { if generation == started { isLoadingMore = false } }
+        for _ in 0..<3 {
+            guard let token = continuationToken else { return }
+            do {
+                let page = try await browseClient.fetchContinuation(endpoint: "search", token: token)
+                guard generation == started else { return }
+                continuationToken = page.continuationToken
+                var existing = results.items
+                var seen = Set(existing.map(\.id))
+                let added = page.videos.filter { seen.insert($0.id).inserted }
+                existing += added
+                if !existing.isEmpty {
+                    results = .loaded(existing)
+                }
+                if !visible(added).isEmpty { return }
+            } catch {
+                // Keep existing results; focus on the last row asks again.
+                return
+            }
+        }
+    }
+}
+
+/// The signed-in account's recommendation feed, as the Home page shows it.
+public struct RecommendationFeed: Equatable, Sendable {
+    public let page: YouTubeTVPage
+
+    public init(page: YouTubeTVPage) {
+        self.page = page
+    }
+}
+
+/// Top-level app coordinator owning accounts, shelves, playback, Lounge pairing, and preferences.
+@MainActor
+@Observable
+public final class AppState {
+    public let publicBrowseClient: PublicYouTubeBrowseClient
+    /// YouTube sign-in and everything the app reads or changes for an account. The app has no
+    /// other way to reach YouTube with an account.
+    public var youTubeTV: any YouTubeTVClient
+    public let resolver: HTTPStreamResolver
+    public let streamResolver: CompositeStreamResolver
+    public let sponsorBlockClient: SponsorBlockClient
+    public let progressEngine: WatchProgressEngine
+    public let loungeReceiver: LoungeReceiver
+    public var playbackEngine: PlaybackEngine
+    private let nativePlaybackEngine: PlaybackEngine
+    private var alternatePlaybackEngine: PlaybackEngine?
+    public let searchCatalog = SearchCatalog()
+
+    // Account & Configuration
+    public private(set) var activeAccount: YouTubeTVAccount?
+    public private(set) var savedAccounts: [YouTubeTVAccount] = []
+    public var resolverURLString: String = ""
+    public var homeDestination: HomeDestination = .defaultHome
+
+    // Viewing preferences (persisted in UserDefaults)
+    public private(set) var autoplayQueue = false
+    public private(set) var allowHDR: Bool
+    private(set) var stillWatchingLimit: StillWatchingLimit = .three
+    public var hideShorts: Bool = false
+    public var hideLiveContent: Bool = false
+    public var sponsorBlockEnabled: Bool = true
+    public var sponsorBlockCategories: Set<SponsorBlockCategory> = SponsorBlockCategory.defaultEnabled
+
+    // Home Public Browse Shelves (always available, signed out or signed in)
+    public var selectedHomeCategory: YouTubeBrowseCategory? = nil
+    public var browseShelves: [YouTubeBrowseCategory: ShelfLoadState<YouTubeVideo>] = Dictionary(
+        uniqueKeysWithValues: YouTubeBrowseCategory.allCases.map { ($0, .pending) }
+    )
+    public var featuredChannels: [YouTubeChannel] = []
+
+    // Personal Account Shelves (optional — populated when signed in)
+    public var continueWatching: [WatchProgressRecord] = []
+    public var subscriptionsShelf: ShelfLoadState<YouTubeVideo> = .pending
+    /// The signed-in account's recommendation feed, in the rows YouTube gives it.
+    public private(set) var homeRecommendations: ShelfLoadState<RecommendationFeed> =
+        .empty(reason: "Sign in to see videos recommended for you.")
+    public private(set) var isLoadingMoreRecommendations = false
+    /// True once the next recommendation page has failed for good: YouTube rejected it, or the
+    /// network stayed down through every automatic retry. Only Try Again asks for it then.
+    public private(set) var recommendationPagingStopped = false
+    /// Failed attempts in a row at the next recommendation page, and the retry scheduled after
+    /// the last one. A viewer on the last row has no focus move left that would ask again.
+    private var recommendationPageFailures = 0
+    private var recommendationPageRetry: Task<Void, Never>?
+    /// Automatic retries of a page that failed on the network or a server error: after 1, 2, 4,
+    /// 8, 10 and 10 s, so about 35 s of outage, then Home offers Try Again.
+    static let recommendationPageAutomaticRetries = 6
+    public var likedVideosShelf: ShelfLoadState<YouTubeVideo> = .pending
+    /// Keep the page cursor and its account list independent of plays saved during a request.
+    @ObservationIgnored private var accountHistory: [YouTubeVideo] = []
+    public var watchHistory: ShelfLoadState<YouTubeVideo> = .pending
+    /// Loads the next part of `watchHistory`. Nil when all of it is loaded.
+    public private(set) var watchHistoryContinuation: YouTubeTVContinuation?
+    /// Counts the lists `watchHistory` has held: each refresh that brings one starts the next, as
+    /// does clearing it. A request for more belongs to the list it was made for.
+    public private(set) var watchHistoryList = 0
+    /// The continuations the current list has already been loaded from. YouTube handing one back
+    /// later ends the list rather than loading the same part again.
+    @ObservationIgnored private var watchHistoryFollowed: Set<YouTubeTVContinuation> = []
+    /// The list a request for more is running for. One for a list since replaced neither adds to
+    /// the new list nor keeps it from asking for its own next part.
+    private var watchHistoryListLoadingMore: Int?
+    private var watchHistoryGeneration = 0
+    @ObservationIgnored private var watchHistoryRefresh: (generation: Int, task: Task<Void, Never>)?
+    /// True while the account is being changed and the new one is not yet published.
+    private(set) var isChangingAccount = false
+    @ObservationIgnored private var isCompletingSignIn = false
+    @ObservationIgnored private var watchHistoryAskedDuringAccountChange = false
+    public var playlistsShelf: ShelfLoadState<YouTubePlaylist> = .pending
+    public var customHomePlaylistShelf: ShelfLoadState<YouTubeVideo> = .pending
+    public var subscribedChannels: [YouTubeChannel] = []
+    /// The progress each card shows: the newer of the place saved on this device and the place
+    /// YouTube has for the account.
+    public var progressByVideoID: [String: WatchProgressRecord] = [:]
+    /// Every place saved on this device for the viewer, finished videos included.
+    @ObservationIgnored private var savedPlaces: [WatchProgressRecord] = []
+    /// The place YouTube has for the active account in each video its pages have shown, this run
+    /// and the ones before it: they are kept on the device with the places saved here.
+    private var accountPlaces = AccountPlaces()
+    /// The player is seeking and has not yet said where it landed.
+    private var isAwaitingSeekLanding = false
+    /// What the account's last video came to at YouTube's watch history, for Settings.
+    public private(set) var watchHistoryReportStatus: WatchHistoryReportStatus = .nothingPlayedYet
+    /// Counts the accounts in use: each sign-in, switch and sign-out starts the next. What was
+    /// asked of YouTube under one is not shown or resumed from under another, also when the same
+    /// account signs in again.
+    private var accountGeneration = 0
+    @ObservationIgnored private var watchHistorySink: YouTubeWatchHistorySink?
+
+    /// A page asked of YouTube: under which account, and when.
+    private struct PageRequest {
+        let accountGeneration: Int
+        let at: Date
+    }
+
+    private func pageRequest() -> PageRequest {
+        PageRequest(accountGeneration: accountGeneration, at: Date())
+    }
+
+    // Active Playback Presentation
+    public var activeVideo: YouTubeVideo?
+    /// A phone can control playback before the player appears.
+    @ObservationIgnored weak var playerControls: PlayerUIModel?
+    public var activeQueue: [YouTubeVideo] = []
+    public var activeStream: ResolvedStream?
+    /// The Quality menu's choice for a video played one file at a time; nil is Auto.
+    public var chosenQualityLabel: String?
+    public var activeSponsorSegments: [SponsorBlockSegment] = []
+    public var playerSnapshot = PlaybackSnapshot()
+    public var playerError: String?
+    public var isResolvingPlayback = false
+
+    // Lounge Remote Pairing (strictly separate from account sign-in)
+    public var loungeState: LoungeConnectionState = .disconnected
+    public var loungePairingCode: String?
+    public var loungeConnectedRemotes: [String] = []
+
+    // Diagnostics (visible only in Settings › Diagnostics)
+    public var coldStartMs: Int?
+    public var lastResolveMs: Int?
+    public var lastFirstFrameMs: Int?
+    public var recordedRemoteEvents: [RecordedRemoteEvent] = []
+    public var traceFilePath: String = ""
+
+    /// Counts requests to show Home, made by links opened from outside the app (see `open`).
+    public private(set) var homeRequests = 0
+    /// The video a link is playing, until any other playback starts.
+    public private(set) var linkedVideoID: String?
+    /// A link that arrived before the app knew its account and servers; `bootstrap` plays it.
+    private var pendingLink: WatchLink?
+    private var isConfigured = false
+    private var launchWork: Task<Void, Never>?
+
+    private let appLaunchAt = Date()
+    private var didRecordFirstPaint = false
+    private let defaults: UserDefaults
+    private var loadGeneration = 0
+    private let loungeProgressTickInterval: TimeInterval
+    private var notedPlayerFailureVideoID: String?
+    private var activePlaybackCPN: String = LoungeWire.makeCPN()
+    /// The start whose next video was warmed, so a later first frame of that start (a quality
+    /// change reloads the player) does not warm it again.
+    @ObservationIgnored private var preparedNextForCPN: String?
+    private var loungeListID: String?
+    private var lastPublishedLoungeVideoID: String?
+    private var lastPublishedLoungePhase: LoungePlaybackState?
+    private var lastLoungeTickBroadcastAt: Date = .distantPast
+    private var pendingLoungeSeekSeconds: Double?
+    private var pauseAfterResolution = false
+    private var loungeCallbacksConfigured = false
+    private var pairingGeneration = 0
+    private var skippedSponsorSegmentIDs: Set<String> = []
+
+    public init(
+        defaults: UserDefaults = .app,
+        playbackEngine: PlaybackEngine? = nil,
+        loungeReceiver: LoungeReceiver? = nil,
+        publicBrowseClient: PublicYouTubeBrowseClient? = nil,
+        sponsorBlockClient: SponsorBlockClient? = nil,
+        loungeProgressTickInterval: TimeInterval = 10.0,
+        youTubeTV: (any YouTubeTVClient)? = nil,
+        streamResolver: CompositeStreamResolver? = nil
+    ) {
+        self.defaults = defaults
+        let args = ProcessInfo.processInfo.arguments
+        // A malformed fixture argument must never fall back to a real service.
+        let fixture = ProcessInfo.isTestRun ? (ProcessInfo.fixtureURL(in: args) ?? URL(string: "http://127.0.0.1:1")!) : nil
+        self.publicBrowseClient = publicBrowseClient ?? PublicYouTubeBrowseClient(baseURL: fixture ?? PublicYouTubeBrowseClient.defaultBaseURL)
+        let client: any YouTubeTVClient
+        if let youTubeTV {
+            client = youTubeTV
+        } else if let fixture {
+            let account = args.firstIndex(of: "--auto-account").flatMap { args.indices.contains($0 + 1) ? args[$0 + 1] : nil }
+            client = FixtureYouTubeTVClient(baseURL: fixture, signedInAs: account)
+        } else {
+            client = YouTubeTV.client(YouTubeTVConfiguration())
+        }
+        let youTubeTVResolver = YouTubeTVStreamResolver(client: client)
+        let fallback = HTTPStreamResolver()
+        self.youTubeTV = client
+        self.resolver = fallback
+        self.streamResolver = streamResolver ?? CompositeStreamResolver(primary: youTubeTVResolver, fallback: fallback)
+        self.sponsorBlockClient = sponsorBlockClient ?? SponsorBlockClient(baseURL: fixture ?? SponsorBlockClient.defaultBaseURL)
+        self.progressEngine = WatchProgressEngine()
+        // The fixture server stands in for YouTube. A run against it never reads or replaces the
+        // pairing this device keeps in the Keychain.
+        self.loungeReceiver = loungeReceiver
+            ?? LoungeReceiver(baseURL: fixture?.appendingPathComponent("api/lounge") ?? LoungeWire.baseURL,
+                              credentialStore: ProcessInfo.isTestRun ? InMemoryLoungeStore() : KeychainLoungeStore())
+        let native = playbackEngine ?? AVPlayerPlaybackEngine()
+        self.nativePlaybackEngine = native
+        self.playbackEngine = native
+        self.loungeProgressTickInterval = loungeProgressTickInterval
+
+        // Load saved non-secret preferences
+        if let rawHome = defaults.data(forKey: "home_destination"),
+           let decoded = try? JSONDecoder().decode(HomeDestination.self, from: rawHome) {
+            self.homeDestination = decoded
+        }
+        if let saved = defaults.string(forKey: "stream_resolver_url"), HTTPStreamResolver.serverURL(saved) != nil {
+            self.resolverURLString = saved
+        }
+        self.autoplayQueue = defaults.bool(forKey: "autoplay_queue")
+        #if os(tvOS)
+        defaults.register(defaults: ["allow_hdr": true])
+        #endif
+        self.allowHDR = defaults.bool(forKey: "allow_hdr")
+        if let saved = defaults.object(forKey: "still_watching_after") as? Int {
+            stillWatchingLimit = StillWatchingLimit(rawValue: saved) ?? .three
+        }
+        self.hideShorts = defaults.bool(forKey: "filter_hide_shorts")
+        self.hideLiveContent = defaults.bool(forKey: "filter_hide_live")
+        if defaults.object(forKey: "sponsorblock_enabled") != nil {
+            self.sponsorBlockEnabled = defaults.bool(forKey: "sponsorblock_enabled")
+        } else {
+            self.sponsorBlockEnabled = true
+        }
+        if let rawCats = defaults.array(forKey: "sponsorblock_categories") as? [String] {
+            self.sponsorBlockCategories = Set(rawCats.compactMap(SponsorBlockCategory.init(rawValue:)))
+        } else {
+            self.sponsorBlockCategories = SponsorBlockCategory.defaultEnabled
+        }
+
+        configurePlaybackCallbacks()
+    }
+
+    private func configurePlaybackCallbacks() {
+        playbackEngine.onSnapshotChange = { [weak self] snap in
+            self?.handlePlaybackSnapshot(snap)
+        }
+        playbackEngine.onFirstFrame = { [weak self] ms in
+            self?.handleFirstFrame(ms: ms)
+        }
+        playbackEngine.onDidSeek = { [weak self] seconds in
+            self?.handlePlaybackDidSeek(seconds: seconds)
+        }
+    }
+
+    /// Loads everything the app needs at launch, once. The window's task asks for it, and
+    /// SwiftUI can start that task twice and cancel the first (it does on the Mac when a link
+    /// launches the app), so the work is not that task's to cancel.
+    public func bootstrap() async {
+        if launchWork == nil { launchWork = Task { await loadAtLaunch() } }
+        await launchWork?.value
+    }
+
+    private func loadAtLaunch() async {
+        traceFilePath = await DiagnosticsTrace.shared.tracePath()
+
+        let args = ProcessInfo.processInfo.arguments
+        let fixtureBase = ProcessInfo.fixtureURL(in: args)
+
+        // Guard: unit test host must never silently touch saved live accounts or remote servers.
+        if ProcessInfo.isTestRun && fixtureBase == nil {
+            for cat in YouTubeBrowseCategory.allCases {
+                browseShelves[cat] = .empty(reason: "Unit test host isolated.")
+            }
+            subscriptionsShelf = .empty(reason: "Unit test host isolated.")
+            likedVideosShelf = .empty(reason: "Unit test host isolated.")
+            playlistsShelf = .empty(reason: "Unit test host isolated.")
+            return
+        }
+
+        // Launch arguments for deterministic UI tests & fixture QA
+        if let fixtureBase {
+            await configureForFixtureServer(baseURL: fixtureBase, args: args)
+        } else {
+            await loadSavedConfiguration()
+        }
+
+        // A link that launched the app plays now that the account and servers are known.
+        isConfigured = true
+        if let link = pendingLink {
+            pendingLink = nil
+            Task { await play(link) }
+        }
+
+        // Launch argument for QA against YouTube itself: `--play <video id>` starts that video.
+        if let playIdx = args.firstIndex(of: "--play"), args.indices.contains(playIdx + 1) {
+            let videoID = args[playIdx + 1]
+            startPlayback(video: YouTubeVideo(id: videoID, title: videoID, channelTitle: ""))
+        }
+
+        await refreshAllShelves()
+        AVPlayerPlaybackEngine.prepareAudioSession()
+
+        if !didRecordFirstPaint {
+            didRecordFirstPaint = true
+            let ms = max(1, Int(Date().timeIntervalSince(appLaunchAt) * 1000))
+            coldStartMs = ms
+            await DiagnosticsTrace.shared.recordColdStart(ms: ms)
+        }
+    }
+
+    /// Has the progress engine report what the account watches to its YouTube watch history,
+    /// through the client in use. A signed-out viewer's watching is reported to nobody.
+    private func reportWatchesToYouTube() async {
+        let engine = progressEngine
+        let sink = YouTubeWatchHistorySink(
+            youTube: WatchHistoryYouTube(youTubeTV),
+            accountID: activeAccount?.id,
+            onReported: { await engine.markReported($0, at: $1) },
+            onStatus: { [weak self] status, accountID in await self?.noteWatchHistoryReport(status, accountID: accountID) }
+        )
+        watchHistorySink = sink
+        await progressEngine.setRemoteSink(sink)
+    }
+
+    /// The app is in front again: a report made as it left may not have gone out.
+    public func appBecameActive() {
+        Task { await watchHistorySink?.retry() }
+    }
+
+    private func noteWatchHistoryReport(_ status: WatchHistoryReportStatus, accountID: String) {
+        // A report of the account before this one says nothing about this one.
+        guard activeAccount?.id == accountID else { return }
+        let changed = watchHistoryReportStatus != status
+        watchHistoryReportStatus = status
+        if changed && status == .failed {
+            Task { await DiagnosticsTrace.shared.addNote("watch history report failed") }
+        }
+        // A place YouTube took counts as the account's from here on, when weighed against the
+        // places YouTube's pages carry.
+        if status == .reported { Task { await refreshSavedPlaces() } }
+    }
+
+    private func refreshSavedPlaces() async {
+        let generation = accountGeneration
+        let viewer = activeAccount?.id
+        let saved = await progressEngine.savedPlaces(accountID: viewer ?? "guest")
+        guard generation == accountGeneration, viewer == activeAccount?.id, !isChangingAccount else { return }
+        showPlaces(saved: saved)
+    }
+
+    /// One line for Settings, under the account: whether what plays here reaches the account's
+    /// YouTube watch history, as far as the last video showed.
+    public var watchHistoryReportLine: String {
+        guard activeAccount != nil else { return "Watch history: off (signed out)" }
+        switch watchHistoryReportStatus {
+        case .nothingPlayedYet: return "Watch history: on, nothing played yet"
+        case .reported: return "Watch history: reported"
+        case .noTracking: return "Watch history: YouTube gave no tracking for the last video"
+        case .failed: return "Watch history: the last report failed"
+        }
+    }
+
+    /// Reads the accounts the library holds. The library is the only place the app keeps them.
+    private func loadAccounts() async {
+        let generation = accountGeneration
+        let active = try? await youTubeTV.activeAccount()
+        let saved = (try? await youTubeTV.accounts()) ?? []
+        guard generation == accountGeneration else { return }
+        activeAccount = active
+        savedAccounts = saved
+        await watchHistorySink?.accountChanged(to: activeAccount?.id)
+        await loadAccountPlaces()
+    }
+
+    /// Reads the places YouTube's pages showed the account in earlier runs. A page that came
+    /// while they were read is weighed against them, not they against it.
+    private func loadAccountPlaces() async {
+        guard let accountID = activeAccount?.id else { return }
+        let generation = accountGeneration
+        var places = await progressEngine.accountPlaces(accountID: accountID)
+        guard generation == accountGeneration, activeAccount?.id == accountID else { return }
+        places.note(accountPlaces)
+        accountPlaces = places
+        showPlaces()
+    }
+
+    private func loadSavedConfiguration() async {
+        if let url = URL(string: resolverURLString), !resolverURLString.isEmpty {
+            await resolver.updateBaseURL(url)
+        }
+        await loadAccounts()
+        await reportWatchesToYouTube()
+        await ensureLoungeCallbacksWired()
+        let generation = pairingGeneration
+        if await loungeReceiver.hasSavedIdentity() {
+            Task { [weak self] in
+                guard let self, self.pairingGeneration == generation else { return }
+                try? await self.startLoungeListening()
+            }
+        }
+    }
+
+    private func configureForFixtureServer(baseURL: URL, args: [String]) async {
+        await ensureLoungeCallbacksWired()
+        await resolver.updateBaseURL(baseURL)
+        await streamResolver.setUseFallbackOnly(true)
+        resolverURLString = baseURL.absoluteString
+        await reportWatchesToYouTube()
+
+        await loadAccounts()
+
+        if args.contains("--reset-progress") {
+            await progressEngine.clearAccountProgress(accountID: "guest")
+            await progressEngine.clearAccountProgress(accountID: "acct_a")
+            await progressEngine.clearAccountProgress(accountID: "acct_b")
+            accountPlaces = AccountPlaces()
+            setHideShorts(false)
+            setHideLiveContent(false)
+        }
+
+        if let homeIdx = args.firstIndex(of: "--home-playlist"), homeIdx + 1 < args.count {
+            let plID = args[homeIdx + 1]
+            setHomeDestination(.playlist(id: plID, title: "Weekend Queue"))
+        } else if args.contains("--home-library") {
+            setHomeDestination(.library)
+        } else if args.contains("--home-default") {
+            setHomeDestination(.defaultHome)
+        }
+    }
+
+    // MARK: - Configuration Updates
+
+    @discardableResult public func saveResolverURL(_ raw: String) async -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let address = HTTPStreamResolver.serverURL(trimmed)
+        guard trimmed.isEmpty || address != nil else { return false }
+        resolverURLString = trimmed
+        defaults.set(trimmed, forKey: "stream_resolver_url")
+        await resolver.updateBaseURL(address)
+        return true
+    }
+
+    public func setHomeDestination(_ destination: HomeDestination) {
+        if isChangingAccount, case .playlist = destination { return }
+        if homeDestination != destination { invalidateHomePlaylist() }
+        homeDestination = destination
+        if let data = try? JSONEncoder().encode(destination) {
+            defaults.set(data, forKey: "home_destination")
+        }
+        let generation = accountGeneration
+        Task {
+            guard generation == accountGeneration, homeDestination == destination else { return }
+            await DiagnosticsTrace.shared.recordAccountState(
+                signedIn: activeAccount != nil,
+                homeDestination: destination.displayTitle
+            )
+            if generation == accountGeneration, case .playlist(let id, _) = destination {
+                await loadCustomHomePlaylist(id: id)
+            }
+        }
+    }
+
+    // MARK: - Content Filters (Hide Shorts / Hide Live) & SponsorBlock Preferences
+
+    public func setHideShorts(_ hide: Bool) {
+        hideShorts = hide
+        defaults.set(hide, forKey: "filter_hide_shorts")
+    }
+
+    public func setHideLiveContent(_ hide: Bool) {
+        hideLiveContent = hide
+        defaults.set(hide, forKey: "filter_hide_live")
+        if hide, selectedHomeCategory == .live {
+            selectedHomeCategory = nil
+        }
+    }
+
+    public func setAutoplayQueue(_ enabled: Bool) {
+        autoplayQueue = enabled
+        defaults.set(enabled, forKey: "autoplay_queue")
+    }
+
+    public func setAllowHDR(_ enabled: Bool) {
+        allowHDR = enabled
+        defaults.set(enabled, forKey: "allow_hdr")
+    }
+
+    func setStillWatchingLimit(_ limit: StillWatchingLimit) {
+        stillWatchingLimit = limit
+        defaults.set(limit.rawValue, forKey: "still_watching_after")
+    }
+
+    public func setSponsorBlockEnabled(_ enabled: Bool) {
+        sponsorBlockEnabled = enabled
+        defaults.set(enabled, forKey: "sponsorblock_enabled")
+        if !enabled {
+            if playerControls?.undoSkipTitle != nil { playerControls?.sourceChanged() }
+        }
+    }
+
+    public func setSponsorBlockCategory(_ category: SponsorBlockCategory, enabled: Bool) {
+        if enabled {
+            sponsorBlockCategories.insert(category)
+        } else {
+            sponsorBlockCategories.remove(category)
+        }
+        defaults.set(sponsorBlockCategories.map(\.rawValue).sorted(), forKey: "sponsorblock_categories")
+    }
+
+    public var visibleHomeCategories: [YouTubeBrowseCategory] {
+        YouTubeBrowseCategory.allCases.filter { !(hideLiveContent && $0 == .live) }
+    }
+
+    public func filterVideos(_ videos: [YouTubeVideo]) -> [YouTubeVideo] {
+        guard hideShorts || hideLiveContent else { return videos }
+        return videos.filter { video in
+            if hideShorts && video.matchesShortFilter { return false }
+            if hideLiveContent && video.isLive { return false }
+            return true
+        }
+    }
+
+    public func filterShelf(_ state: ShelfLoadState<YouTubeVideo>) -> ShelfLoadState<YouTubeVideo> {
+        guard case .loaded(let items) = state else { return state }
+        let filtered = filterVideos(items)
+        if filtered.isEmpty && !items.isEmpty {
+            return .empty(reason: "Filtered out by Hide Shorts / Hide Live settings.")
+        }
+        return .loaded(filtered)
+    }
+
+    /// The recommendation feed as one deduplicated grid, respecting the viewer's filters.
+    public var recommendedVideos: [YouTubeVideo] {
+        guard case .loaded(let feeds) = homeRecommendations, let page = feeds.first?.page else { return [] }
+        var seen = Set<String>()
+        return filterVideos(page.videos.map(YouTubeTVMapping.video)).filter { seen.insert($0.id).inserted }
+    }
+
+    public var hasMoreRecommendations: Bool {
+        guard case .loaded(let feeds) = homeRecommendations else { return false }
+        return feeds.first?.page.continuation != nil
+    }
+
+    /// Blended, deduplicated YouTube Home feed across visible categories, respecting Hide Shorts / Hide Live.
+    public var homeFeedVideos: [YouTubeVideo] {
+        if let selected = selectedHomeCategory {
+            return filterVideos(browseShelves[selected]?.items ?? [])
+        }
+        let buckets = visibleHomeCategories.map { filterVideos(browseShelves[$0]?.items ?? []) }
+        let maxCount = buckets.map(\.count).max() ?? 0
+        var out: [YouTubeVideo] = []
+        var seen = Set<String>()
+        for i in 0..<maxCount {
+            for bucket in buckets where i < bucket.count {
+                let video = bucket[i]
+                if seen.insert(video.id).inserted {
+                    out.append(video)
+                }
+            }
+        }
+        return out
+    }
+
+    // MARK: - Account Sign-In & Switching
+
+    func requestSignInCode() async throws -> any YouTubeTVSignIn {
+        try await youTubeTV.beginSignIn()
+    }
+
+    func finishSignIn(challenge: any YouTubeTVSignIn) async throws -> YouTubeTVAccount {
+        guard !isCompletingSignIn, !isChangingAccount else { throw CancellationError() }
+        isCompletingSignIn = true
+        defer { isCompletingSignIn = false }
+        let account = try await youTubeTV.completeSignIn(challenge)
+        beginAccountChange()
+        clearAccountState()
+        await loadAccounts()
+        endAccountChange()
+        return account
+    }
+
+    public func switchAccount(to accountID: String) async {
+        guard let target = try? await youTubeTV.accounts().first(where: { $0.id == accountID }),
+              !isChangingAccount, !isCompletingSignIn else { return }
+        beginAccountChange()
+        do {
+            try await youTubeTV.selectAccount(target)
+        } catch {
+            endAccountChange()
+            await refreshWatchHistory()
+            return
+        }
+        clearAccountState()
+        await loadAccounts()
+        endAccountChange()
+        await refreshAllShelves()
+    }
+
+    @discardableResult
+    public func signOutActiveAccount() async -> Bool {
+        guard !isChangingAccount, !isCompletingSignIn, let account = activeAccount else { return false }
+        beginAccountChange()
+        do {
+            try await youTubeTV.signOut(account)
+        } catch {
+            endAccountChange()
+            await refreshWatchHistory()
+            return false
+        }
+        clearAccountState()
+        await progressEngine.clearAccountProgress(accountID: account.id)
+        await loadAccounts()
+        endAccountChange()
+        await refreshAllShelves()
+        return true
+    }
+
+    /// From here until `endAccountChange` the library may already answer for the next account
+    /// while `activeAccount` still names the last. The history listed goes at once, and a load
+    /// asked for meanwhile waits for the new account.
+    private func beginAccountChange() {
+        isChangingAccount = true
+        invalidateWatchHistory()
+    }
+
+    /// The new account is published: a history load asked for during the change starts now.
+    private func endAccountChange() {
+        isChangingAccount = false
+        guard watchHistoryAskedDuringAccountChange else { return }
+        watchHistoryAskedDuringAccountChange = false
+        Task { await refreshWatchHistory() }
+    }
+
+    /// Empties the history and ends the claim of any load or request for more on it.
+    private func invalidateWatchHistory() {
+        accountHistory = []
+        continueWatching = []
+        watchHistory = .pending
+        watchHistoryContinuation = nil
+        watchHistoryGeneration += 1
+        watchHistoryList += 1
+        watchHistoryFollowed = []
+    }
+
+    /// Only after a successful change, never when restoring the saved account at launch.
+    private func clearAccountState() {
+        accountGeneration += 1
+        loadGeneration += 1
+        if case .playlist = homeDestination {
+            setHomeDestination(.defaultHome)
+        } else {
+            invalidateHomePlaylist()
+        }
+        // An empty query cancels outstanding searches, suggestions and pagination.
+        searchCatalog.query = ""
+        searchCatalog.search(using: publicBrowseClient)
+        searchCatalog.suggest(using: publicBrowseClient)
+        if activeVideo != nil { exitPlayback() }
+        activeQueue = []
+        recordedRemoteEvents = []
+        #if os(macOS)
+        TopShelfPublisher.shared?.clearAccount()
+        #endif
+        progressByVideoID = [:]
+        savedPlaces = []
+        accountPlaces = AccountPlaces()
+        watchHistoryReportStatus = .nothingPlayedYet
+        subscribedChannels = []
+        subscriptionsShelf = .pending
+        likedVideosShelf = .pending
+        invalidateWatchHistory()
+        playlistsShelf = .pending
+        homeRecommendations = .empty(reason: "Sign in to see videos recommended for you.")
+        isLoadingMoreRecommendations = false
+        resetRecommendationPageRetry()
+    }
+
+    // MARK: - Shelf Loading (explicit per-shelf Tasks — immune to Swift Release tuple bug)
+
+    /// The channels of the public videos, in the order of `videos`, which lists each video once.
+    /// Any copy of a channel's videos in any topic's list (`shelves`) may carry its avatar: the
+    /// lists of some topics carry none, and the copy `videos` kept may be one of those.
+    nonisolated static func featuredChannels(
+        of videos: [YouTubeVideo],
+        avatarsFrom shelves: [[YouTubeVideo]],
+        limit: Int = 16
+    ) -> [YouTubeChannel] {
+        var avatars: [String: String] = [:]
+        for video in shelves.joined() {
+            if let avatar = video.channelAvatarURL, avatars[video.channelID] == nil { avatars[video.channelID] = avatar }
+        }
+        var seen = Set<String>()
+        var list: [YouTubeChannel] = []
+        for video in videos {
+            guard !video.channelID.isEmpty,
+                  !video.channelTitle.isEmpty,
+                  seen.insert(video.channelID).inserted
+            else { continue }
+            list.append(YouTubeChannel(id: video.channelID, title: video.channelTitle, avatarURL: avatars[video.channelID]))
+            if list.count >= limit { break }
+        }
+        return list
+    }
+
+    public var allBrowseVideos: [YouTubeVideo] {
+        var seen = Set<String>()
+        var result: [YouTubeVideo] = []
+        for cat in YouTubeBrowseCategory.allCases {
+            for video in browseShelves[cat]?.items ?? [] where seen.insert(video.id).inserted {
+                result.append(video)
+            }
+        }
+        return result
+    }
+
+    public func selectHomeCategory(_ category: YouTubeBrowseCategory?) {
+        selectedHomeCategory = category
+        if let category, case .failed = browseShelves[category] {
+            Task { await retryBrowseCategory(category) }
+        }
+    }
+
+    public func retryBrowseCategory(_ category: YouTubeBrowseCategory) async {
+        browseShelves[category] = .pending
+        let start = Date()
+        do {
+            let videos = try await publicBrowseClient.fetchCategoryVideos(category, forceRefresh: true)
+            browseShelves[category] = videos.isEmpty
+                ? .empty(reason: "No videos available in \(category.chipTitle) right now.")
+                : .loaded(videos)
+            prefetchThumbnails(for: videos)
+            rebuildFeaturedChannels()
+            await DiagnosticsTrace.shared.recordShelf(
+                name: "browse_\(category.rawValue)",
+                status: "ok",
+                itemCount: videos.count,
+                durationMs: Int(Date().timeIntervalSince(start) * 1000)
+            )
+        } catch {
+            browseShelves[category] = .failed(message: error.localizedDescription, retryCount: 1)
+            await DiagnosticsTrace.shared.recordShelf(
+                name: "browse_\(category.rawValue)",
+                status: "failed",
+                itemCount: 0,
+                error: error.localizedDescription,
+                durationMs: Int(Date().timeIntervalSince(start) * 1000)
+            )
+        }
+    }
+
+    private func rebuildFeaturedChannels() {
+        featuredChannels = Self.featuredChannels(
+            of: allBrowseVideos,
+            avatarsFrom: YouTubeBrowseCategory.allCases.map { browseShelves[$0]?.items ?? [] }
+        )
+    }
+
+    /// Reloads every shelf. `forceRefresh` also refetches the public topics, which are otherwise
+    /// served from a few minutes' cache.
+    public func refreshAllShelves(forceRefresh: Bool = false) async {
+        guard !isChangingAccount else { return }
+        loadGeneration += 1
+        let gen = loadGeneration
+        let asked = pageRequest()
+        resetRecommendationPageRetry()
+
+        await DiagnosticsTrace.shared.recordAccountState(
+            signedIn: activeAccount != nil,
+            homeDestination: homeDestination.displayTitle
+        )
+        guard gen == loadGeneration, !isChangingAccount else { return }
+
+        // 1. Home and Library need history even when the viewer never opens its tab.
+        let historyTask = Task { await self.refreshWatchHistory() }
+
+        // 2. Always launch public YouTube Home browse shelves via explicit named Tasks
+        //    (never `(Enum, Result)` tuples inside `withTaskGroup`, which miscompile under Swift Release `-O`).
+        for cat in YouTubeBrowseCategory.allCases {
+            if browseShelves[cat]?.items.isEmpty ?? true {
+                browseShelves[cat] = .pending
+            }
+        }
+        let newsTask = Task { try await self.publicBrowseClient.fetchCategoryVideos(.news, forceRefresh: forceRefresh) }
+        let musicTask = Task { try await self.publicBrowseClient.fetchCategoryVideos(.music, forceRefresh: forceRefresh) }
+        let gamingTask = Task { try await self.publicBrowseClient.fetchCategoryVideos(.gaming, forceRefresh: forceRefresh) }
+        let learningTask = Task { try await self.publicBrowseClient.fetchCategoryVideos(.learning, forceRefresh: forceRefresh) }
+        let sportsTask = Task { try await self.publicBrowseClient.fetchCategoryVideos(.sports, forceRefresh: forceRefresh) }
+        let liveTask = Task { try await self.publicBrowseClient.fetchCategoryVideos(.live, forceRefresh: forceRefresh) }
+
+        // 3. Launch personal account shelves when signed in
+        var subscriptionsTask: Task<YouTubeTVPage, Error>?
+        var playlistsTask: Task<YouTubeTVPage, Error>?
+        var likedTask: Task<YouTubeTVPage, Error>?
+        var channelsTask: Task<[YouTubeTVChannel], Error>?
+        var recommendationsTask: Task<YouTubeTVPage, Error>?
+
+        if activeAccount != nil {
+            subscriptionsShelf = .pending
+            likedVideosShelf = .pending
+            playlistsShelf = .pending
+            homeRecommendations = .pending
+            recommendationsTask = Task { try await self.youTubeTV.homeFeed() }
+            subscriptionsTask = Task { try await self.youTubeTV.subscriptions() }
+            playlistsTask = Task { try await self.youTubeTV.savedPlaylists() }
+            likedTask = Task { try await self.youTubeTV.likedVideos() }
+            channelsTask = Task { try await self.youTubeTV.subscribedChannels() }
+        } else {
+            subscribedChannels = []
+            subscriptionsShelf = .empty(reason: "Sign in with your TV code to see your subscriptions.")
+            likedVideosShelf = .empty(reason: "Sign in to browse your Liked Videos.")
+            playlistsShelf = .empty(reason: "Sign in to access your YouTube playlists.")
+            homeRecommendations = .empty(reason: "Sign in to see videos recommended for you.")
+        }
+
+        // The playlist Home opens is Home's whole page, so it loads alongside the rest.
+        var homePlaylistTask: Task<Void, Never>?
+        if case .playlist(let id, _) = homeDestination {
+            homePlaylistTask = Task {
+                guard gen == self.loadGeneration else { return }
+                await self.loadCustomHomePlaylist(id: id)
+            }
+        }
+
+        // Recommendations are the whole signed-in Home, so they are shown as soon as they
+        // arrive, not after the public topics, which only its fallback needs.
+        let recommendationsApplied = recommendationsTask.map { task in
+            Task { await self.applyRecommendations(task, generation: gen, asked: asked) }
+        }
+
+        // Apply each public browse shelf explicitly under its own category key
+        await applyBrowseTask(newsTask, category: .news, generation: gen)
+        await applyBrowseTask(musicTask, category: .music, generation: gen)
+        await applyBrowseTask(gamingTask, category: .gaming, generation: gen)
+        await applyBrowseTask(learningTask, category: .learning, generation: gen)
+        await applyBrowseTask(sportsTask, category: .sports, generation: gen)
+        await applyBrowseTask(liveTask, category: .live, generation: gen)
+        guard gen == loadGeneration else { return }
+        rebuildFeaturedChannels()
+
+        // Apply personal account shelves if signed in. Each shelf is shown as soon as its own
+        // data has arrived, so a slow feed never holds back the others.
+        if let subscriptionsTask, let playlistsTask, let likedTask, let channelsTask {
+            let plStart = Date()
+            do {
+                let playlists = try await playlistsTask.value.playlists.compactMap(YouTubeTVMapping.libraryPlaylist)
+                guard gen == loadGeneration else { return }
+                playlistsShelf = playlists.isEmpty
+                    ? .empty(reason: "No playlists found on this YouTube account.")
+                    : .loaded(playlists)
+                await DiagnosticsTrace.shared.recordShelf(
+                    name: "playlists",
+                    status: "ok",
+                    itemCount: playlists.count,
+                    durationMs: Int(Date().timeIntervalSince(plStart) * 1000)
+                )
+            } catch {
+                guard gen == loadGeneration else { return }
+                playlistsShelf = .failed(message: error.localizedDescription, retryCount: 1)
+                await DiagnosticsTrace.shared.recordShelf(
+                    name: "playlists",
+                    status: "failed",
+                    itemCount: 0,
+                    error: error.localizedDescription,
+                    durationMs: Int(Date().timeIntervalSince(plStart) * 1000)
+                )
+            }
+
+            let likesStart = Date()
+            do {
+                let likedPage = try await likedTask.value
+                guard gen == loadGeneration else { return }
+                notePlaces(in: likedPage.videos, from: asked)
+                let liked = likedPage.videos.map(YouTubeTVMapping.video)
+                likedVideosShelf = liked.isEmpty
+                    ? .empty(reason: "No liked videos yet.")
+                    : .loaded(liked)
+                prefetchThumbnails(for: liked)
+                await DiagnosticsTrace.shared.recordShelf(
+                    name: "likedVideos",
+                    status: "ok",
+                    itemCount: liked.count,
+                    durationMs: Int(Date().timeIntervalSince(likesStart) * 1000)
+                )
+            } catch {
+                guard gen == loadGeneration else { return }
+                likedVideosShelf = .failed(message: error.localizedDescription, retryCount: 1)
+                await DiagnosticsTrace.shared.recordShelf(
+                    name: "likedVideos",
+                    status: "failed",
+                    itemCount: 0,
+                    error: error.localizedDescription,
+                    durationMs: Int(Date().timeIntervalSince(likesStart) * 1000)
+                )
+            }
+
+            let subsStart = Date()
+            do {
+                let channels = try await channelsTask.value
+                guard gen == loadGeneration else { return }
+                subscribedChannels = channels.map(YouTubeTVMapping.channel)
+                let latestPage = try await subscriptionsTask.value
+                guard gen == loadGeneration else { return }
+                notePlaces(in: latestPage.videos, from: asked)
+                let latest = latestPage.videos.map(YouTubeTVMapping.video)
+                subscriptionsShelf = latest.isEmpty
+                    ? .empty(reason: "No recent uploads from your subscribed channels.")
+                    : .loaded(latest)
+                prefetchThumbnails(for: latest)
+                await DiagnosticsTrace.shared.recordShelf(
+                    name: "subscriptions",
+                    status: "ok",
+                    itemCount: subscriptionsShelf.items.count,
+                    durationMs: Int(Date().timeIntervalSince(subsStart) * 1000)
+                )
+            } catch {
+                guard gen == loadGeneration else { return }
+                subscriptionsShelf = .failed(message: error.localizedDescription, retryCount: 1)
+                await DiagnosticsTrace.shared.recordShelf(
+                    name: "subscriptions",
+                    status: "failed",
+                    itemCount: 0,
+                    error: error.localizedDescription,
+                    durationMs: Int(Date().timeIntervalSince(subsStart) * 1000)
+                )
+            }
+        }
+
+        await homePlaylistTask?.value
+        await recommendationsApplied?.value
+        await historyTask.value
+    }
+
+    private func applyRecommendations(_ task: Task<YouTubeTVPage, Error>, generation: Int, asked: PageRequest) async {
+        do {
+            let page = try await task.value
+            guard generation == loadGeneration else { return }
+            notePlaces(in: page.videos, from: asked)
+            homeRecommendations = page.items.isEmpty
+                ? .empty(reason: "No recommendations right now.")
+                : .loaded([RecommendationFeed(page: page)])
+        } catch {
+            guard generation == loadGeneration else { return }
+            homeRecommendations = .failed(message: error.localizedDescription, retryCount: 1)
+        }
+    }
+
+    private func applyBrowseTask(
+        _ task: Task<[YouTubeVideo], Error>,
+        category: YouTubeBrowseCategory,
+        generation: Int
+    ) async {
+        let start = Date()
+        do {
+            let videos = try await task.value
+            guard generation == loadGeneration else { return }
+            browseShelves[category] = videos.isEmpty
+                ? .empty(reason: "No videos available in \(category.chipTitle) right now.")
+                : .loaded(videos)
+            prefetchThumbnails(for: videos)
+            // Not awaited: Home applies the topics that have already arrived in one update, and
+            // waiting on the trace between them let each one rebuild the feed in its own frame.
+            let ms = Int(Date().timeIntervalSince(start) * 1000)
+            Task {
+                await DiagnosticsTrace.shared.recordShelf(
+                    name: "browse_\(category.rawValue)", status: "ok", itemCount: videos.count, durationMs: ms
+                )
+            }
+        } catch {
+            guard generation == loadGeneration else { return }
+            browseShelves[category] = .failed(message: error.localizedDescription, retryCount: 1)
+            let message = error.localizedDescription
+            let ms = Int(Date().timeIntervalSince(start) * 1000)
+            Task {
+                await DiagnosticsTrace.shared.recordShelf(
+                    name: "browse_\(category.rawValue)", status: "failed", itemCount: 0, error: message, durationMs: ms
+                )
+            }
+        }
+    }
+
+    /// Adds the next recommendation page when focus reaches the end of the current one, or when
+    /// the viewer chooses Try Again (`viewerRetry`) after paging stopped.
+    public func loadMoreRecommendations(viewerRetry: Bool = false) async {
+        guard !isChangingAccount, !isLoadingMoreRecommendations, viewerRetry || !recommendationPagingStopped else { return }
+        guard case .loaded(let feeds) = homeRecommendations, let feed = feeds.first,
+              let continuation = feed.page.continuation else { return }
+        let gen = loadGeneration
+        if viewerRetry {
+            recommendationPageFailures = 0
+        }
+        isLoadingMoreRecommendations = true
+        let asked = pageRequest()
+        defer { if asked.accountGeneration == accountGeneration { isLoadingMoreRecommendations = false } }
+        let more: YouTubeTVPage
+        do {
+            more = try await youTubeTV.loadMore(continuation)
+        } catch {
+            recommendationPageFailed(error, generation: gen)
+            return
+        }
+        // Signing out or switching account clears the feed before a refresh starts, so a page that
+        // arrives after either, or after any refresh, is dropped, and leaves the new feed's
+        // failures alone.
+        guard gen == loadGeneration else { return }
+        resetRecommendationPageRetry()
+        guard case .loaded(let current) = homeRecommendations, current.first?.page == feed.page else { return }
+        notePlaces(in: more.videos, from: asked)
+        homeRecommendations = .loaded([RecommendationFeed(page: feed.page.appendingUniqueVideos(more))])
+    }
+
+    /// After a network or server error, tries the page again after a delay that doubles from 1 s
+    /// with each failure in a row, up to 10 s, and stops paging after the last automatic retry.
+    /// A page YouTube rejects stops paging at once. A failure of a feed that has since been
+    /// replaced is ignored.
+    private func recommendationPageFailed(_ error: Error, generation: Int) {
+        guard generation == loadGeneration, !(error is CancellationError) else { return }
+        recommendationPageFailures += 1
+        // Once stopped, a failed Try Again leaves it stopped: the viewer asks again, not a timer.
+        guard !recommendationPagingStopped, Self.isTransient(error),
+              recommendationPageFailures <= Self.recommendationPageAutomaticRetries else {
+            recommendationPageRetry?.cancel()
+            recommendationPageRetry = nil
+            recommendationPagingStopped = true
+            Task { await DiagnosticsTrace.shared.addNote("recommendations stopped paging") }
+            return
+        }
+        guard recommendationPageRetry == nil else { return }
+        let seconds = recommendationPageFailures > 4 ? 10 : 1 << (recommendationPageFailures - 1)
+        recommendationPageRetry = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard let self, !Task.isCancelled else { return }
+            self.recommendationPageRetry = nil
+            guard generation == self.loadGeneration else { return }
+            await self.loadMoreRecommendations()
+        }
+    }
+
+    /// Whether a failed page may load if asked again: the network or YouTube's servers failed,
+    /// rather than YouTube rejecting the request.
+    nonisolated static func isTransient(_ error: Error) -> Bool {
+        if error is URLError { return true }
+        switch error as? YouTubeTVError {
+        case .network?:
+            return true
+        case .requestFailed(let status, _)?:
+            guard let status else { return true }
+            return status >= 500 || status == 408 || status == 429
+        default:
+            return false
+        }
+    }
+
+    /// Forgets failed pages of the feed being replaced, so its pending retry cannot hold the slot
+    /// the new feed's retries need.
+    private func resetRecommendationPageRetry() {
+        recommendationPageFailures = 0
+        recommendationPageRetry?.cancel()
+        recommendationPageRetry = nil
+        recommendationPagingStopped = false
+    }
+
+    /// Retries only the recommendation request. Home shows its loading state meanwhile and the
+    /// fallback again if the request fails.
+    public func retryHomeRecommendations() async {
+        guard !isChangingAccount, activeAccount != nil else { return }
+        homeRecommendations = .pending
+        let task = Task { try await self.youTubeTV.homeFeed() }
+        await applyRecommendations(task, generation: loadGeneration, asked: pageRequest())
+    }
+
+    /// Loads the account's watch history from its start. What is already listed stays on screen
+    /// meanwhile, and stays if the request fails. A load already running for the account is joined
+    /// rather than repeated: selecting History again and the page it rebuilds both ask.
+    public func refreshWatchHistory() async {
+        guard !isChangingAccount else {
+            watchHistoryAskedDuringAccountChange = true
+            return
+        }
+        // Signing out or changing account ends a load's claim on the list (see `watchHistoryGeneration`).
+        if let running = watchHistoryRefresh, running.generation == watchHistoryGeneration {
+            await running.task.value
+            return
+        }
+        watchHistoryGeneration += 1
+        let generation = watchHistoryGeneration
+        let task = Task { await self.fetchWatchHistory(generation: generation) }
+        watchHistoryRefresh = (generation, task)
+        await task.value
+        if watchHistoryRefresh?.generation == generation { watchHistoryRefresh = nil }
+    }
+
+    private func fetchWatchHistory(generation: Int) async {
+        guard generation == watchHistoryGeneration else { return }
+        if !watchHistory.hasResult { watchHistory = .pending }
+        await refreshSavedPlaces()
+        guard generation == watchHistoryGeneration, activeAccount != nil else { return }
+        do {
+            var asked = pageRequest()
+            var page = try await youTubeTV.watchHistory()
+            guard generation == watchHistoryGeneration else { return }
+            var seen = Set<String>()
+            let first = page.videos.filter { seen.insert($0.id).inserted }
+            notePlaces(in: first, from: asked)
+            var videos = first.map(YouTubeTVMapping.video)
+            // A part can hold nothing this app shows and still lead to more: the list starts at
+            // the first part that shows a video, or is empty when the history ends without one.
+            var followed = Set<YouTubeTVContinuation>()
+            while filterVideos(videos).isEmpty, let next = page.continuation, followed.insert(next).inserted {
+                asked = pageRequest()
+                page = try await youTubeTV.loadMore(next)
+                guard generation == watchHistoryGeneration else { return }
+                let unique = page.videos.filter { seen.insert($0.id).inserted }
+                notePlaces(in: unique, from: asked)
+                videos += unique.map(YouTubeTVMapping.video)
+            }
+            watchHistoryList += 1
+            watchHistoryFollowed = followed
+            accountHistory = videos
+            showPlaces(historyLoaded: true)
+            watchHistoryContinuation = page.continuation.flatMap { followed.contains($0) ? nil : $0 }
+            prefetchThumbnails(for: videos)
+        } catch {
+            await DiagnosticsTrace.shared.addNote("watch history failed")
+            // Checked after the await: the account can change during it.
+            guard generation == watchHistoryGeneration, !watchHistory.hasResult else { return }
+            watchHistory = .failed(message: error.localizedDescription, retryCount: 1)
+        }
+    }
+
+    /// Adds the next part of the watch history, without repeating a video already listed. The
+    /// request belongs to the list on screen when it was made: if a refresh replaces that list
+    /// meanwhile, what comes back is dropped, and the new list can ask for its own next part at once.
+    public func loadMoreWatchHistory() async {
+        let list = watchHistoryList
+        guard watchHistoryListLoadingMore != list, var continuation = watchHistoryContinuation else { return }
+        watchHistoryListLoadingMore = list
+        defer { if watchHistoryListLoadingMore == list { watchHistoryListLoadingMore = nil } }
+        do {
+            var seen = Set(accountHistory.map(\.id))
+            let listed = Set(watchHistory.items.map(\.id))
+            var added: [YouTubeVideo] = []
+            var next: YouTubeTVContinuation?
+            // Kept with the list only once this attempt has brought its cards: a part that
+            // fails further on is asked for again from the same continuation, and the ones
+            // followed on the way to it must not end the list then.
+            var followed = watchHistoryFollowed
+            // As at the start: a part with nothing to show is followed to the next that has.
+            while true {
+                let asked = pageRequest()
+                let more = try await youTubeTV.loadMore(continuation)
+                guard list == watchHistoryList else { return }
+                followed.insert(continuation)
+                let unique = more.videos.filter { seen.insert($0.id).inserted }
+                notePlaces(in: unique, from: asked)
+                added += unique.map(YouTubeTVMapping.video)
+                next = more.continuation.flatMap { followed.contains($0) ? nil : $0 }
+                guard filterVideos(added).allSatisfy({ listed.contains($0.id) }), let next else { break }
+                continuation = next
+            }
+            accountHistory += added
+            showPlaces(historyLoaded: true)
+            watchHistoryContinuation = next
+            watchHistoryFollowed = followed
+            prefetchThumbnails(for: added)
+        } catch {
+            // Focus reaching the end again tries again.
+            await DiagnosticsTrace.shared.addNote("more watch history failed")
+        }
+    }
+
+    /// Loads the playlist Home opens. A load already running for it is joined rather than
+    /// repeated: launch, the playlist page appearing, and selecting Home again can all ask at once.
+    ///
+    /// A page can appear before launch knows the account. Never ask as a guest until configured.
+    public func loadCustomHomePlaylist(id: String) async {
+        guard !isChangingAccount, isConfigured || activeAccount != nil,
+              case .playlist(let selected, _) = homeDestination, selected == id else { return }
+        if let running = customHomePlaylistLoad, running.id == id {
+            await running.task.value
+            return
+        }
+        let token = UUID()
+        let task = Task { await self.fetchCustomHomePlaylist(id: id, token: token) }
+        customHomePlaylistLoad = (id, token, task)
+        await task.value
+        if customHomePlaylistLoad?.token == token { customHomePlaylistLoad = nil }
+    }
+
+    @ObservationIgnored private var customHomePlaylistLoad: (id: String, token: UUID, task: Task<Void, Never>)?
+
+    private func invalidateHomePlaylist() {
+        customHomePlaylistLoad?.task.cancel()
+        customHomePlaylistLoad = nil
+        customHomePlaylistShelf = .pending
+    }
+
+    private func fetchCustomHomePlaylist(id: String, token: UUID) async {
+        guard customHomePlaylistLoad?.token == token else { return }
+        customHomePlaylistShelf = .pending
+        do {
+            let items = try await playlistVideos(id: id)
+            guard customHomePlaylistLoad?.token == token else { return }
+            customHomePlaylistShelf = items.isEmpty
+                ? .empty(reason: "This playlist has no playable videos.")
+                : .loaded(items)
+            prefetchThumbnails(for: items)
+        } catch {
+            guard customHomePlaylistLoad?.token == token else { return }
+            customHomePlaylistShelf = .failed(message: error.localizedDescription, retryCount: 1)
+        }
+    }
+
+    func playlistVideos(id: String) async throws -> [YouTubeVideo] {
+        guard !isChangingAccount else { throw CancellationError() }
+        let asked = pageRequest()
+        if activeAccount != nil {
+            let page = try await youTubeTV.playlist(id: id)
+            guard asked.accountGeneration == accountGeneration else { throw CancellationError() }
+            notePlaces(in: page.videos, from: asked)
+            return page.videos.map(YouTubeTVMapping.video)
+        }
+        let items = try await publicBrowseClient.fetchPublicPlaylist(playlistID: id)
+        guard asked.accountGeneration == accountGeneration else { throw CancellationError() }
+        return items
+    }
+
+    /// The video's channel. Cards from the signed-in feeds often name the channel without its ID;
+    /// the video's public page has it.
+    /// A lookup already on its way is shared. A failure is noted in Diagnostics and returns nil.
+    func channel(for video: YouTubeVideo) async -> YouTubeChannel? {
+        if let channel = video.channel { return channel }
+        if let known = resolvedChannels[video.id] { return known }
+        if let running = channelLookups[video.id] { return await running.value }
+        let client = publicBrowseClient
+        let lookup = Task { () -> YouTubeChannel? in
+            do {
+                let channel = try await client.fetchVideoContext(videoID: video.id, relatedLimit: 0).channel
+                return channel.flatMap { $0.id.isEmpty ? nil : $0 }
+            } catch {
+                await DiagnosticsTrace.shared.addNote("channel lookup failed")
+                return nil
+            }
+        }
+        channelLookups[video.id] = lookup
+        let channel = await lookup.value
+        channelLookups[video.id] = nil
+        if let channel { resolvedChannels[video.id] = channel }
+        return channel
+    }
+
+    @ObservationIgnored private var resolvedChannels: [String: YouTubeChannel] = [:]
+    @ObservationIgnored private var channelLookups: [String: Task<YouTubeChannel?, Never>] = [:]
+
+    func videoRating(id: String) async -> YouTubeTVRating {
+        guard activeAccount != nil else { return .none }
+        guard let details = try? await youTubeTV.video(id: id) else { return .none }
+        return details.rating ?? .none
+    }
+
+    func rateVideo(id: String, rating: YouTubeTVRating) async throws {
+        try await youTubeTV.setRating(rating, forVideo: id)
+    }
+
+    public func prefetchThumbnails(for videos: [YouTubeVideo]) {
+        let urls = videos.prefix(12).compactMap { $0.thumbnailURL.flatMap(URL.init(string:)) }
+        Task { await ImagePipeline.shared.prefetch(urls: urls, maxPixelSize: ArtworkSize.thumbnail) }
+    }
+
+    // MARK: - Playback Lifecycle
+
+    public func startPlayback(video: YouTubeVideo, queue: [YouTubeVideo] = [], explicitStartPosition: Double? = nil) {
+        guard !isChangingAccount else { return }
+        playerControls?.cancelScrub()
+        playerControls?.sourceChanged()
+        ProfileTrace.event("play", ["video": video.id])
+        linkedVideoID = nil
+        activeVideo = video
+        activeQueue = filterVideos(queue)
+        activeStream = nil
+        chosenQualityLabel = nil
+        activeSponsorSegments = []
+        skippedSponsorSegmentIDs = []
+        playerError = nil
+        isResolvingPlayback = true
+        activePlaybackCPN = LoungeWire.makeCPN()
+        lastPublishedLoungeVideoID = nil
+        lastPublishedLoungePhase = nil
+        lastLoungeTickBroadcastAt = .distantPast
+        pendingLoungeSeekSeconds = nil
+        pauseAfterResolution = false
+
+        if sponsorBlockEnabled {
+            let targetID = video.id
+            let categories = sponsorBlockCategories
+            Task {
+                let segments = await sponsorBlockClient.fetchSegments(videoID: targetID, categories: categories)
+                guard activeVideo?.id == targetID else { return }
+                activeSponsorSegments = segments
+            }
+        }
+
+        let cpn = activePlaybackCPN
+        Task {
+            let accountID = activeAccount?.id ?? "guest"
+            let generation = accountGeneration
+            /// Whether this start is still the one in hand, asked after each wait. Not when the
+            /// video was left, or started again: the newer start's seek and player are its own,
+            /// and an older one that went on took the seek and loaded over it. When the account
+            /// changed, the video starts again for the one now in use, from its place and under
+            /// its name: the player takes a video only for the account it was started for.
+            @MainActor func isStillThisStart() -> Bool {
+                guard activeVideo?.id == video.id, activePlaybackCPN == cpn else { return false }
+                guard generation == accountGeneration else {
+                    startPlayback(video: video, queue: queue, explicitStartPosition: explicitStartPosition)
+                    return false
+                }
+                return true
+            }
+            // Read before anything is waited for: after that the places may be another account's.
+            let accountPlace = activeAccount == nil ? nil : accountPlaces[video.id]
+            let savedPlace = explicitStartPosition == nil
+                ? await progressEngine.resumeRecord(accountID: accountID, videoID: video.id)
+                : nil
+
+            do {
+                let resolved = try await streamResolver.resolve(videoID: video.id, preferredMaxHeight: 2160)
+                guard isStillThisStart() else { return }
+                // The newer of the place saved here and the one YouTube has for the account,
+                // weighed against the stream's length now that it is known.
+                let resumePos = explicitStartPosition ?? ResumePoint.seconds(
+                    local: savedPlace,
+                    account: accountPlace,
+                    duration: video.durationSeconds,
+                    streamDuration: resolved.durationSeconds
+                )
+                let streamToPlay = try await resolved.forPlayback(allowHDR: allowHDR)
+                guard isStillThisStart() else { return }
+                activeStream = streamToPlay
+                selectPlaybackBackend(for: streamToPlay)
+                lastResolveMs = resolved.resolveLatencyMs
+                ProfileTrace.event("resolved", ["video": video.id, "ms": resolved.resolveLatencyMs])
+                notedPlayerFailureVideoID = nil
+
+                // A video opened by a link may have gained its title while the stream was found.
+                let named = activeVideo ?? video
+                let duration = max(resolved.durationSeconds, video.durationSeconds)
+
+                let effectiveStart: Double
+                if let pendingSeek = pendingLoungeSeekSeconds {
+                    effectiveStart = pendingSeek
+                    pendingLoungeSeekSeconds = nil
+                } else if linkedVideoID == video.id {
+                    effectiveStart = WatchLink.startPosition(resumePos, duration: duration)
+                } else {
+                    effectiveStart = resumePos
+                }
+
+                await DiagnosticsTrace.shared.addNote("beginning playback session")
+                await progressEngine.beginSession(
+                    accountID: accountID,
+                    video: named,
+                    startPosition: effectiveStart,
+                    duration: duration
+                )
+                // The session's start is another wait.
+                guard isStillThisStart() else { return }
+                // A seek from the phone during that wait came after the one above was taken, and
+                // is for this video all the same. The session starts there too: nothing played
+                // from the place it was begun at, and the stretch between was reported as watched.
+                var startPosition = effectiveStart
+                while let seek = pendingLoungeSeekSeconds {
+                    pendingLoungeSeekSeconds = nil
+                    startPosition = seek
+                    await progressEngine.moveSessionStart(to: seek)
+                    guard isStillThisStart() else { return }
+                }
+                isAwaitingSeekLanding = false
+                await DiagnosticsTrace.shared.recordBackend(
+                    mpv: playbackEngine is MPVPlaybackEngine, format: streamToPlay.primaryFormat, allowHDR: allowHDR
+                )
+                guard isStillThisStart() else { return }
+                (playbackEngine as? AVPlayerPlaybackEngine)?.audioFallbackLanguages = streamToPlay.audioFallbackLanguages
+                (playbackEngine as? MPVPlaybackEngine)?.setSeparateAudio(streamToPlay.separateAudio)
+                playbackEngine.load(
+                    url: streamToPlay.primaryFormat.url,
+                    headers: streamToPlay.primaryFormat.headers,
+                    startPosition: startPosition,
+                    title: named.title,
+                    channel: named.channelTitle,
+                    // A playlist's top step is not what plays; its own qualities replace this once read.
+                    qualityLabel: streamToPlay.primaryFormat.isHLS ? "Auto" : (streamToPlay.primaryFormat.menuLabel ?? streamToPlay.primaryFormat.qualityLabel),
+                    asset: streamToPlay.playbackAsset
+                )
+                if pauseAfterResolution { playbackEngine.pause() }
+                // Only now: until the player has taken the new video, its snapshot is still the
+                // last one's, subtitle included, and the wait keeps that off the screen.
+                isResolvingPlayback = false
+                playbackEngine.setSidecarCaptionTracks(resolved.captions)
+            } catch {
+                guard isStillThisStart() else { return }
+                isResolvingPlayback = false
+                playerError = error.localizedDescription
+                ProfileTrace.event("playError", ["video": video.id, "error": error.localizedDescription])
+                await DiagnosticsTrace.shared.addNote("no stream")
+            }
+        }
+    }
+
+    /// Uses the native player where possible and a codec-capable alternate backend only where
+    /// the selected stream needs VP9/AV1. This is app policy, not a library assumption.
+    private func selectPlaybackBackend(for stream: ResolvedStream) {
+        let previous = playbackEngine
+        let codec = stream.primaryFormat.videoCodec?.lowercased() ?? ""
+        let needsAlternate = stream.primaryFormat.isVP9 || codec.hasPrefix("av01")
+        if needsAlternate, let alternate = alternatePlaybackEngine {
+            playbackEngine = alternate
+        } else if needsAlternate {
+            // The alternate backend is installed at app composition time when MPVKit is present.
+            if let alternate = Self.makeAlternatePlaybackEngine() {
+                alternatePlaybackEngine = alternate
+                playbackEngine = alternate
+            }
+        } else {
+            playbackEngine = nativePlaybackEngine
+        }
+        if previous !== playbackEngine {
+            previous.onSnapshotChange = nil
+            previous.onFirstFrame = nil
+            previous.onDidSeek = nil
+            previous.stop()
+        }
+        configurePlaybackCallbacks()
+    }
+
+    private static func makeAlternatePlaybackEngine() -> PlaybackEngine? { MPVPlaybackEngine() }
+
+    /// The Quality menu for a video played one file at a time, best first: one entry per
+    /// picture, each the file the backend in use plays best. Empty for an adaptive stream,
+    /// whose player lists its own qualities.
+    public var qualityChoices: [PlaybackFormat] {
+        guard let stream = activeStream, !stream.primaryFormat.isHLS else { return [] }
+        return PlaybackFormat.menuChoices(
+            [stream.primaryFormat] + stream.alternateFormats,
+            alternateBackend: playbackEngine is MPVPlaybackEngine,
+            hdrCapable: true // The session's formats were filtered at load time.
+        )
+    }
+
+    /// Plays the menu entry `label` from where the video is, or the best one for Auto (nil).
+    public func switchQuality(label: String?) {
+        let choices = qualityChoices
+        guard choices.count > 1, label != chosenQualityLabel, let video = activeVideo,
+              let format = label.map({ label in choices.first { $0.menuLabel == label } }) ?? choices.first
+        else { return }
+        let previous = playerSnapshot
+        chosenQualityLabel = label
+        guard format.menuLabel != previous.activeQualityLabel else { return }
+        playerControls?.sourceChanged()
+        playbackEngine.load(
+            url: format.url,
+            headers: format.headers,
+            startPosition: playerSnapshot.positionSeconds,
+            title: video.title,
+            channel: video.channelTitle,
+            qualityLabel: format.menuLabel ?? format.qualityLabel,
+            asset: nil
+        )
+        if previous.phase == .paused { playbackEngine.pause() }
+        if let captions = previous.selectedCaptionTrackID {
+            playbackEngine.setSidecarCaptionTracks(activeStream?.captions ?? [])
+            playbackEngine.selectCaptionTrack(id: captions)
+        }
+    }
+
+    public func seekPlayback(to targetSeconds: Double) {
+        playerControls?.cancelScrub()
+        let from = playerSnapshot.positionSeconds
+        let dur = max(playerSnapshot.durationSeconds, activeStream?.durationSeconds ?? activeVideo?.durationSeconds ?? 0)
+        let clamped = max(0, dur > 0 ? min(dur, targetSeconds) : targetSeconds)
+        ProfileTrace.event("seek", ["from": from, "to": clamped])
+        playbackEngine.seek(to: clamped)
+        Task {
+            await progressEngine.recordSeek(from: from, to: clamped, duration: dur)
+            await refreshContinueWatchingOnly()
+        }
+    }
+
+    public func resumePlayback() {
+        playbackEngine.play()
+    }
+
+    public func pausePlayback() {
+        let pos = playerSnapshot.positionSeconds
+        let dur = max(playerSnapshot.durationSeconds, activeStream?.durationSeconds ?? activeVideo?.durationSeconds ?? 0)
+        playbackEngine.pause()
+        Task {
+            await progressEngine.recordPause(position: pos, duration: dur)
+            await refreshContinueWatchingOnly()
+        }
+    }
+
+    public func setPlaybackRate(_ rate: Float) {
+        playbackEngine.setRate(rate)
+        let snap = currentLoungeSnapshot()
+        Task {
+            await loungeReceiver.postPlaybackSpeedChanged(rate)
+            if !snap.isIdle {
+                await loungeReceiver.postStateChange(snap)
+            }
+        }
+    }
+
+    public func exitPlayback() {
+        // Capture the playhead before stopping the engine resets it.
+        let pos = playerSnapshot.positionSeconds
+        let dur = max(playerSnapshot.durationSeconds, activeStream?.durationSeconds ?? activeVideo?.durationSeconds ?? 0)
+        playbackEngine.stop()
+        activeVideo = nil
+        activeStream = nil
+        activeSponsorSegments = []
+        playerControls?.sourceChanged()
+        skippedSponsorSegmentIDs = []
+        playerError = nil
+        isResolvingPlayback = false
+        loungeListID = nil
+        lastPublishedLoungeVideoID = nil
+        lastPublishedLoungePhase = nil
+        pendingLoungeSeekSeconds = nil
+
+        Task {
+            await loungeReceiver.postNowPlaying(.idle)
+            await progressEngine.endSession(position: pos, duration: dur, reason: "exit")
+            await refreshContinueWatchingOnly()
+        }
+    }
+
+    /// Starts again after a failed stream, with a fresh resolution and AVFoundation loader.
+    public func retryPlayback(explicitStartPosition: Double? = nil) {
+        guard let video = activeVideo else { return }
+        Task { await streamResolver.invalidateCache(videoID: video.id) }
+        startPlayback(video: video, queue: activeQueue, explicitStartPosition: explicitStartPosition)
+    }
+
+    public func playNextInQueue() {
+        guard let current = activeVideo,
+              let idx = activeQueue.firstIndex(where: { $0.id == current.id }),
+              idx + 1 < activeQueue.count else { return }
+        startPlayback(video: activeQueue[idx + 1], queue: activeQueue, explicitStartPosition: 0)
+    }
+
+    var previousVideoForRestartCommand: YouTubeVideo? {
+        guard playerSnapshot.positionSeconds <= 5, let current = activeVideo,
+              let idx = activeQueue.firstIndex(where: { $0.id == current.id }),
+              idx > 0 else { return nil }
+        return activeQueue[idx - 1]
+    }
+
+    public func playPreviousOrRestart() {
+        guard let previous = previousVideoForRestartCommand else {
+            seekPlayback(to: 0)
+            return
+        }
+        startPlayback(video: previous, queue: activeQueue, explicitStartPosition: 0)
+    }
+
+    private func undoSponsorSkip(_ notice: SponsorBlockSkipNotice) {
+        // The undone segment stays in `skippedSponsorSegmentIDs`, and so does every other segment overlapping
+        // the stretch being restored (SponsorBlock often returns several submissions for one sponsor read),
+        // so playing it back does not trigger another skip.
+        for seg in activeSponsorSegments
+        where seg.startSeconds < notice.segment.endSeconds && seg.endSeconds > notice.skippedFromSeconds {
+            skippedSponsorSegmentIDs.insert(seg.id)
+        }
+        seekPlayback(to: notice.skippedFromSeconds)
+    }
+
+    private func handlePlaybackSnapshot(_ snap: PlaybackSnapshot) {
+        if ProfileTrace.isEnabled, snap.phase != playerSnapshot.phase {
+            ProfileTrace.event("phase", ["phase": "\(snap.phase)", "position": snap.positionSeconds])
+        }
+        playerSnapshot = snap
+        guard let video = activeVideo else { return }
+
+        // While the player seeks, its place is the one it was asked for. The first place it
+        // gives after that is where it landed, and what is watched next counts from there.
+        if snap.isSeeking {
+            isAwaitingSeekLanding = true
+        } else if isAwaitingSeekLanding, snap.durationSeconds > 0 {
+            isAwaitingSeekLanding = false
+            Task {
+                await progressEngine.recordSeekLanding(at: snap.positionSeconds, duration: snap.durationSeconds)
+            }
+        }
+
+        if case .failed = snap.phase, notedPlayerFailureVideoID != video.id {
+            notedPlayerFailureVideoID = video.id
+            Task { await DiagnosticsTrace.shared.addNote("player failed") }
+        }
+
+        if case .playing = snap.phase, snap.durationSeconds > 0 {
+            if sponsorBlockEnabled, !isResolvingPlayback, !snap.isSeeking,
+               !activeSponsorSegments.isEmpty,
+               let seg = SponsorBlockClient.nextSegmentToSkip(
+                    at: snap.positionSeconds,
+                    segments: activeSponsorSegments,
+                    enabledCategories: sponsorBlockCategories,
+                    alreadySkippedIDs: skippedSponsorSegmentIDs
+               ) {
+                skippedSponsorSegmentIDs.insert(seg.id)
+                let skipTarget = min(snap.durationSeconds, seg.endSeconds)
+                Task { await DiagnosticsTrace.shared.addNote("SponsorBlock skip") }
+                let notice = SponsorBlockSkipNotice(
+                    segment: seg,
+                    skippedFromSeconds: snap.positionSeconds
+                )
+                playerControls?.offerSkipUndo(
+                    title: "Undo Skip: \(seg.category.displayName)", for: 5
+                ) { [weak self, videoID = activeVideo?.id] in
+                    guard let self, self.activeVideo?.id == videoID else { return }
+                    self.undoSponsorSkip(notice)
+                }
+                seekPlayback(to: skipTarget)
+                return
+            }
+
+            Task {
+                await progressEngine.tick(position: snap.positionSeconds, duration: snap.durationSeconds, isSeeking: snap.isSeeking)
+            }
+        } else if case .ended(let reason) = snap.phase {
+            if playerControls?.undoSkipTitle != nil { playerControls?.sourceChanged() }
+            if reason == .verifiedAudioVideoEnd {
+                let dur = max(snap.durationSeconds, activeStream?.durationSeconds ?? video.durationSeconds)
+                Task {
+                    await progressEngine.endSession(position: dur, duration: dur, reason: "ended")
+                    await refreshContinueWatchingOnly()
+                }
+            }
+        }
+
+        broadcastLoungeStateIfNeeded(for: video, snap: snap)
+    }
+
+    private func handlePlaybackDidSeek(seconds: Double) {
+        ProfileTrace.event("seekDone", ["to": seconds])
+        guard let video = activeVideo else { return }
+        let loungeSnap = currentLoungeSnapshot(overridePosition: seconds)
+        lastLoungeTickBroadcastAt = Date()
+        if lastPublishedLoungeVideoID != video.id {
+            lastPublishedLoungeVideoID = video.id
+            lastPublishedLoungePhase = loungeSnap.state
+            Task { await loungeReceiver.postNowPlaying(loungeSnap) }
+        } else {
+            lastPublishedLoungePhase = loungeSnap.state
+            Task { await loungeReceiver.postStateChange(loungeSnap) }
+        }
+    }
+
+    private func broadcastLoungeStateIfNeeded(for video: YouTubeVideo, snap: PlaybackSnapshot) {
+        let mappedState: LoungePlaybackState?
+        switch snap.phase {
+        case .playing:
+            mappedState = .playing
+        case .paused:
+            mappedState = .paused
+        case .buffering:
+            mappedState = .buffering
+        case .ended(let reason) where reason == .verifiedAudioVideoEnd:
+            mappedState = .ended
+        case .loading, .idle, .failed, .ended:
+            mappedState = nil
+        }
+
+        guard let state = mappedState else { return }
+        let now = Date()
+
+        // First ready transition for this video -> emit full `nowPlaying` snapshot.
+        if lastPublishedLoungeVideoID != video.id {
+            guard state == .playing || state == .paused else { return }
+            lastPublishedLoungeVideoID = video.id
+            lastPublishedLoungePhase = state
+            lastLoungeTickBroadcastAt = now
+            let loungeSnap = currentLoungeSnapshot()
+            Task { await loungeReceiver.postNowPlaying(loungeSnap) }
+            return
+        }
+
+        // Phase transitions (play, pause, buffering, verified end) -> immediate `onStateChange`.
+        if lastPublishedLoungePhase != state {
+            lastPublishedLoungePhase = state
+            lastLoungeTickBroadcastAt = now
+            let loungeSnap = currentLoungeSnapshot()
+            Task { await loungeReceiver.postStateChange(loungeSnap) }
+            return
+        }
+
+        // Periodic playing progress heartbeat so remotes track live playhead even without polling.
+        if state == .playing,
+           snap.durationSeconds > 0,
+           now.timeIntervalSince(lastLoungeTickBroadcastAt) >= loungeProgressTickInterval {
+            lastLoungeTickBroadcastAt = now
+            let loungeSnap = currentLoungeSnapshot()
+            Task { await loungeReceiver.postStateChange(loungeSnap) }
+        }
+    }
+
+    public func currentLoungeSnapshot(overridePosition: Double? = nil) -> LoungePlaybackSnapshot {
+        guard let video = activeVideo else {
+            return .idle
+        }
+        let duration = max(playerSnapshot.durationSeconds, activeStream?.durationSeconds ?? video.durationSeconds)
+        let state: LoungePlaybackState
+        let rawPosition: Double
+        switch playerSnapshot.phase {
+        case .playing:
+            state = .playing
+            rawPosition = overridePosition ?? playerSnapshot.positionSeconds
+        case .paused:
+            state = .paused
+            rawPosition = overridePosition ?? playerSnapshot.positionSeconds
+        case .buffering, .loading:
+            state = .buffering
+            rawPosition = overridePosition ?? playerSnapshot.positionSeconds
+        case .ended(let reason):
+            if reason == .userStopped {
+                return .idle
+            }
+            state = .ended
+            rawPosition = duration > 0 ? duration : (overridePosition ?? playerSnapshot.positionSeconds)
+        case .idle, .failed:
+            state = .unstarted
+            rawPosition = overridePosition ?? playerSnapshot.positionSeconds
+        }
+
+        let position = duration > 0 ? min(max(0, rawPosition), duration) : max(0, rawPosition)
+        let queueIdx = activeQueue.firstIndex(where: { $0.id == video.id })
+
+        return LoungePlaybackSnapshot(
+            videoID: video.id,
+            currentTime: position,
+            duration: duration,
+            loadedTime: playerSnapshot.bufferedSeconds,
+            state: state,
+            listID: loungeListID,
+            currentIndex: queueIdx,
+            cpn: activePlaybackCPN
+        )
+    }
+
+    private func handleFirstFrame(ms: Int) {
+        lastFirstFrameMs = ms
+        ProfileTrace.event("firstFrame", ["video": activeVideo?.id ?? "", "ms": ms])
+        let resolveMs = lastResolveMs ?? 0
+        let engineName = activeStream?.resolverEngine ?? "avplayer"
+        Task {
+            await DiagnosticsTrace.shared.recordPlayback(
+                resolveMs: resolveMs,
+                firstFrameMs: ms,
+                engine: engineName
+            )
+        }
+        prepareNextInQueue()
+    }
+
+    /// Warms the video that Next or autoplay would start, once this one shows its picture, so
+    /// that start skips most of finding the stream. The library joins a warm-up already in
+    /// flight and decides when a prepared result may still be reused, so nothing here judges expiry.
+    private func prepareNextInQueue() {
+        // The frame belongs to the start in hand only once its stream is in the player.
+        guard autoplayQueue, !isResolvingPlayback, preparedNextForCPN != activePlaybackCPN,
+              let current = activeVideo,
+              let index = activeQueue.firstIndex(where: { $0.id == current.id }),
+              index + 1 < activeQueue.count else { return }
+        let next = activeQueue[index + 1]
+        // The library reports no length for live and upcoming streams; neither has a stream to warm.
+        guard next.id != current.id, !next.isLive, next.durationSeconds > 0 else { return }
+        preparedNextForCPN = activePlaybackCPN
+        Task { await streamResolver.prepare(videoID: next.id) }
+    }
+
+    public func refreshContinueWatchingOnly() async {
+        await refreshSavedPlaces()
+    }
+
+    /// Notes the place YouTube has for the account in each of a page's videos, and shows it on
+    /// the cards where it is the newer one. A page asked for under another account than the one
+    /// now in use says nothing about this one.
+    private func notePlaces(in videos: [YouTubeTVVideo], from request: PageRequest) {
+        guard activeAccount != nil, request.accountGeneration == accountGeneration else { return }
+        guard accountPlaces.note(videos, requestedAt: request.at) else { return }
+        showPlaces()
+        if let accountID = activeAccount?.id {
+            let places = accountPlaces
+            let generation = accountGeneration
+            Task {
+                // Signing out forgets the account's places; one noted just before must not bring them back.
+                guard generation == accountGeneration else { return }
+                await progressEngine.keepAccountPlaces(places, accountID: accountID)
+            }
+        }
+    }
+
+    /// Apply the same resume decision to the grid, both shelves and every progress bar.
+    private func showPlaces(saved: [WatchProgressRecord]? = nil, historyLoaded: Bool = false) {
+        guard !isChangingAccount else { return }
+        if let saved { savedPlaces = saved }
+        let merged = MergedWatchHistory(accountID: activeAccount?.id, saved: savedPlaces,
+                                        history: accountHistory, places: accountPlaces)
+        if merged.progress != progressByVideoID { progressByVideoID = merged.progress }
+        if merged.continuing != continueWatching { continueWatching = merged.continuing }
+        if !merged.videos.isEmpty {
+            if watchHistory.items != merged.videos { watchHistory = .loaded(merged.videos) }
+        } else if historyLoaded || (saved != nil && activeAccount == nil) {
+            watchHistory = .empty(reason: "Videos you watch will show up here.")
+        }
+    }
+
+    var continueWatchingVideos: [YouTubeVideo] {
+        let ids = Set(continueWatching.map(\.videoID))
+        let catalog = Dictionary((allBrowseVideos + subscriptionsShelf.items + likedVideosShelf.items + customHomePlaylistShelf.items)
+            .map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return filterVideos(watchHistory.items.filter { ids.contains($0.id) }.map { catalog[$0.id] ?? $0 })
+    }
+
+    // MARK: - Links From Outside & the Top Shelf
+
+    /// Opens a link from outside the app, such as a Top Shelf card: Home, with the link's video
+    /// playing over it, so Back from that player lands on Home. Anything that is not a watch
+    /// link only shows Home.
+    public func open(_ url: URL) {
+        homeRequests += 1
+        guard let link = WatchLink(url: url) else { return }
+        if isConfigured {
+            Task { await play(link) }
+        } else {
+            pendingLink = link
+        }
+    }
+
+    private func play(_ link: WatchLink) async {
+        let id = link.videoID
+        // A card can show a video this run has not loaded. One the viewer has started is among
+        // the saved places.
+        if lookupKnownVideo(id: id) == nil { await refreshContinueWatchingOnly() }
+        if let known = lookupKnownVideo(id: id) {
+            startPlayback(video: known, explicitStartPosition: link.startSeconds)
+            linkedVideoID = id
+            return
+        }
+        // Any other starts at once with only its ID and thumbnail, and is named when YouTube answers.
+        let thumbnail = PublicYouTubeBrowseClient.standardYouTubeThumbnail(videoID: id, hd: false)
+        startPlayback(
+            video: YouTubeVideo(id: id, title: "", channelTitle: "", thumbnailURL: thumbnail),
+            explicitStartPosition: link.startSeconds
+        )
+        linkedVideoID = id
+        guard let details = try? await publicBrowseClient.fetchVideoContext(videoID: id, relatedLimit: 0),
+              !details.title.isEmpty, activeVideo?.id == id, activeVideo?.title.isEmpty == true else { return }
+        let named = YouTubeVideo(
+            id: id,
+            title: details.title,
+            channelID: details.channel?.id ?? "",
+            channelTitle: details.channel?.title ?? "",
+            descriptionText: details.descriptionText,
+            thumbnailURL: thumbnail,
+            durationSeconds: activeVideo?.durationSeconds ?? 0,
+            chapters: details.chapters
+        )
+        activeVideo = named
+        await progressEngine.nameSessionVideo(named)
+    }
+
+    /// The place the video now playing has reached, once it has one.
+    private var playbackPlace: (position: Double, duration: Double)? {
+        let duration = max(playerSnapshot.durationSeconds, activeStream?.durationSeconds ?? 0)
+        guard activeVideo != nil, duration > 0, playerSnapshot.positionSeconds > 0 else { return nil }
+        return (playerSnapshot.positionSeconds, duration)
+    }
+
+    /// Saves the place the playing video has reached, for when the app may not come back to it.
+    /// On macOS the app can lose focus without pausing playback.
+    public func savePlaybackPlace() async {
+        guard let place = playbackPlace else { return }
+        await progressEngine.recordPause(position: place.position, duration: place.duration)
+        await refreshContinueWatchingOnly()
+    }
+
+    /// The same when the app is quitting: it returns once the place is on disk, or after a second.
+    public func savePlaybackPlaceBeforeQuitting() {
+        guard let place = playbackPlace else { return }
+        let engine = progressEngine
+        let saved = DispatchSemaphore(value: 0)
+        Task.detached {
+            await engine.recordPause(position: place.position, duration: place.duration)
+            saved.signal()
+        }
+        _ = saved.wait(timeout: .now() + 1)
+    }
+
+    /// Continue Watching for the Top Shelf: the saved list, with the video now playing first at
+    /// the place it has reached, because its saved place can be some seconds old.
+    var topShelfContinueWatching: [WatchProgressRecord] {
+        // The floor the saved list has too: a video only just started is not one to continue.
+        guard let video = activeVideo, let (position, duration) = playbackPlace, position >= 5 else {
+            return continueWatching
+        }
+        let others = continueWatching.filter { $0.videoID != video.id }
+        guard !WatchProgressEngine.isCompleted(position: position, duration: duration) else { return others }
+        let playing = WatchProgressRecord(
+            accountID: "",
+            videoID: video.id,
+            title: video.title,
+            channelTitle: video.channelTitle,
+            channelID: video.channelID,
+            thumbnailURL: video.thumbnailURL,
+            positionSeconds: position,
+            durationSeconds: duration,
+            isCompleted: false,
+            origin: .localDeviceOnly
+        )
+        return [playing] + others
+    }
+
+    /// What Home offers next, for the Top Shelf: the account's recommendations, or its
+    /// subscriptions when it has none; signed out, the videos Home shows. Nil while they are
+    /// loading or could not be loaded, so neither a launch nor an outage empties the shelf.
+    var topShelfUpNext: [YouTubeVideo]? {
+        guard activeAccount != nil else {
+            let home = homeFeedVideos
+            let known = visibleHomeCategories.allSatisfy { browseShelves[$0]?.hasResult ?? false }
+            return home.isEmpty && !known ? nil : home
+        }
+        guard homeRecommendations.hasResult else { return nil }
+        let recommended = recommendedVideos
+        if !recommended.isEmpty { return recommended }
+        return subscriptionsShelf.hasResult ? filterVideos(subscriptionsShelf.items) : nil
+    }
+
+    // MARK: - Lounge Phone Pairing & Live Player Control
+
+    public func ensureLoungeCallbacksWired() async {
+        guard !loungeCallbacksConfigured else { return }
+        loungeCallbacksConfigured = true
+
+        await loungeReceiver.setSnapshotProvider { [weak self] in
+            await MainActor.run {
+                self?.currentLoungeSnapshot() ?? .idle
+            }
+        }
+        await loungeReceiver.setStateChangeHandler { [weak self] state, remotes in
+            await MainActor.run {
+                self?.loungeState = state
+                self?.loungeConnectedRemotes = remotes
+            }
+        }
+        await loungeReceiver.setCommandHandler { [weak self] command in
+            await MainActor.run {
+                self?.handleLoungeCommand(command)
+            }
+        }
+    }
+
+    public func startLoungeListening(screenName: String = "Apple TV") async throws {
+        let generation = pairingGeneration
+        await ensureLoungeCallbacksWired()
+        guard generation == pairingGeneration else { return }
+        try await loungeReceiver.startListening(screenName: screenName)
+    }
+
+    public func requestLoungePairingCode() async {
+        let generation = pairingGeneration
+        await ensureLoungeCallbacksWired()
+        guard generation == pairingGeneration else { return }
+        loungeState = .connecting
+        do {
+            let code = try await loungeReceiver.requestPairingCode(screenName: "Apple TV")
+            guard generation == pairingGeneration else { return }
+            loungePairingCode = code
+        } catch is CancellationError {
+            return
+        } catch {
+            guard generation == pairingGeneration else { return }
+            loungeState = .error(error.localizedDescription)
+        }
+    }
+
+    public func unlinkLoungeRemotes() async {
+        pairingGeneration += 1
+        loungeState = await loungeReceiver.unlinkAll()
+        recordedRemoteEvents.removeAll()
+        loungePairingCode = nil
+        loungeConnectedRemotes = []
+    }
+
+    public func handleLoungeCommand(_ command: LoungeCommand) {
+        guard !isChangingAccount else { return }
+        // Phone transport presses that bypass the player router count too, unlike status polls.
+        switch command {
+        case .setPlaylist, .addVideo, .seekTo, .next, .previous, .setPlaybackSpeed:
+            playerControls?.noteActivity()
+        case .play, .pause:
+            if isResolvingPlayback || playerControls?.mode == .loading { playerControls?.noteActivity() }
+        default: break
+        }
+        switch command {
+        case .setPlaylist(let videoID, let currentTime, let listID):
+            guard !videoID.isEmpty else { return }
+            recordRemoteEvent(RecordedRemoteEvent(channel: "Lounge", name: "setPlaylist"))
+            loungeListID = listID
+            let video = lookupKnownVideo(id: videoID) ?? YouTubeVideo(id: videoID, title: videoID, channelTitle: "YouTube")
+            startPlayback(video: video, queue: activeQueue, explicitStartPosition: currentTime)
+
+        case .addVideo(let videoID):
+            guard !videoID.isEmpty else { return }
+            recordRemoteEvent(RecordedRemoteEvent(channel: "Lounge", name: "addVideo"))
+            if !activeQueue.contains(where: { $0.id == videoID }) {
+                let video = lookupKnownVideo(id: videoID) ?? YouTubeVideo(id: videoID, title: videoID, channelTitle: "YouTube")
+                activeQueue.append(video)
+            }
+
+        case .play:
+            recordRemoteEvent(RecordedRemoteEvent(channel: "Lounge", name: "play"))
+            if isResolvingPlayback {
+                pauseAfterResolution = false
+            } else if let playerControls, playerControls.mode != .loading {
+                playerControls.handle(.play)
+            } else {
+                resumePlayback()
+            }
+
+        case .pause:
+            recordRemoteEvent(RecordedRemoteEvent(channel: "Lounge", name: "pause"))
+            if isResolvingPlayback {
+                pauseAfterResolution = true
+                playbackEngine.pause()
+            } else if let playerControls, playerControls.mode != .loading {
+                playerControls.handle(.pause)
+            } else {
+                // The loading screen ignores remote presses, but the phone can pause before the first frame.
+                pausePlayback()
+            }
+
+        case .seekTo(let seconds):
+            recordRemoteEvent(RecordedRemoteEvent(channel: "Lounge", name: "seekTo"))
+            if isResolvingPlayback {
+                pendingLoungeSeekSeconds = max(0, seconds)
+            } else if activeVideo != nil {
+                seekPlayback(to: seconds)
+            }
+
+        case .stopVideo:
+            recordRemoteEvent(RecordedRemoteEvent(channel: "Lounge", name: "stopVideo"))
+            exitPlayback()
+
+        case .next:
+            recordRemoteEvent(RecordedRemoteEvent(channel: "Lounge", name: "next"))
+            playNextInQueue()
+
+        case .previous:
+            recordRemoteEvent(RecordedRemoteEvent(channel: "Lounge", name: "previous"))
+            playPreviousOrRestart()
+
+        case .setPlaybackSpeed(let speed):
+            recordRemoteEvent(RecordedRemoteEvent(channel: "Lounge", name: "setPlaybackSpeed"))
+            setPlaybackRate(Float(speed))
+
+        case .getNowPlaying:
+            recordRemoteEvent(RecordedRemoteEvent(channel: "Lounge", name: "getNowPlaying"))
+
+        case .remoteConnected:
+            recordRemoteEvent(RecordedRemoteEvent(channel: "Lounge", name: "remoteConnected"))
+
+        case .remoteDisconnected:
+            recordRemoteEvent(RecordedRemoteEvent(channel: "Lounge", name: "remoteDisconnected"))
+
+        case .loungeStatus, .noop, .unknown:
+            break
+        }
+    }
+
+    private func lookupKnownVideo(id: String) -> YouTubeVideo? {
+        if activeVideo?.id == id { return activeVideo }
+        if let v = activeQueue.first(where: { $0.id == id }) { return v }
+        if let v = subscriptionsShelf.items.first(where: { $0.id == id }) { return v }
+        if let v = likedVideosShelf.items.first(where: { $0.id == id }) { return v }
+        if let v = customHomePlaylistShelf.items.first(where: { $0.id == id }) { return v }
+        if let v = allBrowseVideos.first(where: { $0.id == id }) { return v }
+        if let v = recommendedVideos.first(where: { $0.id == id }) { return v }
+        if let saved = progressByVideoID[id], !saved.title.isEmpty {
+            return YouTubeVideo(
+                id: id,
+                title: saved.title,
+                channelID: saved.channelID ?? "",
+                channelTitle: saved.channelTitle,
+                thumbnailURL: saved.thumbnailURL,
+                durationSeconds: saved.durationSeconds
+            )
+        }
+        return nil
+    }
+
+    public func recordRemoteEvent(_ event: RecordedRemoteEvent) {
+        recordedRemoteEvents.insert(event, at: 0)
+        if recordedRemoteEvents.count > 50 {
+            recordedRemoteEvents.removeLast(recordedRemoteEvents.count - 50)
+        }
+    }
+}

@@ -1,0 +1,1440 @@
+import AVFoundation
+import AVKit
+import Foundation
+import MediaAccessibility
+import MediaPlayer
+import SwiftUI
+import VideoToolbox
+
+public enum PlaybackPhase: Equatable, Sendable {
+    case idle
+    case loading
+    case playing
+    case paused
+    case buffering
+    case ended(PlaybackEndReason)
+    case failed(String)
+}
+
+/// Notices a video that stopped moving while it should be playing. On Dec 11 an Apple TV whose
+/// AirPods connected and dropped showed each video's first frame and then nothing, in every app,
+/// with this one still saying it played. Asked about each moment while the viewer wants the
+/// video to play: once it has stood still for `nudgeAfter` the player is nudged, once for
+/// `failAfter` the video fails with Retry, which resumes from where it stopped.
+struct PlaybackStallWatch {
+    enum Action: Equatable { case none, nudge, fail }
+
+    static let nudgeAfter: TimeInterval = 8
+    static let failAfter: TimeInterval = 20
+
+    private var lastPosition: Double?
+    private var stillSince: Date?
+    private var nudged = false
+
+    mutating func observe(position: Double, wantsToPlay: Bool, now: Date) -> Action {
+        guard wantsToPlay else {
+            self = PlaybackStallWatch()
+            return .none
+        }
+        guard let last = lastPosition, let since = stillSince, abs(position - last) < 0.05 else {
+            lastPosition = position
+            stillSince = now
+            nudged = false
+            return .none
+        }
+        let still = now.timeIntervalSince(since)
+        if still >= Self.failAfter {
+            self = PlaybackStallWatch()
+            return .fail
+        }
+        if still >= Self.nudgeAfter, !nudged {
+            nudged = true
+            return .nudge
+        }
+        return .none
+    }
+}
+
+public enum PlaybackEndReason: Equatable, Sendable {
+    case verifiedAudioVideoEnd
+    case networkInterruption
+    case seekedPastEnd
+    case userStopped
+}
+
+/// A stretch of a stream's subtitle with the look the system gave it: the stream's own styling
+/// under the viewer's Subtitles & Captioning settings.
+public struct PlaybackCaptionRun: Equatable, Sendable {
+    public struct Color: Equatable, Sendable {
+        public var red, green, blue, alpha: Double
+    }
+
+    /// How the edges of the letters are set off from the picture.
+    public enum Edge: Equatable, Sendable {
+        case none, outline, dropShadow, raised, depressed
+    }
+
+    /// The kind of typeface a style asks for where it names none.
+    public enum GenericFamily: Equatable, Sendable {
+        case serif, sansSerif, monospace, monospaceSerif, monospaceSansSerif, casual, cursive, fantasy, smallCapital
+
+        /// The face the system's captions use for this kind, at `size`: the one the viewer's
+        /// Subtitles & Captioning settings name for it, or the system's default for it. None for
+        /// a kind those settings do not have.
+        public func systemFace(size: CGFloat) -> CTFont? {
+            let style: MACaptionAppearanceFontStyle
+            switch self {
+            case .serif: style = .proportionalWithSerif
+            case .sansSerif: style = .proportionalWithoutSerif
+            case .monospaceSerif: style = .monospacedWithSerif
+            case .monospace, .monospaceSansSerif: style = .monospacedWithoutSerif
+            case .casual: style = .casual
+            case .cursive: style = .cursive
+            case .smallCapital: style = .smallCapital
+            case .fantasy: return nil
+            }
+            let descriptor = MACaptionAppearanceCopyFontDescriptorForStyle(.user, nil, style).takeRetainedValue()
+            return CTFontCreateWithFontDescriptor(descriptor, size, nil)
+        }
+    }
+
+    public var text: String
+    public var foreground: Color?
+    /// What the whole subtitle sits on. Clear when the viewer's style has no background.
+    public var background: Color?
+    /// What this stretch's own letters sit on, inside that.
+    public var characterBackground: Color?
+    public var isBold = false
+    public var isItalic = false
+    public var isUnderlined = false
+    /// The default text size as a share of the picture's height, where the system gave one.
+    public var baseSizeFraction: Double?
+    /// The text's size against the default, 1 for the default.
+    public var relativeSize: Double = 1
+    public var fontFamily: String?
+    public var genericFamily: GenericFamily?
+    public var edge = Edge.none
+}
+
+public struct PlaybackSnapshot: Equatable, Sendable {
+    public var phase: PlaybackPhase = .idle
+    public var positionSeconds: Double = 0
+    public var durationSeconds: Double = 0
+    public var bufferedSeconds: Double = 0
+    /// True from a seek request until the player has the picture at its target.
+    public var isSeeking = false
+    public var rate: Float = 1.0
+    public var firstFrameMs: Int?
+    /// The loaded stream's own label, such as "360p" for a single file.
+    public var activeQualityLabel: String = "Auto"
+    /// For an adaptive stream, the qualities the player can play, best first. Empty for a single file.
+    public var qualityOptions: [PlaybackQualityOption] = []
+    /// Dynamic range of the video actually being decoded, for host display and UI decisions.
+    public var videoDynamicRange: VideoDynamicRange = .sdr
+    /// Color metadata reported by the decoder, without stream URLs or credentials.
+    public var videoColorPrimaries: String?
+    public var videoTransferFunction: String?
+    /// Native video dimensions and cadence reported by the decoder.
+    public var videoWidth: Int = 0
+    public var videoHeight: Int = 0
+    public var videoFrameRate: Double = 0
+    /// The previous item's last frame while a replacement is loading.
+    public var transitionImage: PlatformImage?
+    /// The quality the viewer chose from `qualityOptions`; `nil` is Auto.
+    public var selectedQualityLabel: String?
+    /// The quality on screen now, once the player reports it. It sits below the choice, or below
+    /// the best under Auto, while the network cannot carry more.
+    public var playingQualityLabel: String?
+    /// Audio renditions available for the current item, with the app language first.
+    public var audioTracks: [PlaybackAudioTrack] = []
+    /// The selected audio rendition, or nil while the system follows preferred languages.
+    public var selectedAudioTrackID: String?
+    /// Legible tracks available for the current item: embedded `.legible` options first, then resolver sidecars.
+    public var captionTracks: [PlaybackCaptionTrack] = []
+    /// `nil` means captions are off.
+    public var selectedCaptionTrackID: String?
+    /// The subtitle to draw over the video now, from the chosen sidecar track or from the item's
+    /// own track. The player draws both itself, so they can sit above the bar and the panels.
+    public var captionText: String?
+    /// `captionText` in styled stretches, when it is the item's own subtitle and the system
+    /// styled it. Empty for a sidecar track's, which the player styles itself.
+    public var captionRuns: [PlaybackCaptionRun] = []
+
+    public init() {}
+}
+
+public enum VideoDynamicRange: String, Equatable, Sendable {
+    case sdr
+    case hdr10
+    case hlg
+    case dolbyVision
+}
+
+public struct PlaybackAudioTrack: Identifiable, Equatable, Sendable {
+    static var appLanguage: String { Bundle.main.preferredLocalizations.first ?? "en" }
+
+    static func matches(_ code: String?, _ language: String) -> Bool {
+        guard let code, let base = Locale.Language(identifier: language).languageCode else { return false }
+        return Locale.Language(identifier: code).languageCode == base
+    }
+
+    public let id: String
+    public let label: String
+    public let languageCode: String?
+
+    public init(id: String, label: String, languageCode: String?) {
+        self.id = id
+        self.label = label
+        self.languageCode = languageCode
+    }
+}
+
+public struct PlaybackCaptionTrack: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let label: String
+    public let languageCode: String?
+    public let isEmbedded: Bool
+
+    public init(id: String, label: String, languageCode: String?, isEmbedded: Bool) {
+        self.id = id
+        self.label = label
+        self.languageCode = languageCode
+        self.isEmbedded = isEmbedded
+    }
+
+    /// The stream's own subtitles, then the resolver's tracks that add something: HLS manifests
+    /// carry the uploader's subtitles themselves, so a sidecar in the same language would list
+    /// the same subtitles twice. Auto-generated sidecars are always kept.
+    static func merged(embedded: [PlaybackCaptionTrack], sidecars: [CaptionTrack]) -> [PlaybackCaptionTrack] {
+        let embeddedLanguages = Set(embedded.compactMap { $0.languageCode?.lowercased() })
+        return embedded + sidecars
+            .filter { $0.isAutoGenerated || !embeddedLanguages.contains($0.languageCode.lowercased()) }
+            .map(sidecar)
+    }
+
+    static func sidecar(_ track: CaptionTrack) -> PlaybackCaptionTrack {
+        PlaybackCaptionTrack(id: "sidecar:\(track.id)", label: track.label, languageCode: track.languageCode, isEmbedded: false)
+    }
+}
+
+/// One rendition in an adaptive playlist, as the player reports it.
+public struct PlaybackVariant: Equatable, Sendable {
+    public let width: Int
+    public let height: Int
+    public let frameRate: Double?
+    /// The playlist's `BANDWIDTH`, in bits per second.
+    public let peakBitRate: Double
+    /// AVFoundation named a codec for it. It names none for VP9, even where the chip decodes VP9.
+    public let namesCodec: Bool
+
+    public init(width: Int, height: Int, frameRate: Double?, peakBitRate: Double, namesCodec: Bool = true) {
+        self.width = width
+        self.height = height
+        self.frameRate = frameRate
+        self.peakBitRate = peakBitRate
+        self.namesCodec = namesCodec
+    }
+
+    /// The label YouTube gives this picture, such as "720p" or "1080p60". Nil without a picture.
+    public var qualityLabel: String? {
+        rank.map { $0.fps > 0 ? "\($0.lines)p\($0.fps)" : "\($0.lines)p" }
+    }
+
+    /// The picture's step, such as 1080, and its frame rate when the label shows it (48 and up).
+    fileprivate var rank: (lines: Int, fps: Int)? {
+        guard width > 0, height > 0 else { return nil }
+        // YouTube names a video by the 16:9 frame it fills, so 1920×800 is 1080p and a vertical
+        // 1080×1920 is 1080p, then rounds to the nearest step.
+        let short = Double(min(width, height)), long = Double(max(width, height))
+        let lines = max(short, long * 9 / 16)
+        let step = Self.steps.min { abs(log(Double($0) / lines)) < abs(log(Double($1) / lines)) }!
+        let fps = Int((frameRate ?? 0).rounded())
+        return (step, fps >= 48 ? fps : 0)
+    }
+
+    private static let steps = [144, 240, 360, 480, 720, 1080, 1440, 2160, 4320]
+}
+
+/// An entry of the Quality menu: every variant that shares a label, such as the H.264 and VP9
+/// encodings of 1080p60, with the limits that keep the player at or below it.
+public struct PlaybackQualityOption: Identifiable, Equatable, Sendable {
+    public let label: String
+    public let maxResolution: CGSize
+    public let maxPeakBitRate: Double
+    public var id: String { label }
+
+    /// One option per label, best first. Variants without a picture, such as audio-only ones, are
+    /// left out, and so are those without a named codec unless the hardware decodes VP9: YouTube's
+    /// 1440p and 2160p are VP9 only, and AVFoundation names no codec for them.
+    public static func options(from variants: [PlaybackVariant], hardwareDecodesVP9: Bool) -> [PlaybackQualityOption] {
+        Dictionary(grouping: variants.filter { $0.rank != nil && ($0.namesCodec || hardwareDecodesVP9) }) { $0.qualityLabel! }
+            .values
+            .sorted { $0[0].rank! > $1[0].rank! }
+            .map { members in
+                PlaybackQualityOption(
+                    label: members[0].qualityLabel!,
+                    maxResolution: CGSize(width: members.map(\.width).max()!, height: members.map(\.height).max()!),
+                    maxPeakBitRate: members.map(\.peakBitRate).max()!
+                )
+            }
+    }
+}
+
+public struct CaptionCue: Equatable, Sendable {
+    public let start: Double
+    public let end: Double
+    public let text: String
+
+    /// Text of every cue active at `seconds` (rolling auto-captions overlap), or `nil` between cues.
+    public static func text(at seconds: Double, in cues: [CaptionCue]) -> String? {
+        let active = cues.filter { $0.start <= seconds && seconds < $0.end }.map(\.text)
+        return active.isEmpty ? nil : active.joined(separator: "\n")
+    }
+}
+
+/// Minimal WebVTT reader for resolver sidecar captions (YouTube timedtext `fmt=vtt`).
+public enum WebVTTParser {
+    public static func parse(_ source: String) -> [CaptionCue] {
+        let normalized = source.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        var cues: [CaptionCue] = []
+        for block in normalized.components(separatedBy: "\n\n") {
+            let lines = block.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+            guard let timingIndex = lines.firstIndex(where: { $0.contains("-->") }) else { continue }
+            let parts = lines[timingIndex].components(separatedBy: "-->")
+            guard parts.count == 2,
+                  let start = timestamp(parts[0].trimmingCharacters(in: .whitespaces)),
+                  let endToken = parts[1].trimmingCharacters(in: .whitespaces).split(separator: " ").first,
+                  let end = timestamp(String(endToken)),
+                  end > start else { continue }
+            let text = lines[(timingIndex + 1)...]
+                .joined(separator: "\n")
+                .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+                .replacingOccurrences(of: "&lt;", with: "<")
+                .replacingOccurrences(of: "&gt;", with: ">")
+                .replacingOccurrences(of: "&nbsp;", with: " ")
+                .replacingOccurrences(of: "&amp;", with: "&")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            cues.append(CaptionCue(start: start, end: end, text: text))
+        }
+        return cues.sorted { $0.start < $1.start }
+    }
+
+    /// `hh:mm:ss.ttt` or `mm:ss.ttt`.
+    static func timestamp(_ token: String) -> Double? {
+        let fields = token.split(separator: ":").map { Double($0) }
+        guard (2...3).contains(fields.count), fields.allSatisfy({ $0 != nil }) else { return nil }
+        return fields.compactMap { $0 }.reduce(0) { $0 * 60 + $1 }
+    }
+}
+
+/// Pluggable player backend protocol.
+/// Baseline for YouTube is `AVPlayerPlaybackEngine` (HLS/fMP4 hardware decode, low RAM, Match Content).
+/// Kept behind this protocol so `libmpv` can be swapped/benchmarked later if 4K VP9/AV1 needs it.
+@MainActor
+public protocol PlaybackEngine: AnyObject {
+    var snapshot: PlaybackSnapshot { get }
+    var onSnapshotChange: ((PlaybackSnapshot) -> Void)? { get set }
+    var onFirstFrame: ((Int) -> Void)? { get set }
+    var onDidSeek: ((Double) -> Void)? { get set }
+
+    func load(url: URL, headers: [String: String], startPosition: Double, title: String, channel: String, qualityLabel: String, asset: AVURLAsset?)
+    func play()
+    func pause()
+    func togglePlayPause()
+    func seek(to seconds: Double)
+    func setRate(_ rate: Float)
+    func stop()
+    func makePlayerView() -> PlatformView
+    /// Resolver sidecar captions for the loaded video; merged with the item's embedded `.legible` options.
+    func selectAudioTrack(id: String?)
+    func setSidecarCaptionTracks(_ tracks: [CaptionTrack])
+    /// Selects a track from `snapshot.captionTracks`, or turns captions off with `nil`. Unknown IDs are ignored.
+    func selectCaptionTrack(id: String?)
+    /// Holds the current video at or below an option from `snapshot.qualityOptions`, or returns
+    /// to Auto with `nil`, from the moment it plays now. Unknown labels are ignored.
+    func selectQuality(label: String?)
+}
+
+/// Native `AVPlayer` implementation for tvOS and macOS:
+/// - Exclusive `.playback` + `.longFormAudio` `AVAudioSession` (AirPods/CEC buttons stay bound here)
+/// - `beginReceivingRemoteControlEvents()` + `MPNowPlayingInfoCenter`
+/// - Guarded `AVDisplayManager` Match Content (linked via `-Wl,-needed_framework,AVKit`)
+/// - Clean EOF vs network stall vs manual seek-past-end classification
+@MainActor
+public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
+    public private(set) var snapshot = PlaybackSnapshot()
+    public var onSnapshotChange: ((PlaybackSnapshot) -> Void)?
+    public var onFirstFrame: ((Int) -> Void)?
+    public var onDidSeek: ((Double) -> Void)?
+
+    /// Replaced after the system restarts its media services, which leaves the old one unable
+    /// to play (see `handleMediaServicesReset`).
+    private var player = AVPlayer()
+    private var mediaServicesWereReset = false
+    private let hostView = PlayerSurfaceView()
+    /// The last good picture while a replacement item loads, so quality changes never go black.
+    private var timeObserver: Any?
+    private var statusObservation: NSKeyValueObservation?
+    private var bufferObservation: NSKeyValueObservation?
+    private var readyDisplayObservation: NSKeyValueObservation?
+    private var endObserver: NSObjectProtocol?
+    private var failObserver: NSObjectProtocol?
+    private var accessLogObserver: NSObjectProtocol?
+    private var presentationSizeObservation: NSKeyValueObservation?
+    /// Every variant of the loaded playlist that has a picture, playable or not, to name the one on screen.
+    private var reportedVariants: [PlaybackVariant] = []
+    /// After a quality change, the playhead stays here until the new item plays past it.
+    private var heldPositionSeconds: Double?
+
+    private var loadStartedAt: Date?
+    private var didReportFirstFrame = false
+    /// Fails a video that has not started within `startTimeLimit` of `load`.
+    private var startLimitTask: Task<Void, Never>?
+    /// AVPlayer waits on a media request that gets no answer for as long as the network holds it,
+    /// a minute and more, with the viewer on the loading screen. After this the video fails with
+    /// Retry instead. A slow but working connection starts well within it.
+    static let startTimeLimit: Duration = .seconds(20)
+    private var pendingSeekSeconds: Double?
+    private var isSeekInFlight = false
+    private var seekGeneration = 0
+    private var lastManualSeekAt: Date?
+    private var stallWatch = PlaybackStallWatch()
+    private var stallWatchTask: Task<Void, Never>?
+    private var audioSessionObservers: [NSObjectProtocol] = []
+    /// The video was playing when another app or the system took the audio, so it resumes after.
+    private var resumeAfterInterruption = false
+    private var desiredRate: Float = 1.0
+    private var currentTitle: String = ""
+    private var currentChannel: String = ""
+
+    // Captions: the user's explicit choice outlives quality switches and carries to the next video when the ID matches.
+    private var sidecarTracks: [CaptionTrack] = []
+    private var embeddedCaptionTracks: [PlaybackCaptionTrack] = []
+    private var embeddedOptions: [String: AVMediaSelectionOption] = [:]
+    /// The item's audio tracks, to find the forced subtitles that go with the one playing.
+    private var audibleGroup: AVMediaSelectionGroup?
+    private var audibleOptions: [String: AVMediaSelectionOption] = [:]
+    private var selectionObserver: NSObjectProtocol?
+    var audioFallbackLanguages: [String] = []
+    private var legibleGroup: AVMediaSelectionGroup?
+    private var hasUserCaptionChoice = false
+    private var preferredCaptionID: String?
+    private var activeSidecarID: String?
+    private var sidecarCues: [CaptionCue] = []
+    private var captionLoadGeneration = 0
+    /// Hands over the item's own subtitles as text, in place of `AVPlayerLayer` drawing them at
+    /// the bottom of the picture, under the playback bar and the panels.
+    private var legibleOutput: (item: AVPlayerItem, output: AVPlayerItemLegibleOutput)?
+    /// The item's own subtitle for the moment playing now, as the output last gave it, whether or
+    /// not it is to show (see `refreshEmbeddedCaption`).
+    private var embeddedCue: [PlaybackCaptionRun] = []
+
+    public override init() {
+        // tvOS decodes VP9 only once the app registers its supplemental decoder, and YouTube's
+        // 1440p and 2160p HLS variants are VP9. Register before the first item is loaded.
+        VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9)
+        super.init()
+        player.automaticallyWaitsToMinimizeStalling = true
+        hostView.playerLayer.player = player
+        hostView.playerLayer.videoGravity = .resizeAspect
+        installObservers()
+        installAudioSessionObservers()
+        stallWatchTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                self?.checkForStall()
+            }
+        }
+    }
+
+    // MARK: - Recovering from a stopped video
+
+    /// Whether the video should be moving now and has what it needs to: it has shown a picture,
+    /// is meant to play, no seek is under way, and media is loaded past where it stands. A video
+    /// waiting on the network is left to AVPlayer, which carries on once the data comes, as it
+    /// did before; one that stands still with media in hand is the stuck case.
+    private var wantsToPlay: Bool {
+        guard let item = player.currentItem, didReportFirstFrame, !isSeekInFlight, pendingSeekSeconds == nil else { return false }
+        switch snapshot.phase {
+        case .playing, .buffering: break
+        default: return false
+        }
+        let now = player.currentTime().seconds
+        guard now.isFinite else { return false }
+        return item.loadedTimeRanges.contains { value in
+            let range = value.timeRangeValue
+            return range.start.seconds <= now + 0.5 && (range.start + range.duration).seconds >= now + Self.stallMediaAhead
+        }
+    }
+
+    /// Media loaded this far past the playhead means the player has something to play.
+    static let stallMediaAhead: Double = 2
+
+    private func checkForStall() {
+        let position = player.currentTime().seconds
+        switch stallWatch.observe(position: position.isFinite ? position : 0, wantsToPlay: wantsToPlay, now: Date()) {
+        case .none:
+            break
+        case .nudge:
+            ProfileTrace.event("stallNudge", ["position": position])
+            // Take the audio again and restart the pipeline where it stands: an output the system
+            // dropped (AirPods that connected and went) leaves the player waiting on it.
+            activateExclusiveAudioSession()
+            let item = player.currentItem
+            let generation = seekGeneration
+            player.seek(to: player.currentTime(), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+                Task { @MainActor in
+                    // Only for the same video, still meant to play: not a seek another replaced,
+                    // nor one the viewer paused or left while it ran. Not `wantsToPlay`: the seek
+                    // can drop the media loaded ahead, and the restart was then skipped.
+                    guard finished, let self, self.player.currentItem === item, self.seekGeneration == generation,
+                          !self.isSeekInFlight, self.pendingSeekSeconds == nil
+                    else { return }
+                    switch self.snapshot.phase {
+                    case .playing, .buffering: self.player.rate = self.desiredRate
+                    default: break
+                    }
+                }
+            }
+        case .fail:
+            ProfileTrace.event("stallFail", ["position": position])
+            player.pause()
+            if position.isFinite { snapshot.positionSeconds = position }
+            snapshot.phase = .failed("Playback stopped and did not start again.")
+            emitSnapshot()
+        }
+    }
+
+    /// Follows the system's audio: AirPods connecting or dropping, and another app taking the sound. Without this the video stood on its picture, said to play.
+    private func installAudioSessionObservers() {
+        #if os(tvOS)
+        let center = NotificationCenter.default
+        let session = AVAudioSession.sharedInstance()
+        audioSessionObservers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: session, queue: .main) { [weak self] note in
+            let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            Task { @MainActor in self?.handleRouteChange(raw.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))) }
+        })
+        audioSessionObservers.append(center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: session, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.handleMediaServicesReset() }
+        })
+        audioSessionObservers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: session, queue: .main) { [weak self] note in
+            let type = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init(rawValue:))
+            let options = AVAudioSession.InterruptionOptions(rawValue: note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0)
+            Task { @MainActor in self?.handleInterruption(type, shouldResume: options.contains(.shouldResume)) }
+        })
+        #endif
+    }
+
+    #if os(tvOS)
+    func handleRouteChange(_ reason: AVAudioSession.RouteChangeReason?) {
+        guard player.currentItem != nil else { return }
+        switch snapshot.phase {
+        case .playing, .buffering: break
+        default: return
+        }
+        ProfileTrace.event("routeChange", ["reason": reason.map { Int($0.rawValue) } ?? -1])
+        if reason == .oldDeviceUnavailable {
+            // The headphones went: the player stops, as on every Apple device, and says so.
+            pause()
+        } else {
+            // A new output, or the old one back: carry on through it.
+            activateExclusiveAudioSession()
+            player.rate = desiredRate
+        }
+    }
+
+    /// The system restarted its audio and video services. The player in hand cannot play any
+    /// more: the video stops with Retry, and the next load builds a new player.
+    func handleMediaServicesReset() {
+        ProfileTrace.event("mediaServicesReset", [:])
+        mediaServicesWereReset = true
+        guard player.currentItem != nil else { return }
+        player.pause()
+        resumeAfterInterruption = false
+        snapshot.phase = .failed("The Apple TV restarted its audio and video. Try again.")
+        emitSnapshot()
+    }
+
+    func handleInterruption(_ type: AVAudioSession.InterruptionType?, shouldResume: Bool) {
+        guard player.currentItem != nil else { return }
+        switch type {
+        case .began:
+            let wasPlaying: Bool
+            switch snapshot.phase {
+            case .playing, .buffering: wasPlaying = true
+            default: wasPlaying = false
+            }
+            // Set after the interruption's own pause, which clears it as any pause does: a Pause
+            // pressed during the interruption then keeps the video paused when it ends.
+            if wasPlaying {
+                pause()
+                resumeAfterInterruption = true
+            }
+        case .ended:
+            if resumeAfterInterruption, shouldResume, player.currentItem != nil { play() }
+            resumeAfterInterruption = false
+        default:
+            break
+        }
+    }
+
+    #endif
+
+    public func makePlayerView() -> PlatformView {
+        hostView
+    }
+
+    #if os(tvOS)
+    private func captureTransitionFrame() {
+        let image = AVPlayerItemVideoOutput()
+        image.setDelegate(nil, queue: nil)
+        if let item = player.currentItem {
+            item.add(image)
+            let time = item.currentTime()
+            if image.hasNewPixelBuffer(forItemTime: time), let buffer = image.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) {
+                let ci = CIImage(cvPixelBuffer: buffer)
+                let context = CIContext()
+                if let cg = context.createCGImage(ci, from: ci.extent) {
+                    snapshot.transitionImage = PlatformImage(cgImage: cg)
+                }
+                emitSnapshot()
+            }
+            item.remove(image)
+        }
+    }
+    #endif
+
+    /// Removes the transition picture only once AVPlayer has a replacement frame.
+    private func clearTransitionFrameIfReady() {
+        guard hostView.playerLayer.isReadyForDisplay else { return }
+        snapshot.transitionImage = nil
+        emitSnapshot()
+    }
+
+    public func load(
+        url: URL,
+        headers: [String: String] = [:],
+        startPosition: Double = 0,
+        title: String,
+        channel: String,
+        qualityLabel: String,
+        asset: AVURLAsset? = nil
+    ) {
+        #if os(tvOS)
+        if player.currentItem != nil { captureTransitionFrame() }
+        #endif
+        tearDownItemObservers()
+        if mediaServicesWereReset { rebuildPlayer() }
+        activateExclusiveAudioSession()
+        // A pause for another app's sound belongs to the video it paused.
+        resumeAfterInterruption = false
+
+        currentTitle = title
+        currentChannel = channel
+        loadStartedAt = Date()
+        didReportFirstFrame = false
+        seekGeneration += 1
+        isSeekInFlight = false
+        let clampedStart = max(0, startPosition)
+        pendingSeekSeconds = clampedStart > 0.5 ? clampedStart : nil
+        heldPositionSeconds = nil
+
+        var options: [String: Any] = [:]
+        if !headers.isEmpty {
+            options["AVURLAssetHTTPHeaderFieldsKey"] = headers
+        }
+        let asset = asset ?? AVURLAsset(url: url, options: options)
+        let item = AVPlayerItem(asset: asset)
+        let criteria = AVPlayerMediaSelectionCriteria(preferredLanguages: [PlaybackAudioTrack.appLanguage] + audioFallbackLanguages,
+                                                      preferredMediaCharacteristics: nil)
+        player.setMediaSelectionCriteria(criteria, forMediaCharacteristic: .audible)
+
+        snapshot = PlaybackSnapshot()
+        snapshot.phase = .loading
+        snapshot.positionSeconds = clampedStart
+        snapshot.rate = desiredRate
+        snapshot.activeQualityLabel = qualityLabel
+        reportedVariants = []
+        resetItemCaptions()
+        snapshot.audioTracks = []
+        snapshot.selectedAudioTrackID = nil
+        snapshot.captionTracks = sidecarTracks.map(PlaybackCaptionTrack.sidecar)
+        emitSnapshot()
+
+        observeItem(item)
+        player.replaceCurrentItem(with: item)
+        player.rate = desiredRate
+        updateNowPlayingInfo()
+
+        startLimitTask?.cancel()
+        startLimitTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.startTimeLimit)
+            // An item that became ready while the app was suspended may not have reported it yet.
+            guard !Task.isCancelled, let self, self.player.currentItem === item, item.status != .readyToPlay,
+                  case .loading = self.snapshot.phase else { return }
+            self.tearDownItemObservers()
+            self.player.replaceCurrentItem(with: nil)
+            self.snapshot.phase = .failed("The video took too long to start.")
+            self.emitSnapshot()
+        }
+    }
+
+    public func play() {
+        activateExclusiveAudioSession()
+        player.rate = desiredRate
+        if case .paused = snapshot.phase {
+            snapshot.phase = .playing
+            emitSnapshot()
+        }
+        updateNowPlayingInfo()
+    }
+
+    public func pause() {
+        resumeAfterInterruption = false
+        player.pause()
+        snapshot.phase = .paused
+        emitSnapshot()
+        updateNowPlayingInfo()
+    }
+
+    public func togglePlayPause() {
+        if player.rate > 0 {
+            pause()
+        } else {
+            play()
+        }
+    }
+
+    public func seek(to seconds: Double) {
+        let clamped = max(0, snapshot.durationSeconds > 0 ? min(snapshot.durationSeconds, seconds) : seconds)
+        lastManualSeekAt = Date()
+        snapshot.positionSeconds = clamped
+        snapshot.isSeeking = true
+        // The item's own subtitle belongs to the place left. The output clears it too, but only
+        // once the seek is under way; the one for the place reached arrives after it.
+        embeddedCue = []
+        refreshEmbeddedCaption()
+        emitSnapshot()
+
+        guard let item = player.currentItem, item.status == .readyToPlay else {
+            // Queue seek until AVPlayerItem becomes ready so pre-ready Lounge seeks are never dropped.
+            pendingSeekSeconds = clamped
+            return
+        }
+
+        performPlayerSeek(to: clamped, notifySeekCallback: true)
+    }
+
+    private func performPlayerSeek(to seconds: Double, notifySeekCallback: Bool) {
+        let clamped = max(0, snapshot.durationSeconds > 0 ? min(snapshot.durationSeconds, seconds) : seconds)
+        heldPositionSeconds = nil
+        seekGeneration += 1
+        let gen = seekGeneration
+        isSeekInFlight = true
+        snapshot.positionSeconds = clamped
+        snapshot.isSeeking = true
+
+        let target = CMTime(seconds: clamped, preferredTimescale: 600)
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+            Task { @MainActor in
+                guard let self, self.seekGeneration == gen else { return }
+                self.isSeekInFlight = false
+                self.snapshot.isSeeking = false
+                let actual = self.player.currentTime().seconds
+                if actual.isFinite, actual >= 0 {
+                    self.snapshot.positionSeconds = actual
+                } else {
+                    self.snapshot.positionSeconds = clamped
+                }
+                // A rewind from EOF leaves AVPlayer paused without a rate change notification.
+                if finished, case .ended(.verifiedAudioVideoEnd) = self.snapshot.phase,
+                   self.snapshot.positionSeconds < self.snapshot.durationSeconds {
+                    self.snapshot.phase = self.player.rate == 0 ? .paused : .playing
+                }
+                self.refreshCaptionText()
+                self.emitSnapshot()
+                self.updateNowPlayingInfo()
+                if finished && notifySeekCallback {
+                    self.onDidSeek?(self.snapshot.positionSeconds)
+                }
+            }
+        }
+    }
+
+    public func setRate(_ rate: Float) {
+        desiredRate = max(0.5, min(2.0, rate))
+        snapshot.rate = desiredRate
+        if player.rate > 0 {
+            player.rate = desiredRate
+        }
+        emitSnapshot()
+        updateNowPlayingInfo()
+    }
+
+    public func stop() {
+        startLimitTask?.cancel()
+        resumeAfterInterruption = false
+        tearDownItemObservers()
+        seekGeneration += 1
+        pendingSeekSeconds = nil
+        isSeekInFlight = false
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        PlaybackPlatform.releaseAudio()
+        clearDisplayCriteria()
+        resetItemCaptions()
+        sidecarTracks = []
+        snapshot.captionTracks = []
+        snapshot.selectedCaptionTrackID = nil
+        reportedVariants = []
+        snapshot.qualityOptions = []
+        snapshot.selectedQualityLabel = nil
+        snapshot.playingQualityLabel = nil
+        snapshot.phase = .ended(.userStopped)
+        emitSnapshot()
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+
+    // MARK: - Captions
+
+    public func setSidecarCaptionTracks(_ tracks: [CaptionTrack]) {
+        sidecarTracks = tracks
+        reconcileCaptionTracks()
+    }
+
+    public func selectCaptionTrack(id: String?) {
+        if let id, !snapshot.captionTracks.contains(where: { $0.id == id }) { return }
+        hasUserCaptionChoice = true
+        preferredCaptionID = id
+        applyCaptionSelection(id)
+    }
+
+    private func resetItemCaptions() {
+        legibleGroup = nil
+        embeddedOptions = [:]
+        audibleGroup = nil
+        audibleOptions = [:]
+        embeddedCaptionTracks = []
+        activeSidecarID = nil
+        sidecarCues = []
+        captionLoadGeneration += 1
+        snapshot.selectedCaptionTrackID = nil
+        snapshot.captionText = nil
+        snapshot.captionRuns = []
+        embeddedCue = []
+    }
+
+    private func discoverEmbeddedCaptions(for item: AVPlayerItem) {
+        Task {
+            let group = try? await item.asset.loadMediaSelectionGroup(for: .legible)
+            let audible = try? await item.asset.loadMediaSelectionGroup(for: .audible)
+            guard player.currentItem === item else { return }
+            audibleGroup = audible
+            if let audible {
+                audibleOptions = Dictionary(uniqueKeysWithValues: audible.options.enumerated().map { index, option in
+                    ("audio_\(index)", option)
+                })
+                snapshot.audioTracks = audible.options.enumerated().map { index, option in
+                    PlaybackAudioTrack(id: "audio_\(index)", label: option.displayName,
+                                       languageCode: option.extendedLanguageTag)
+                }
+                // YouTube often puts the original last, below the visible Settings rows.
+                let language = PlaybackAudioTrack.appLanguage
+                snapshot.audioTracks.sort {
+                    PlaybackAudioTrack.matches($0.languageCode, language) && !PlaybackAudioTrack.matches($1.languageCode, language)
+                }
+                refreshAudioSelection()
+            }
+            if let group {
+                let options = AVMediaSelectionGroup.mediaSelectionOptions(
+                    from: group.options,
+                    withoutMediaCharacteristics: [.containsOnlyForcedSubtitles]
+                )
+                var tracks: [PlaybackCaptionTrack] = []
+                var map: [String: AVMediaSelectionOption] = [:]
+                for option in options {
+                    let tag = option.extendedLanguageTag ?? option.locale?.identifier ?? option.displayName
+                    var id = "embedded:\(tag)"
+                    var n = 2
+                    while map[id] != nil { id = "embedded:\(tag)#\(n)"; n += 1 }
+                    map[id] = option
+                    tracks.append(PlaybackCaptionTrack(id: id, label: option.displayName, languageCode: option.extendedLanguageTag, isEmbedded: true))
+                }
+                legibleGroup = group
+                embeddedOptions = map
+                embeddedCaptionTracks = tracks
+            }
+            reconcileCaptionTracks()
+        }
+    }
+
+    public func selectAudioTrack(id: String?) {
+        guard let group = audibleGroup, let item = player.currentItem else { return }
+        if let id {
+            guard let option = audibleOptions[id] else { return }
+            item.select(option, in: group)
+        } else {
+            item.selectMediaOptionAutomatically(in: group)
+        }
+        refreshAudioSelection()
+    }
+
+    private func refreshAudioSelection() {
+        guard let group = audibleGroup, let item = player.currentItem else { return }
+        let id = item.currentMediaSelection.selectedMediaOption(in: group)
+            .flatMap { selected in audibleOptions.first { $0.value == selected }?.key }
+        guard id != snapshot.selectedAudioTrackID else { return }
+        snapshot.selectedAudioTrackID = id
+        emitSnapshot()
+    }
+
+    /// Rebuilds the track list and re-applies the user's choice (or mirrors AVFoundation's automatic pick).
+    private func reconcileCaptionTracks() {
+        snapshot.captionTracks = PlaybackCaptionTrack.merged(embedded: embeddedCaptionTracks, sidecars: sidecarTracks)
+        let desired: String?
+        if hasUserCaptionChoice {
+            desired = preferredCaptionID.flatMap { id in snapshot.captionTracks.contains { $0.id == id } ? id : nil }
+        } else if let group = legibleGroup, let selected = player.currentItem?.currentMediaSelection.selectedMediaOption(in: group) {
+            desired = embeddedOptions.first { $0.value == selected }?.key
+        } else {
+            desired = nil
+        }
+        applyCaptionSelection(desired)
+    }
+
+    private func applyCaptionSelection(_ id: String?) {
+        snapshot.selectedCaptionTrackID = id
+        if let group = legibleGroup, let item = player.currentItem {
+            let playing = item.currentMediaSelection.selectedMediaOption(in: group)
+            if let id, let option = embeddedOptions[id] {
+                item.select(option, in: group)
+            } else if id == nil, let forced = forcedOption(in: group, of: item) {
+                // Off: the forced subtitles stay, as they do in every player.
+                item.select(forced, in: group)
+            } else if group.allowsEmptySelection {
+                item.select(nil, in: group)
+            }
+            // The subtitle the output last gave is the playing track's: kept while that track
+            // plays on, as when the choice follows the system's, and dropped with it.
+            if item.currentMediaSelection.selectedMediaOption(in: group) != playing { embeddedCue = [] }
+        }
+        if let id, let track = sidecarTracks.first(where: { PlaybackCaptionTrack.sidecar($0).id == id }) {
+            if activeSidecarID != id { loadSidecarCues(track, id: id) }
+        } else {
+            activeSidecarID = nil
+            sidecarCues = []
+            captionLoadGeneration += 1
+            refreshEmbeddedCaption()
+        }
+        emitSnapshot()
+    }
+
+    private func loadSidecarCues(_ track: CaptionTrack, id: String) {
+        activeSidecarID = id
+        sidecarCues = []
+        snapshot.captionText = nil
+        snapshot.captionRuns = []
+        captionLoadGeneration += 1
+        let generation = captionLoadGeneration
+        Task {
+            guard let (data, _) = try? await URLSession.shared.data(from: track.url),
+                  let text = String(data: data, encoding: .utf8) else { return }
+            let cues = WebVTTParser.parse(text)
+            guard captionLoadGeneration == generation else { return }
+            sidecarCues = cues
+            refreshCaptionText()
+            emitSnapshot()
+        }
+    }
+
+    private func refreshCaptionText() {
+        guard activeSidecarID != nil else { return }
+        snapshot.captionText = CaptionCue.text(at: snapshot.positionSeconds, in: sidecarCues)
+    }
+
+    /// The item's own subtitle for the moment playing now; none when the last one ends.
+    private func showEmbeddedCaption(_ runs: [PlaybackCaptionRun], from output: AVPlayerItemLegibleOutput) {
+        guard legibleOutput?.output === output else { return }
+        embeddedCue = runs
+        let shown = snapshot.captionRuns
+        refreshEmbeddedCaption()
+        if snapshot.captionRuns != shown { emitSnapshot() }
+    }
+
+    /// The forced subtitles that go with the audio playing: the lines a film needs whatever the
+    /// viewer chose, such as speech in another language or a sign. The app does not offer them as
+    /// a track; they play when no subtitles are chosen. Nil when the stream has none.
+    private func forcedOption(in group: AVMediaSelectionGroup, of item: AVPlayerItem) -> AVMediaSelectionOption? {
+        let forced = group.options.filter { $0.hasMediaCharacteristic(.containsOnlyForcedSubtitles) }
+        guard !forced.isEmpty else { return nil }
+        // AVFoundation matches them to the audio itself. Its choice is taken where it is a
+        // forced track; it is a full one when the system's setting asks for subtitles always.
+        item.selectMediaOptionAutomatically(in: group)
+        if let automatic = item.currentMediaSelection.selectedMediaOption(in: group), forced.contains(automatic) {
+            return automatic
+        }
+        let audio = audibleGroup.flatMap { item.currentMediaSelection.selectedMediaOption(in: $0) }
+        if let language = audio?.locale?.language.languageCode {
+            return forced.first { $0.locale?.language.languageCode == language }
+        }
+        // The audio names no language, as a stream with one unlabelled audio track does not:
+        // the forced track in the viewer's own language, by their order of preference.
+        return AVMediaSelectionGroup.mediaSelectionOptions(
+            from: forced,
+            filteredAndSortedAccordingToPreferredLanguages: Locale.preferredLanguages
+        ).first
+    }
+
+    /// Whether the item's own subtitles are to show: those of the track the viewer chose, or the
+    /// system chose for them, while it is the track the item plays. Off shows only forced
+    /// subtitles, and none of a full track, also when the stream does not let its track be turned
+    /// off. A chosen sidecar track shows its own cues instead.
+    private var showsEmbeddedCues: Bool {
+        guard activeSidecarID == nil, let group = legibleGroup, let item = player.currentItem,
+              let playing = item.currentMediaSelection.selectedMediaOption(in: group) else { return false }
+        if let id = snapshot.selectedCaptionTrackID { return embeddedOptions[id] == playing }
+        return playing.hasMediaCharacteristic(.containsOnlyForcedSubtitles)
+    }
+
+    /// Puts the item's own subtitle in the snapshot, or takes it out when it is not to show.
+    /// A chosen sidecar track's cues come from `refreshCaptionText` instead.
+    private func refreshEmbeddedCaption() {
+        guard activeSidecarID == nil else { return }
+        let runs = showsEmbeddedCues ? embeddedCue : []
+        snapshot.captionRuns = runs
+        snapshot.captionText = runs.isEmpty ? nil : runs.map(\.text).joined()
+    }
+
+    // MARK: - Quality
+
+    public func selectQuality(label: String?) {
+        let option = label.flatMap { label in snapshot.qualityOptions.first { $0.label == label } }
+        if label != nil, option == nil { return }
+        guard option?.label != snapshot.selectedQualityLabel else { return }
+        snapshot.selectedQualityLabel = option?.label
+        emitSnapshot()
+        guard let current = player.currentItem else { return }
+
+        // A limit on the playing item shows only after the minute or more it has buffered plays
+        // out, so a new item of the same video takes over at the same moment with the limit set.
+        let item = AVPlayerItem(asset: current.asset)
+        // Quality replaces the item on the same asset. Never carry a playlist index to another video.
+        if let group = audibleGroup, let audio = current.currentMediaSelection.selectedMediaOption(in: group) {
+            item.select(audio, in: group)
+        }
+        item.preferredMaximumResolution = option?.maxResolution ?? .zero
+        item.preferredPeakBitRate = option?.maxPeakBitRate ?? 0
+        if isSeekInFlight {
+            // The new item finishes the seek once it is ready.
+            seekGeneration += 1
+            isSeekInFlight = false
+            pendingSeekSeconds = snapshot.positionSeconds
+        } else if pendingSeekSeconds == nil {
+            let now = current.currentTime()
+            item.seek(to: now, toleranceBefore: .zero, toleranceAfter: .zero, completionHandler: nil)
+            // For a moment the new item reports the keyframe before `now`; the playhead waits instead.
+            heldPositionSeconds = now.seconds
+        }
+        let wasPlaying = player.rate > 0
+        tearDownItemObservers()
+        // The subtitle the old item's output last gave goes with it. The track chosen stays, and
+        // the new item's output gives its own.
+        embeddedCue = []
+        refreshEmbeddedCaption()
+        emitSnapshot()
+        observeItem(item)
+        player.replaceCurrentItem(with: item)
+        if wasPlaying { player.rate = desiredRate }
+    }
+
+    /// Reads an adaptive playlist's variants into the Quality menu. A single file has none.
+    private func discoverQualities(for item: AVPlayerItem) {
+        guard let asset = item.asset as? AVURLAsset else { return }
+        Task {
+            let variants = (try? await asset.load(.variants)) ?? []
+            guard player.currentItem === item else { return }
+            reportedVariants = variants.compactMap { variant in
+                guard let video = variant.videoAttributes, let peak = variant.peakBitRate else { return nil }
+                return PlaybackVariant(
+                    width: Int(video.presentationSize.width.rounded()),
+                    height: Int(video.presentationSize.height.rounded()),
+                    frameRate: video.nominalFrameRate,
+                    peakBitRate: peak,
+                    namesCodec: !video.codecTypes.isEmpty
+                )
+            }
+            // The library's resource loader includes only codecs the device can decode. Its
+            // custom-scheme variants may not expose codecTypes to AVFoundation, so do not drop
+            // them for lacking that metadata.
+            let generatedHLS = asset.url.scheme == "yttv-hls"
+            snapshot.qualityOptions = PlaybackQualityOption.options(
+                from: reportedVariants,
+                hardwareDecodesVP9: generatedHLS || VTIsHardwareDecodeSupported(kCMVideoCodecType_VP9)
+            )
+            refreshPlayingQuality()
+            emitSnapshot()
+        }
+    }
+
+    /// Names the variant on screen: one of the picture's size, at the bit rate the access log reports.
+    private func refreshPlayingQuality() {
+        guard let item = player.currentItem, !reportedVariants.isEmpty else { return }
+        let size = item.presentationSize
+        let bitRate = item.accessLog()?.events.last?.indicatedBitrate ?? 0
+        let sameSize = reportedVariants.filter { CGFloat($0.width) == size.width && CGFloat($0.height) == size.height }
+        let candidates = sameSize.isEmpty && bitRate > 0 ? reportedVariants : sameSize
+        let playing = candidates.min { abs($0.peakBitRate - bitRate) < abs($1.peakBitRate - bitRate) }
+        snapshot.playingQualityLabel = playing?.qualityLabel
+    }
+
+    // MARK: - Observers
+
+    private func installObservers() {
+        installTimeObserver()
+        readyDisplayObservation = hostView.playerLayer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] layer, _ in
+            guard layer.isReadyForDisplay else { return }
+            Task { @MainActor in
+                self?.recordFirstFrameIfNeeded()
+                self?.clearTransitionFrameIfReady()
+            }
+        }
+    }
+
+    private func installTimeObserver() {
+        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+        timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            Task { @MainActor in
+                self?.handlePeriodicTick(time: time)
+            }
+        }
+    }
+
+    /// A fresh player in place of one the media services reset left behind, with the audio
+    /// session set up again, as Apple asks after a reset.
+    private func rebuildPlayer() {
+        if let timeObserver { player.removeTimeObserver(timeObserver) }
+        timeObserver = nil
+        player.replaceCurrentItem(with: nil)
+        player = AVPlayer()
+        player.automaticallyWaitsToMinimizeStalling = true
+        hostView.playerLayer.player = player
+        installTimeObserver()
+        PlaybackPlatform.setPlaybackCategory()
+        mediaServicesWereReset = false
+    }
+
+    private func observeItem(_ item: AVPlayerItem) {
+        selectionObserver = NotificationCenter.default.addObserver(
+            forName: AVPlayerItem.mediaSelectionDidChangeNotification, object: item, queue: .main
+        ) { [weak self, weak item] _ in
+            Task { @MainActor in
+                guard let self, let item, self.player.currentItem === item else { return }
+                self.refreshAudioSelection()
+            }
+        }
+        // Only where the player draws the bar and the panels over the picture. The Mac's player
+        // leaves its subtitles to the video layer.
+        #if os(tvOS)
+        let output = AVPlayerItemLegibleOutput()
+        output.suppressesPlayerRendering = true
+        output.setDelegate(self, queue: .main)
+        item.add(output)
+        legibleOutput = (item, output)
+        #endif
+        statusObservation = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
+            Task { @MainActor in
+                guard let self, self.player.currentItem === observed else { return }
+                switch observed.status {
+                case .readyToPlay:
+                    let dur = observed.duration.seconds
+                    if dur.isFinite, dur > 0 {
+                        self.snapshot.durationSeconds = dur
+                    }
+                    self.recordFirstFrameIfNeeded()
+                    self.applyDisplayCriteriaIfAvailable(for: observed)
+                    self.discoverEmbeddedCaptions(for: observed)
+                    self.discoverQualities(for: observed)
+                    self.snapshot.phase = self.player.rate > 0 ? .playing : .paused
+                    if let target = self.pendingSeekSeconds {
+                        self.pendingSeekSeconds = nil
+                        self.emitSnapshot()
+                        self.performPlayerSeek(to: target, notifySeekCallback: true)
+                    } else {
+                        self.emitSnapshot()
+                        self.updateNowPlayingInfo()
+                    }
+                case .failed:
+                    let msg = observed.error?.localizedDescription ?? "Playback failed"
+                    self.snapshot.phase = .failed(msg)
+                    self.emitSnapshot()
+                default:
+                    break
+                }
+            }
+        }
+
+        bufferObservation = item.observe(\.isPlaybackBufferEmpty, options: [.new]) { [weak self] observed, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if observed.isPlaybackBufferEmpty && self.player.rate > 0 {
+                    self.snapshot.phase = .buffering
+                    self.emitSnapshot()
+                }
+            }
+        }
+
+        endObserver = NotificationCenter.default.addObserver(
+            forName: AVPlayerItem.didPlayToEndTimeNotification,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                let reason: PlaybackEndReason
+                if let seekAt = self.lastManualSeekAt, Date().timeIntervalSince(seekAt) < 1.5 {
+                    reason = .seekedPastEnd
+                } else {
+                    reason = .verifiedAudioVideoEnd
+                }
+                self.snapshot.phase = .ended(reason)
+                self.emitSnapshot()
+            }
+        }
+
+        // The access log starts an entry at each variant switch; the picture's size changes once it shows.
+        accessLogObserver = NotificationCenter.default.addObserver(
+            forName: AVPlayerItem.newAccessLogEntryNotification,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.refreshPlayingQuality()
+                self.emitSnapshot()
+            }
+        }
+        presentationSizeObservation = item.observe(\.presentationSize, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.refreshPlayingQuality()
+                self.emitSnapshot()
+            }
+        }
+
+        failObserver = NotificationCenter.default.addObserver(
+            forName: AVPlayerItem.failedToPlayToEndTimeNotification,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.snapshot.phase = .ended(.networkInterruption)
+                self.emitSnapshot()
+            }
+        }
+    }
+
+    private func tearDownItemObservers() {
+        if let selectionObserver { NotificationCenter.default.removeObserver(selectionObserver) }
+        selectionObserver = nil
+        if let legibleOutput {
+            legibleOutput.output.setDelegate(nil, queue: nil)
+            legibleOutput.item.remove(legibleOutput.output)
+        }
+        legibleOutput = nil
+        statusObservation?.invalidate()
+        statusObservation = nil
+        bufferObservation?.invalidate()
+        bufferObservation = nil
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        endObserver = nil
+        if let failObserver { NotificationCenter.default.removeObserver(failObserver) }
+        failObserver = nil
+        if let accessLogObserver { NotificationCenter.default.removeObserver(accessLogObserver) }
+        accessLogObserver = nil
+        presentationSizeObservation?.invalidate()
+        presentationSizeObservation = nil
+    }
+
+    private func handlePeriodicTick(time: CMTime) {
+        if isSeekInFlight || pendingSeekSeconds != nil {
+            return
+        }
+        let secs = time.seconds
+        guard secs.isFinite, secs >= 0 else { return }
+        // A new item reports its target, then the keyframe before it, then plays on from the target.
+        if let held = heldPositionSeconds, secs > held + 0.01 {
+            heldPositionSeconds = nil
+        }
+        if heldPositionSeconds == nil {
+            snapshot.positionSeconds = secs
+        }
+        if let item = player.currentItem {
+            let dur = item.duration.seconds
+            if dur.isFinite, dur > 0 {
+                snapshot.durationSeconds = dur
+            }
+            if let lastRange = item.loadedTimeRanges.last?.timeRangeValue {
+                let end = (lastRange.start + lastRange.duration).seconds
+                if end.isFinite {
+                    snapshot.bufferedSeconds = end
+                }
+            }
+            if player.rate > 0 && item.status == .readyToPlay {
+                if case .buffering = snapshot.phase, item.isPlaybackLikelyToKeepUp {
+                    snapshot.phase = .playing
+                } else if case .loading = snapshot.phase {
+                    snapshot.phase = .playing
+                }
+            }
+        }
+        refreshCaptionText()
+        emitSnapshot()
+    }
+
+    private func recordFirstFrameIfNeeded() {
+        guard !didReportFirstFrame, let started = loadStartedAt else { return }
+        didReportFirstFrame = true
+        let ms = max(1, Int(Date().timeIntervalSince(started) * 1000))
+        snapshot.firstFrameMs = ms
+        emitSnapshot()
+        onFirstFrame?(ms)
+    }
+
+    // MARK: - Audio Focus, Now Playing & Match Content
+
+    /// Sets the audio session's category ahead of the first video, off the main thread. The first
+    /// time, setting it blocked the main thread for about 45 ms in the frame where that video
+    /// loaded (simulator figure). Setting a category does not take audio from other apps; only
+    /// activating the session, when a video loads, does.
+    nonisolated public static func prepareAudioSession() {
+        Task.detached(priority: .utility) {
+            // Clear of the frames that lay out Home's topics as they land.
+            try? await Task.sleep(for: .seconds(2))
+            let start = Date()
+            setPlaybackCategory()
+            ProfileTrace.event("audioPrepared", ["ms": Int(Date().timeIntervalSince(start) * 1000)])
+        }
+    }
+
+    nonisolated private static func setPlaybackCategory() {
+        PlaybackPlatform.setPlaybackCategory()
+    }
+
+    private func activateExclusiveAudioSession() {
+        PlaybackPlatform.activateExclusiveAudio()
+    }
+
+    private func updateNowPlayingInfo() {
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: currentTitle,
+            MPMediaItemPropertyArtist: currentChannel,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: snapshot.positionSeconds,
+            MPNowPlayingInfoPropertyPlaybackRate: player.rate,
+        ]
+        if snapshot.durationSeconds > 0 {
+            info[MPMediaItemPropertyPlaybackDuration] = snapshot.durationSeconds
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    private func applyDisplayCriteriaIfAvailable(for item: AVPlayerItem) {
+        PlaybackPlatform.matchDisplay(to: item, in: hostView)
+    }
+
+    private func clearDisplayCriteria() {
+        PlaybackPlatform.clearDisplayMatch(in: hostView)
+    }
+
+    private func emitSnapshot() {
+        onSnapshotChange?(snapshot)
+    }
+}
+
+extension AVPlayerPlaybackEngine: AVPlayerItemLegibleOutputPushDelegate {
+    // Both are called on the main queue (see `observeItem`).
+    public nonisolated func legibleOutput(
+        _ output: AVPlayerItemLegibleOutput,
+        didOutputAttributedStrings strings: [NSAttributedString],
+        nativeSampleBuffers nativeSamples: [Any],
+        forItemTime itemTime: CMTime
+    ) {
+        let runs = PlaybackCaptionRun.runs(of: strings)
+        MainActor.assumeIsolated { showEmbeddedCaption(runs, from: output) }
+    }
+
+    /// A seek: what was showing belongs to the place left.
+    public nonisolated func outputSequenceWasFlushed(_ output: AVPlayerItemOutput) {
+        MainActor.assumeIsolated {
+            guard let legible = output as? AVPlayerItemLegibleOutput else { return }
+            showEmbeddedCaption([], from: legible)
+        }
+    }
+}
+
+extension PlaybackCaptionRun {
+    /// The lines the output gives for one moment, one under the other, each stretch with the
+    /// colours, weight, slant, underline, size and typeface the system resolved for it.
+    static func runs(of lines: [NSAttributedString]) -> [PlaybackCaptionRun] {
+        var runs: [PlaybackCaptionRun] = []
+        for line in lines {
+            let whole = line.string as NSString
+            let kept = whole.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !kept.isEmpty else { continue }
+            if !runs.isEmpty { runs[runs.count - 1].text += "\n" }
+            let range = whole.range(of: kept)
+            line.enumerateAttributes(in: range) { attributes, part, _ in
+                func value(_ key: CFString) -> Any? { attributes[NSAttributedString.Key(key as String)] }
+                func color(_ key: CFString) -> Color? {
+                    guard let argb = (value(key) as? [NSNumber])?.map(\.doubleValue), argb.count == 4 else { return nil }
+                    return Color(red: argb[1], green: argb[2], blue: argb[3], alpha: argb[0])
+                }
+                func flag(_ key: CFString) -> Bool { (value(key) as? NSNumber)?.boolValue ?? false }
+                var run = PlaybackCaptionRun(text: whole.substring(with: part))
+                run.foreground = color(kCMTextMarkupAttribute_ForegroundColorARGB)
+                // Behind the whole subtitle, and behind this stretch's letters. A style without
+                // a background gives both as clear, which is kept.
+                run.background = color(kCMTextMarkupAttribute_BackgroundColorARGB)
+                run.characterBackground = color(kCMTextMarkupAttribute_CharacterBackgroundColorARGB)
+                run.isBold = flag(kCMTextMarkupAttribute_BoldStyle)
+                run.isItalic = flag(kCMTextMarkupAttribute_ItalicStyle)
+                run.isUnderlined = flag(kCMTextMarkupAttribute_UnderlineStyle)
+                if let percent = (value(kCMTextMarkupAttribute_RelativeFontSize) as? NSNumber)?.doubleValue, percent > 0 {
+                    run.relativeSize = percent / 100
+                }
+                if let percent = (value(kCMTextMarkupAttribute_BaseFontSizePercentageRelativeToVideoHeight) as? NSNumber)?.doubleValue, percent > 0 {
+                    run.baseSizeFraction = percent / 100
+                }
+                run.fontFamily = value(kCMTextMarkupAttribute_FontFamilyName) as? String
+                if let generic = value(kCMTextMarkupAttribute_GenericFontFamilyName) as? String {
+                    switch generic as CFString {
+                    case kCMTextMarkupGenericFontName_Serif, kCMTextMarkupGenericFontName_ProportionalSerif:
+                        run.genericFamily = .serif
+                    case kCMTextMarkupGenericFontName_SansSerif, kCMTextMarkupGenericFontName_ProportionalSansSerif:
+                        run.genericFamily = .sansSerif
+                    case kCMTextMarkupGenericFontName_Monospace: run.genericFamily = .monospace
+                    case kCMTextMarkupGenericFontName_MonospaceSerif: run.genericFamily = .monospaceSerif
+                    case kCMTextMarkupGenericFontName_MonospaceSansSerif: run.genericFamily = .monospaceSansSerif
+                    case kCMTextMarkupGenericFontName_Casual: run.genericFamily = .casual
+                    case kCMTextMarkupGenericFontName_Cursive: run.genericFamily = .cursive
+                    case kCMTextMarkupGenericFontName_Fantasy: run.genericFamily = .fantasy
+                    case kCMTextMarkupGenericFontName_SmallCapital: run.genericFamily = .smallCapital
+                    default: break
+                    }
+                }
+                if let edge = value(kCMTextMarkupAttribute_CharacterEdgeStyle) as? String {
+                    switch edge as CFString {
+                    case kCMTextMarkupCharacterEdgeStyle_Uniform: run.edge = .outline
+                    case kCMTextMarkupCharacterEdgeStyle_DropShadow: run.edge = .dropShadow
+                    case kCMTextMarkupCharacterEdgeStyle_Raised: run.edge = .raised
+                    case kCMTextMarkupCharacterEdgeStyle_Depressed: run.edge = .depressed
+                    default: run.edge = .none
+                    }
+                }
+                runs.append(run)
+            }
+        }
+        return runs
+    }
+}

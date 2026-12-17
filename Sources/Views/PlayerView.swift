@@ -1,0 +1,260 @@
+import SwiftUI
+import TVPlayerKit
+import TVUIKit
+
+struct PlayerView: View {
+    @State private var session: YouTubePlayerSession
+    @Environment(\.scenePhase) private var scenePhase
+
+    init(appState: AppState, video: YouTubeVideo) {
+        _session = State(initialValue: YouTubePlayerSession(app: appState, video: video))
+    }
+
+    var body: some View {
+        PlayerScreen(session: session) { panel, model in
+            if case .custom(let id) = panel, let selection = YouTubePanel(rawValue: id) {
+                YouTubePlayerPanel(panel: selection, appState: session.app, chapters: session.chapters, model: model)
+            }
+        } overlay: { model in
+            YouTubePlayerOverlay(appState: session.app, model: model)
+                .onAppear { session.app.playerControls = model }
+                .task(id: session.nextVideo?.id) { await session.countDown() }
+        }
+        .withYouTubePlayerHost()
+        .environment(\.tvAccent, Theme.youtubeRed)
+        .environment(\.tvArtwork, TVArtworkProvider(id: "youtube") { request in
+            AnyView(Artwork(url: request.artwork.url, maxPixelSize: request.maxPixelSize,
+                            tintHex: request.artwork.tintHex, placeholderSymbol: request.placeholderSymbol))
+        })
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("player_screen")
+        // A replacement video surface may have missed the original background transition.
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { session.appActiveChanged(true) }
+        }
+        .onDisappear {
+            session.app.playerControls = nil
+            session.setKeepAwake(false)
+        }
+    }
+}
+
+/// AppState publishes snapshots for either backend and owns watch progress and SponsorBlock.
+@MainActor @Observable
+final class YouTubePlayerSession: PlayerSession, PlayerEngine {
+    let app: AppState
+    private let initialVideo: YouTubeVideo
+    private let commands = PlayerMediaCommands()
+    private var pauseOnStart = false
+    private var backgrounded = false
+    private var keepAwake = false
+    private(set) var autoNextPhase: PlayerAutoNextPhase = .idle
+
+    init(app: AppState, video: YouTubeVideo) {
+        self.app = app
+        initialVideo = video
+    }
+
+    private var video: YouTubeVideo { app.activeVideo ?? initialVideo }
+    private var snapshot: PlaybackSnapshot { app.playerSnapshot }
+    var engine: any PlayerEngine { self }
+    var videoSurfaceID: ObjectIdentifier { ObjectIdentifier(app.playbackEngine) }
+    var status: PlaybackStatus {
+        switch snapshot.phase {
+        case .idle: .idle
+        case .loading: .loading
+        case .playing: .playing
+        case .paused: .paused
+        case .buffering: .buffering
+        case .ended: .ended
+        case .failed(let message): .failed(message)
+        }
+    }
+    var currentTime: Double { snapshot.positionSeconds }
+    var displayDuration: Double { max(snapshot.durationSeconds, app.activeStream?.durationSeconds ?? video.durationSeconds) }
+    var isPaused: Bool { snapshot.phase == .paused }
+    var isAwaitingFirstFrame: Bool {
+        status == .idle || status == .loading || (status == .buffering && snapshot.firstFrameMs == nil)
+    }
+    var eofReached: Bool {
+        // With a successor the kit resumes a rewind when EOF clears, after the seek lands.
+        // Without one, clear EOF immediately to cancel the player's auto-close timer.
+        app.playerError == nil && PlayerUXLogic.isOver(
+            phase: snapshot.phase, isSeekingOrRecovering: isStartingStream || (snapshot.isSeeking && autoplaySuccessor == nil)
+        )
+    }
+    var audioTracks: [MediaTrack] {
+        snapshot.audioTracks.map {
+            MediaTrack(id: $0.id, title: $0.label, languageCode: $0.languageCode,
+                       isSelected: $0.id == snapshot.selectedAudioTrackID, isSubtitle: false)
+        }
+    }
+    var subtitleTracks: [MediaTrack] {
+        snapshot.captionTracks.map {
+            MediaTrack(id: $0.id, title: $0.label, languageCode: $0.languageCode,
+                       isSelected: $0.id == snapshot.selectedCaptionTrackID, isSubtitle: true)
+        }
+    }
+    func makeVideoSurface() -> PlatformView { app.playbackEngine.makePlayerView() }
+    // YouTube counts down only after playback ends. Holding and releasing that countdown
+    // must not turn the ended item into a paused one or replay it from the beginning.
+    func play() { if status != .ended { app.resumePlayback() } }
+    func pause() { if !autoNextHeld || nextVideo == nil { app.pausePlayback() } }
+    func togglePlayPause() { isPaused ? play() : pause() }
+    func seek(to seconds: Double) {
+        let target = displayDuration > 0 ? min(seconds, displayDuration - 1) : seconds
+        app.seekPlayback(to: max(0, target))
+    }
+    func seekRelative(by deltaSeconds: Double) { seek(to: currentTime + deltaSeconds) }
+    func selectAudioTrack(id: String) { app.playbackEngine.selectAudioTrack(id: id) }
+    func selectSubtitleTrack(id: String?) { app.playbackEngine.selectCaptionTrack(id: id) }
+    var playbackRate: Float { snapshot.rate }
+    func setPlaybackRate(_ rate: Float) { app.setPlaybackRate(rate) }
+
+    var startingTitles: PlayerTitles { PlayerTitles(title: video.channelTitle, subtitle: video.title) }
+    var playingItemID: String? { video.id }
+    var playingTitles: PlayerTitles? {
+        let chapter = PlayerUXLogic.currentChapter(at: currentTime, in: chapters)?.title
+        let detail = [chapter, PlayerUXLogic.qualityStatus(snapshot), PlayerUXLogic.rateLabel(playbackRate)]
+            .compactMap { $0 }.joined(separator: " · ")
+        return PlayerTitles(title: video.channelTitle, subtitle: video.title, detail: detail)
+    }
+    var backdrop: TVArtwork? { TVArtwork(url: video.thumbnailURL ?? video.bannerURL, tintHex: video.accentHex) }
+    var isStartingStream: Bool { app.isResolvingPlayback }
+    var loadingStatus: PlaybackWaitStatus {
+        PlaybackWaitStatus(title: isStartingStream ? "Starting video…" : "Starting playback…", detail: nil)
+    }
+    var bufferingStatus: PlaybackWaitStatus { PlaybackWaitStatus(title: "Buffering", detail: nil) }
+    var errorTitle: String { "Couldn’t Play This Video" }
+    var errorContext: String? { video.title }
+    var errorMessage: String? {
+        if isStartingStream { return nil }
+        if let error = app.playerError { return error }
+        if case .failed(let message) = status { return message }
+        return nil
+    }
+    func retry() { app.retryPlayback(explicitStartPosition: app.playerError == nil ? currentTime : nil) }
+
+    var canChangeSource: Bool { false }
+    var hasEpisodes: Bool { false }
+    var quality: PlayerQuality? {
+        if !snapshot.qualityOptions.isEmpty {
+            return PlayerQuality(
+                choices: snapshot.qualityOptions.map { .init(id: $0.label, title: $0.label) },
+                selectedID: snapshot.selectedQualityLabel,
+                autoDetail: snapshot.playingQualityLabel.map { "Playing \($0)" }
+            )
+        }
+        let labels = app.qualityChoices.compactMap(\.menuLabel)
+        guard labels.count > 1 else { return nil }
+        return PlayerQuality(choices: labels.map { .init(id: $0, title: $0) }, selectedID: app.chosenQualityLabel)
+    }
+    func selectQuality(id: String?) {
+        if snapshot.qualityOptions.isEmpty {
+            app.switchQuality(label: id)
+        } else {
+            app.playbackEngine.selectQuality(label: id)
+        }
+    }
+    var chapters: [VideoChapter] {
+        let chapters = app.activeStream?.chapters ?? []
+        return chapters.isEmpty ? video.chapters : chapters
+    }
+    func seekPreview(at seconds: Double) -> AnyView? {
+        guard let frame = app.activeStream?.storyboard?.frame(at: seconds) else { return nil }
+        return AnyView(StoryboardFrameView(frame: frame))
+    }
+    private var hasQueue: Bool { app.activeQueue.contains { $0.id != video.id } }
+    var downPanel: PlayerPanel? {
+        if hasQueue { return .custom("queue") }
+        return chapters.isEmpty ? nil : .custom("chapters")
+    }
+    var extraPanels: [PlayerPanelButton] {
+        var panels: [PlayerPanelButton] = []
+        if hasQueue { panels.append(.init(id: "queue", title: "Queue", symbol: "rectangle.stack")) }
+        if !chapters.isEmpty { panels.append(.init(id: "chapters", title: "Chapters", symbol: "list.bullet.rectangle")) }
+        return panels
+    }
+    var skipMode: PlayerSkipMode { .off }
+    var skipSegments: [PlayerSkipSegment] { [] }
+    var timelineMarkers: [PlayerTimelineMarker] {
+        var markers = chapters.filter { $0.startSeconds > 0 }.map {
+            PlayerTimelineMarker(start: $0.startSeconds, end: $0.startSeconds, colorHex: "000000")
+        }
+        if app.sponsorBlockEnabled {
+            markers += app.activeSponsorSegments.map {
+                PlayerTimelineMarker(start: $0.startSeconds, end: $0.endSeconds, colorHex: $0.category.markerHex)
+            }
+        }
+        return markers
+    }
+
+    var stillWatchingAfter: Int? {
+        app.stillWatchingLimit == .never ? nil : app.stillWatchingLimit.rawValue
+    }
+    private var autoplaySuccessor: YouTubeVideo? {
+        guard app.autoplayQueue, app.playerError == nil else { return nil }
+        return PlayerUXLogic.upNextVideo(phase: snapshot.phase, currentVideoID: app.activeVideo?.id,
+                                        queue: app.activeQueue, isSeekingOrRecovering: isStartingStream)
+    }
+    var nextVideo: YouTubeVideo? { snapshot.isSeeking ? nil : autoplaySuccessor }
+    var upNext: PlayerUpNext? {
+        // During playback the system Next command is independent of autoplay.
+        guard !eofReached || nextVideo != nil,
+              let index = app.activeQueue.firstIndex(where: { $0.id == video.id }),
+              index + 1 < app.activeQueue.count else { return nil }
+        let nextVideo = app.activeQueue[index + 1]
+        return PlayerUpNext(title: nextVideo.title, shortLabel: nextVideo.title,
+                            artwork: TVArtwork(url: nextVideo.thumbnailURL, tintHex: nextVideo.accentHex))
+    }
+    var previousShortLabel: String? { app.previousVideoForRestartCommand?.title }
+    func playNext() { app.playNextInQueue() }
+    func playPreviousOrRestart() { app.playPreviousOrRestart() }
+    func dismissAutoNext() { autoNextPhase = .dismissed }
+    func autoNextRewound() { if eofReached { dismissAutoNext() } }
+    func autoNextSeekSent() {}
+    private var autoNextHeld = false
+    func autoNextHeldChanged(_ held: Bool) { autoNextHeld = held }
+    func countDown() async {
+        autoNextPhase = .idle
+        guard let id = nextVideo?.id else { return }
+        for remaining in (1...PlayerUXLogic.upNextCountdownSeconds).reversed() {
+            autoNextPhase = .countdown(secondsRemaining: remaining)
+            repeat {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, nextVideo?.id == id, autoNextPhase != .dismissed else { return }
+            } while autoNextHeld
+        }
+        autoNextPhase = .advancing
+        playNext()
+    }
+
+    func noteViewerActivity() {}
+    func closePlayer() { app.exitPlayback() }
+    func activateRemoteCommands(_ handler: @escaping @MainActor (RemoteCommand) -> Void) { commands.activate(handler) }
+    func deactivateRemoteCommands() { commands.deactivate() }
+    // Each backend already publishes Now Playing with its own transport clock.
+    func updateNowPlaying(currentTime: Double, duration: Double, isPlaying: Bool) {}
+    func setKeepAwake(_ awake: Bool) {
+        keepAwake = awake
+        #if os(tvOS)
+        UIApplication.shared.isIdleTimerDisabled = awake && !backgrounded
+        ProfileTrace.event("idleTimer", ["disabled": UIApplication.shared.isIdleTimerDisabled])
+        #endif
+    }
+    func appActiveChanged(_ isActive: Bool) {
+        guard backgrounded == isActive else { return }
+        backgrounded = !isActive
+        setKeepAwake(keepAwake)
+        guard !isActive else { return }
+        pauseOnStart = isStartingStream || isAwaitingFirstFrame
+        if !pauseOnStart && (status == .playing || status == .buffering) { pause() }
+        PlaybackPlatform.releaseAudio()
+    }
+    func playbackDidStart() {
+        guard pauseOnStart || backgrounded else { return }
+        pauseOnStart = false
+        pause()
+        if backgrounded { PlaybackPlatform.releaseAudio() }
+    }
+}

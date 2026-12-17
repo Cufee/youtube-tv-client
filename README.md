@@ -1,0 +1,66 @@
+# Scanline TV
+
+An independent YouTube client for Apple TV and Mac. Browse without an account or sign in for subscriptions, playlists, ratings and watch history. Hold Select on a video to open its details. Press Back to return to the navigation rail. On Mac use the arrow keys, Return, Escape and Space.
+
+| Playback | Settings |
+| --- | --- |
+| ![Paused timeline with generated video](Docs/playback.jpg) | ![Playback, content and remote settings](Docs/settings.jpg) |
+
+Captured in the tvOS simulator with the [local fixtures](#test-with-generated-media).
+
+## Run from a clean checkout
+
+Use Xcode 27.2 with a tvOS 27 simulator, or macOS 26 or later for the Mac target. Install [XcodeGen](https://github.com/yonaskolb/XcodeGen) (tested with 2.49.0). Select the full Xcode toolchain, then run:
+
+```sh
+git clone https://github.com/Cufee/youtube-tv-client.git
+cd youtube-tv-client
+xcodegen generate
+open YouTubeTV.xcodeproj
+```
+
+Select **YouTubeTV** and a tvOS simulator, or **YouTubeTVMac** and My Mac, then press ⌘R. No local configuration, API key, server or account is required. SwiftPM downloads several gigabytes on the first build. Keep the generated project's `Package.resolved` under version control. Change targets in [project.yml](project.yml) and regenerate instead of editing the Xcode project.
+
+For a physical device, copy `Local.xcconfig.example` to `Local.xcconfig`, set `DEVELOPMENT_TEAM` and a unique `TV_BUNDLE_ID` or `MAC_BUNDLE_ID`, and select your device. The [defaults](Defaults.xcconfig) include this optional, ignored file. An automated app build can instead supply `CODE_SIGN_STYLE=Automatic`, `DEVELOPMENT_TEAM` and `PRODUCT_BUNDLE_IDENTIFIER` to `xcodebuild`. Keep your team, bundle ID and signing identity stable for updates and Keychain access. Keep certificates, keys and account credentials outside the checkout. Build settings and Info.plist values are **not secret storage**.
+
+Mac launcher integration is optional. Set `LAUNCHER_FEED_PATH` to a trusted directory to enable borderless presentation, `<bundle id>.ready` and `.quit` notifications, and a local JSON feed with titles, artwork, progress and watch links. Both apps open `youtubetv://watch?v=VIDEO_ID&t=SECONDS`.
+
+On Mac, local resume positions now belong to each bundle ID. Older builds used a shared cache with no owner information. This version leaves that file untouched and starts a new local history rather than importing another installation’s viewing data. Apple TV updates retain the existing store.
+
+## Test with generated media
+
+For repeatable tests, use Python 3.10+ and FFmpeg with lavfi, libx264, AAC, MJPEG, WebVTT and HLS on your PATH. Start the loopback server, wait for its ready message, and leave it running:
+
+```sh
+python3 Scripts/youtube_fixture_server.py --media-dir .fixtures
+```
+
+In another terminal, set `TV_SIM` to a tvOS simulator UDID from `xcrun simctl list devices available`. Run the tests serially because they share the local server:
+
+```sh
+xcodebuild -project YouTubeTV.xcodeproj -scheme YouTubeTV \
+  -destination "id=$TV_SIM" -parallel-testing-enabled NO test
+xcodebuild -project YouTubeTV.xcodeproj -scheme YouTubeTVUITests \
+  -destination "id=$TV_SIM" -parallel-testing-enabled NO \
+  -only-testing:YouTubeTVUITests/YouTubeTVUITests/testRailReachesEveryPageSignedOut test
+```
+
+For a manual tour, add `--fixture-url http://127.0.0.1:44199 --auto-account acct_a` to the scheme's Run arguments. This selects fictional account data and generated video in the same app. Remove the arguments to return to normal use. Tests that explicitly require live services skip by default.
+
+## Network and privacy
+
+The app uses unofficial interfaces that may change or stop working. YouTube and its media hosts receive browsing and playback requests. Google receives partial searches for suggestions. Sign-in and TV pairing are optional. The app caches artwork and resume positions locally and reports watches to YouTube when signed in. Treat caches, screenshots and test logs as private.
+
+SponsorBlock is on by default. It sends a four-character SHA-256 prefix of the video ID to [SponsorBlock](https://sponsor.ajay.app/). You can turn it off in Settings. The fallback resolver is empty by default. Only configure a service you trust: it receives video IDs and supplies media URLs. Never include credentials in its address.
+
+## License and dependencies
+
+[MIT](LICENSE) covers this project's original code, generated icons and test fixtures. The icons can be regenerated with `swift Scripts/render_brand_assets.swift`. No third-party binaries, account implementation, recordings or YouTube artwork are redistributed in the source tree.
+
+| Dependency | Upstream terms |
+| --- | --- |
+| [TVUIKit and TVPlayerKit 0.3.25](https://github.com/Cufee/tv-kit/tree/0.3.25) | [MIT](https://github.com/Cufee/tv-kit/blob/0.3.25/LICENSE) |
+| [YouTubeTVKit 0.3.1](https://github.com/Cufee/youtube-tv-apple/tree/v0.3.1) | [MIT](https://github.com/Cufee/youtube-tv-apple/blob/v0.3.1/LICENSE). Its manifest fetches the checksum-pinned [YouTubeTVCore 0.7.0](https://github.com/Cufee/youtube-tv-core/releases/tag/v0.7.0) under [its own terms](https://github.com/Cufee/youtube-tv-core/blob/v0.7.0/LICENSE). |
+| [MPVKit 1.1.0-n9.0.2](https://github.com/mpvkit/MPVKit/tree/1.1.0-n9.0.2) | The `MPVKit` product uses [LGPLv3 builds](https://github.com/mpvkit/MPVKit/tree/1.1.0-n9.0.2#license). Its bundled libraries have their own terms. The app does not select `MPVKit-GPL`. |
+
+Before distributing a build, review all upstream notices, source and relinking obligations, platform policies and applicable service terms. The source license grants no rights to third-party media, service data or trademarks. YouTube is a trademark of Google LLC. Google does not sponsor or endorse this project.

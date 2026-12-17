@@ -1,0 +1,722 @@
+import Foundation
+import AVFoundation
+import YouTubeTVKit
+
+// MARK: - Core YouTube Domain Models
+
+public struct YouTubeVideo: Identifiable, Hashable, Codable, Sendable {
+    public let id: String
+    public let title: String
+    public var channelID: String
+    public let channelTitle: String
+    /// The channel's avatar, where the list the video came from shows one next to it.
+    public var channelAvatarURL: String?
+    public let descriptionText: String
+    public let thumbnailURL: String?
+    public let bannerURL: String?
+    public let durationSeconds: Double
+    public let publishedYear: Int?
+    public let publishedLabel: String
+    public let viewCountLabel: String
+    public let chapters: [VideoChapter]
+    public let accentHex: String?
+    /// True while the video is an ongoing live stream (shows a LIVE badge instead of a duration).
+    public let isLive: Bool
+    /// True when the item is a YouTube Short (reel/shorts lockup, `/shorts/` URL, or `#shorts` short-form item).
+    public let isShort: Bool
+
+    public init(
+        id: String,
+        title: String,
+        channelID: String = "",
+        channelTitle: String,
+        channelAvatarURL: String? = nil,
+        descriptionText: String = "",
+        thumbnailURL: String? = nil,
+        bannerURL: String? = nil,
+        durationSeconds: Double = 0,
+        publishedYear: Int? = nil,
+        publishedLabel: String = "",
+        viewCountLabel: String = "",
+        chapters: [VideoChapter] = [],
+        accentHex: String? = nil,
+        isLive: Bool = false,
+        isShort: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.channelID = channelID
+        self.channelTitle = channelTitle
+        self.channelAvatarURL = channelAvatarURL
+        self.descriptionText = descriptionText
+        self.thumbnailURL = thumbnailURL
+        self.bannerURL = bannerURL
+        self.durationSeconds = durationSeconds
+        self.publishedYear = publishedYear
+        self.publishedLabel = publishedLabel
+        self.viewCountLabel = viewCountLabel
+        self.chapters = chapters
+        self.accentHex = accentHex
+        self.isLive = isLive
+        self.isShort = isShort
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, channelID, channelTitle, channelAvatarURL, descriptionText, thumbnailURL, bannerURL
+        case durationSeconds, publishedYear, publishedLabel, viewCountLabel, chapters, accentHex, isLive, isShort
+    }
+
+    /// Decodes payloads persisted before `isLive`, `isShort` or `channelAvatarURL` existed.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        channelID = try c.decode(String.self, forKey: .channelID)
+        channelTitle = try c.decode(String.self, forKey: .channelTitle)
+        channelAvatarURL = try c.decodeIfPresent(String.self, forKey: .channelAvatarURL)
+        descriptionText = try c.decode(String.self, forKey: .descriptionText)
+        thumbnailURL = try c.decodeIfPresent(String.self, forKey: .thumbnailURL)
+        bannerURL = try c.decodeIfPresent(String.self, forKey: .bannerURL)
+        durationSeconds = try c.decode(Double.self, forKey: .durationSeconds)
+        publishedYear = try c.decodeIfPresent(Int.self, forKey: .publishedYear)
+        publishedLabel = try c.decode(String.self, forKey: .publishedLabel)
+        viewCountLabel = try c.decode(String.self, forKey: .viewCountLabel)
+        chapters = try c.decode([VideoChapter].self, forKey: .chapters)
+        accentHex = try c.decodeIfPresent(String.self, forKey: .accentHex)
+        isLive = try c.decodeIfPresent(Bool.self, forKey: .isLive) ?? false
+        isShort = try c.decodeIfPresent(Bool.self, forKey: .isShort) ?? false
+    }
+
+    /// True if flagged as a Short by the parser or explicitly tagged `#shorts` / `#short`.
+    public var matchesShortFilter: Bool {
+        if isShort { return true }
+        return Self.containsShortHashtag(title) || Self.containsShortHashtag(descriptionText)
+    }
+
+    public static func containsShortHashtag(_ text: String) -> Bool {
+        guard text.contains("#") else { return false }
+        let lower = text.lowercased()
+        for token in lower.split(whereSeparator: { $0.isWhitespace || $0.isNewline }) {
+            let trimmed = token.trimmingCharacters(in: .punctuationCharacters.subtracting(CharacterSet(charactersIn: "#")))
+            if trimmed == "#shorts" || trimmed == "#short" {
+                return true
+            }
+        }
+        return false
+    }
+
+    public var durationLabel: String {
+        Self.formatDuration(durationSeconds)
+    }
+
+    /// Plain unformatted year string (never locale-comma formatted like "2,026").
+    public var yearLabel: String? {
+        publishedYear.map { String($0) }
+    }
+
+    public static func formatDuration(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds > 0 else { return "0:00" }
+        let total = Int(seconds.rounded(.down))
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%d:%02d", m, s)
+    }
+}
+
+public struct VideoChapter: Identifiable, Hashable, Codable, Sendable {
+    public var id: String { "\(Int(startSeconds))-\(title)" }
+    public let title: String
+    public let startSeconds: Double
+    public let endSeconds: Double
+    /// YouTube's own frame for the chapter, sharper than a storyboard cell.
+    public var thumbnailURL: URL? = nil
+
+    public init(title: String, startSeconds: Double, endSeconds: Double, thumbnailURL: URL? = nil) {
+        self.title = title
+        self.startSeconds = startSeconds
+        self.endSeconds = endSeconds
+        self.thumbnailURL = thumbnailURL
+    }
+}
+
+extension YouTubeVideo {
+    /// The uploading channel, when the video identifies one.
+    public var channel: YouTubeChannel? {
+        channelID.isEmpty ? nil : YouTubeChannel(id: channelID, title: channelTitle)
+    }
+}
+
+public struct YouTubeChannel: Identifiable, Hashable, Codable, Sendable {
+    public let id: String
+    public let title: String
+    public let handle: String?
+    public let subscriberLabel: String
+    public let avatarURL: String?
+    public let uploadsPlaylistID: String?
+    public let likesPlaylistID: String?
+
+    public init(
+        id: String,
+        title: String,
+        handle: String? = nil,
+        subscriberLabel: String = "",
+        avatarURL: String? = nil,
+        uploadsPlaylistID: String? = nil,
+        likesPlaylistID: String? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.handle = handle
+        self.subscriberLabel = subscriberLabel
+        self.avatarURL = avatarURL
+        self.uploadsPlaylistID = uploadsPlaylistID
+        self.likesPlaylistID = likesPlaylistID
+    }
+
+    /// The avatar at `pixels` square. YouTube's pages offer an avatar only small (88 px in a
+    /// list, at most 160 in a channel's header), but the size is part of its address
+    /// (`…=s88-c-k-c0x00ffffff-no-rj`) and YouTube's image hosts serve whichever size is asked
+    /// for. Any other address is returned as it is.
+    public func avatarURL(pixels: Int) -> String? {
+        avatarURL.map { Self.avatarURL($0, pixels: pixels) }
+    }
+
+    static func avatarURL(_ address: String, pixels: Int) -> String {
+        guard var components = URLComponents(string: address),
+              let host = components.host?.lowercased(),
+              host.hasSuffix("googleusercontent.com") || host.hasSuffix("ggpht.com"),
+              // The options follow the last "=" of the path; the size leads them.
+              let size = components.percentEncodedPath.range(of: "=s[0-9]+(?=-[^/=]*$|$)", options: .regularExpression)
+        else { return address }
+        components.percentEncodedPath.replaceSubrange(size, with: "=s\(pixels)")
+        return components.string ?? address
+    }
+}
+
+public enum YouTubeBrowseCategory: String, CaseIterable, Identifiable, Hashable, Codable, Sendable {
+    case news
+    case music
+    case gaming
+    case learning
+    case sports
+    case live
+
+    public var id: String { rawValue }
+
+    public var chipTitle: String {
+        switch self {
+        case .news: return "News"
+        case .music: return "Music"
+        case .gaming: return "Gaming"
+        case .learning: return "Learning"
+        case .sports: return "Sports"
+        case .live: return "Live"
+        }
+    }
+
+    public var shelfTitle: String {
+        switch self {
+        case .news: return "Top Stories & News"
+        case .music: return "Trending Music"
+        case .gaming: return "Gaming"
+        case .learning: return "Science & Learning"
+        case .sports: return "Sports"
+        case .live: return "Live Now"
+        }
+    }
+
+    /// Public YouTube topic/hub channel browse IDs accessible without sign-in or API keys.
+    public var browseID: String {
+        switch self {
+        case .news: return "UCYfdidRxbB8Qhf0Nx7ioOYw"
+        case .music: return "UC-9-kyTW8ZkZNDHQJ6FgpwQ"
+        case .gaming: return "UCOpNcN46UbXVtpKMrmU4Abg"
+        case .learning: return "UCtFRv9O2AHqOZjjynzrv-xg"
+        case .sports: return "UCEgdi0XIXXZ-qJOFPf4JSKw"
+        case .live: return "UC4R8DWoMoI7CAwX8_LjQHig"
+        }
+    }
+}
+
+public struct PublicSearchResult: Equatable, Sendable {
+    public let videos: [YouTubeVideo]
+    public let channels: [YouTubeChannel]
+    /// Token for `PublicYouTubeBrowseClient.fetchContinuation(endpoint: "search", ...)`; it continues
+    /// after the last result on the page, so a `search` limit below the page size skips the rest.
+    public let continuationToken: String?
+
+    public init(videos: [YouTubeVideo], channels: [YouTubeChannel], continuationToken: String? = nil) {
+        self.videos = videos
+        self.channels = channels
+        self.continuationToken = continuationToken
+    }
+}
+
+/// One page of a paginated browse/search feed; `continuationToken` is nil on the last page.
+public struct PublicBrowsePage: Equatable, Sendable {
+    public let videos: [YouTubeVideo]
+    public let channels: [YouTubeChannel]
+    public let continuationToken: String?
+
+    public init(videos: [YouTubeVideo], channels: [YouTubeChannel] = [], continuationToken: String? = nil) {
+        self.videos = videos
+        self.channels = channels
+        self.continuationToken = continuationToken
+    }
+}
+
+public struct PublicVideoContext: Equatable, Sendable {
+    public let videoID: String
+    public let title: String
+    public let descriptionText: String
+    public let channel: YouTubeChannel?
+    public let chapters: [VideoChapter]
+    public let relatedVideos: [YouTubeVideo]
+
+    public init(
+        videoID: String,
+        title: String = "",
+        descriptionText: String = "",
+        channel: YouTubeChannel? = nil,
+        chapters: [VideoChapter] = [],
+        relatedVideos: [YouTubeVideo] = []
+    ) {
+        self.videoID = videoID
+        self.title = title
+        self.descriptionText = descriptionText
+        self.channel = channel
+        self.chapters = chapters
+        self.relatedVideos = relatedVideos
+    }
+}
+
+public struct PublicChannelPage: Equatable, Sendable {
+    public let channel: YouTubeChannel
+    public let bannerURL: String?
+    public let descriptionText: String
+    public let videos: [YouTubeVideo]
+    /// Token for `PublicYouTubeBrowseClient.fetchContinuation(endpoint: "browse", ...)`.
+    public let continuationToken: String?
+
+    public init(
+        channel: YouTubeChannel,
+        bannerURL: String? = nil,
+        descriptionText: String = "",
+        videos: [YouTubeVideo] = [],
+        continuationToken: String? = nil
+    ) {
+        self.channel = channel
+        self.bannerURL = bannerURL
+        self.descriptionText = descriptionText
+        self.videos = videos
+        self.continuationToken = continuationToken
+    }
+}
+
+public struct YouTubePlaylist: Identifiable, Hashable, Codable, Sendable {
+    public let id: String
+    public let title: String
+    public let itemCount: Int
+    public let thumbnailURL: String?
+    public let channelTitle: String
+
+    public init(
+        id: String,
+        title: String,
+        itemCount: Int = 0,
+        thumbnailURL: String? = nil,
+        channelTitle: String = ""
+    ) {
+        self.id = id
+        self.title = title
+        self.itemCount = itemCount
+        self.thumbnailURL = thumbnailURL
+        self.channelTitle = channelTitle
+    }
+}
+
+// MARK: - Shelf State (Pending / Loaded / Empty / Failed are strictly distinct)
+
+public enum ShelfKey: String, CaseIterable, Hashable, Codable, Sendable {
+    case continueWatching
+    case subscriptionsLatest
+    case likedVideos
+    case playlists
+    case customPlaylist
+}
+
+public enum ShelfLoadState<Item: Sendable & Equatable>: Equatable, Sendable {
+    case pending
+    case loaded([Item])
+    case empty(reason: String)
+    case failed(message: String, retryCount: Int)
+
+    public var items: [Item] {
+        if case .loaded(let items) = self { return items }
+        return []
+    }
+
+    public var isPending: Bool {
+        if case .pending = self { return true }
+        return false
+    }
+
+    /// Loaded or known to be empty: nothing left to fetch.
+    public var hasResult: Bool {
+        switch self {
+        case .loaded, .empty: return true
+        case .pending, .failed: return false
+        }
+    }
+}
+
+/// Unique card identity combining shelf and video ID so the same video in two shelves
+/// never collides inside LazyHStack/ForEach or breaks focus memory.
+public struct ShelfVideoEntry: Identifiable, Hashable, Sendable {
+    public let shelfID: String
+    public let video: YouTubeVideo
+
+    public var id: String { "\(shelfID)::\(video.id)" }
+
+    public init(shelfID: String, video: YouTubeVideo) {
+        self.shelfID = shelfID
+        self.video = video
+    }
+}
+
+// MARK: - Configurable Home Destination
+
+public enum HomeDestination: Hashable, Codable, Sendable {
+    case defaultHome
+    case library
+    case playlist(id: String, title: String)
+
+    public var displayTitle: String {
+        switch self {
+        case .defaultHome: return "Home"
+        case .library: return "Library"
+        case .playlist(_, let title): return title
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .defaultHome: return "Featured feed, categories, Continue Watching, and personal shelves"
+        case .library: return "Continue Watching, playlists, and Liked Videos"
+        case .playlist(let id, _): return "Playlist (\(id))"
+        }
+    }
+}
+
+// MARK: - Playback Format & Stream Resolution Models
+
+public struct PlaybackFormat: Identifiable, Hashable, Codable, Sendable {
+    public let id: String
+    public let url: URL
+    public let mimeType: String
+    public let height: Int?
+    public let fps: Double?
+    public let videoCodec: String?
+    public let audioCodec: String?
+    public let isHLS: Bool
+    public let headers: [String: String]
+    /// The picture's width and the stream's bit rate, when the library reports them.
+    public var width: Int?
+    public var bitrate: Int?
+
+    public init(
+        id: String,
+        url: URL,
+        mimeType: String,
+        width: Int? = nil,
+        height: Int? = nil,
+        fps: Double? = nil,
+        bitrate: Int? = nil,
+        videoCodec: String? = nil,
+        audioCodec: String? = nil,
+        isHLS: Bool = false,
+        headers: [String: String] = [:]
+    ) {
+        self.id = id
+        self.url = url
+        self.mimeType = mimeType
+        self.width = width
+        self.bitrate = bitrate
+        self.height = height
+        self.fps = fps
+        self.videoCodec = videoCodec
+        self.audioCodec = audioCodec
+        self.isHLS = isHLS
+        self.headers = headers
+    }
+
+    public var qualityLabel: String {
+        if let height {
+            if let fps, fps >= 48 {
+                return "\(height)p\(Int(fps.rounded()))"
+            }
+            return "\(height)p"
+        }
+        return isHLS ? "Auto HLS" : "Stream"
+    }
+
+    /// YouTube uses short VP9 profile names as well as full codec strings with
+    /// transfer characteristics (16 = PQ, 18 = HLG).
+    public var isHDR: Bool {
+        let codec = videoCodec?.lowercased() ?? ""
+        let fields = codec.split(separator: ".")
+        if codec.hasPrefix("dvh") { return true }
+        if codec.hasPrefix("av01."), fields.count > 7 { return ["16", "18"].contains(fields[7]) }
+        if codec.hasPrefix("vp09."), fields.count > 6 { return ["16", "18"].contains(fields[6]) }
+        return codec.hasPrefix("vp09.02") || codec.hasPrefix("vp9.2")
+    }
+
+    var isVP9: Bool {
+        let codec = videoCodec?.lowercased() ?? ""
+        return codec.hasPrefix("vp9") || codec.hasPrefix("vp09")
+    }
+
+    var isSDRFile: Bool {
+        let codec = videoCodec?.lowercased() ?? ""
+        return !isHLS && !isHDR && (isVP9 || codec.hasPrefix("avc1") || codec.hasPrefix("h264"))
+    }
+
+    /// The name YouTube gives the picture, such as "1080p60" or "2160p60 HDR"; nil without one.
+    public var menuLabel: String? {
+        guard let height, height > 0 else { return nil }
+        let variant = PlaybackVariant(width: width ?? height * 16 / 9, height: height, frameRate: fps, peakBitRate: 0)
+        return variant.qualityLabel.map { isHDR ? "\($0) HDR" : $0 }
+    }
+
+    /// The Quality menu for a video played one file at a time: one entry per picture YouTube
+    /// names, best first, each the highest bit rate of the files the backend in use can play.
+    /// With an HDR file, its SDR twin is left out, as YouTube does on an HDR display.
+    public static func menuChoices(_ formats: [PlaybackFormat], alternateBackend: Bool, hdrCapable: Bool) -> [PlaybackFormat] {
+        let playable = formats.filter { format in
+            guard !format.isHLS, format.menuLabel != nil else { return false }
+            let codec = format.videoCodec?.lowercased() ?? ""
+            if codec.hasPrefix("av01") { return false }
+            if !hdrCapable && !format.isSDRFile { return false }
+            // The alternate backend plays the VP9 picture beside a separate sound; the native
+            // one plays files with both.
+            return alternateBackend == format.isVP9
+        }
+        var best: [String: PlaybackFormat] = [:]
+        for format in playable {
+            let key = format.isHDR ? String(format.menuLabel!.dropLast(4)) : format.menuLabel!
+            if let held = best[key] {
+                let better = (format.isHDR ? 1 : 0, format.bitrate ?? 0) > (held.isHDR ? 1 : 0, held.bitrate ?? 0)
+                if better { best[key] = format }
+            } else {
+                best[key] = format
+            }
+        }
+        return best.values.sorted {
+            (($0.height ?? 0), ($0.fps ?? 0), ($0.bitrate ?? 0)) > (($1.height ?? 0), ($1.fps ?? 0), ($1.bitrate ?? 0))
+        }
+    }
+}
+
+public struct CaptionTrack: Identifiable, Hashable, Codable, Sendable {
+    public let id: String
+    public let languageCode: String
+    public let label: String
+    public let url: URL
+    /// YouTube's speech recognition wrote it, rather than the uploader.
+    public let isAutoGenerated: Bool
+
+    public init(id: String, languageCode: String, label: String, url: URL, isAutoGenerated: Bool = false) {
+        self.id = id
+        self.languageCode = languageCode
+        self.label = label
+        self.url = url
+        self.isAutoGenerated = isAutoGenerated
+    }
+
+    /// `label`, saying "auto-generated" when YouTube's own name for the track doesn't.
+    public static func label(_ name: String, isAutoGenerated: Bool) -> String {
+        isAutoGenerated && !name.localizedCaseInsensitiveContains("auto") ? "\(name) (auto-generated)" : name
+    }
+}
+
+public struct ResolvedStream: Equatable, Codable, Sendable {
+    public let videoID: String
+    public let title: String
+    public let durationSeconds: Double
+    public private(set) var primaryFormat: PlaybackFormat
+    public private(set) var alternateFormats: [PlaybackFormat]
+    public let captions: [CaptionTrack]
+    public let chapters: [VideoChapter]
+    /// Preview frames to show while seeking. Nil when the resolver found none.
+    public let storyboard: VideoStoryboard?
+    public let resolvedAt: Date
+    public let expiresAt: Date
+    public let resolverEngine: String
+    public let resolveLatencyMs: Int
+    /// A library-provided AVFoundation transport for this stream, excluded from persistence.
+    public var playbackAsset: AVURLAsset? = nil
+    /// Original, then provider default, when the app's language is unavailable.
+    public var audioFallbackLanguages: [String] = []
+    public var separateAudio: [MPVSeparateAudio] = []
+    /// Retains the library's resource loader for as long as this stream is in use.
+    public var playableAsset: YouTubeTVPlayableAsset? = nil
+
+    /// Select before loading, so Auto, quality changes and retries all use the same files.
+    func forPlayback(allowHDR: Bool) async throws -> Self {
+        let files = ([primaryFormat] + alternateFormats).filter { allowHDR || $0.isSDRFile }
+        let vp9 = PlaybackFormat.menuChoices(files, alternateBackend: true, hdrCapable: allowHDR).first
+        var selected = self
+        if primaryFormat.isHLS, (vp9?.height ?? 0) <= (primaryFormat.height ?? Int.max) {
+            if allowHDR { return self }
+            // A resolution cap cannot keep an adaptive player on SDR when an HDR
+            // rendition has the same dimensions. Use only a wholly SDR playlist.
+            let asset = playbackAsset ?? AVURLAsset(url: primaryFormat.url, options: ["AVURLAssetHTTPHeaderFieldsKey": primaryFormat.headers])
+            if let variants = try? await asset.load(.variants), !variants.isEmpty,
+               variants.allSatisfy({ $0.videoAttributes?.videoRange == .sdr }) {
+                selected.playbackAsset = asset
+                selected.alternateFormats = []
+                return selected
+            }
+        }
+        if allowHDR && vp9 == nil { return self }
+        var best = vp9
+        if !allowHDR, let native = PlaybackFormat.menuChoices(files, alternateBackend: false, hdrCapable: false).first,
+           (native.height ?? 0, native.fps ?? 0) > (vp9?.height ?? 0, vp9?.fps ?? 0) {
+            best = native
+        }
+        guard let best else {
+            throw StreamResolverError.playbackBlocked("Couldn’t find a playable SDR version. Turn on Allow HDR in Settings to try HDR.")
+        }
+        selected.primaryFormat = best
+        selected.alternateFormats = files.filter { !$0.isHLS && $0.id != best.id && $0.isVP9 == best.isVP9 }
+        selected.playbackAsset = nil
+        selected.playableAsset = nil
+        return selected
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case videoID, title, durationSeconds, primaryFormat, alternateFormats, captions, chapters
+        case storyboard, resolvedAt, expiresAt, resolverEngine, resolveLatencyMs
+    }
+
+    public init(
+        videoID: String,
+        title: String,
+        durationSeconds: Double,
+        primaryFormat: PlaybackFormat,
+        alternateFormats: [PlaybackFormat] = [],
+        captions: [CaptionTrack] = [],
+        chapters: [VideoChapter] = [],
+        storyboard: VideoStoryboard? = nil,
+        resolvedAt: Date = Date(),
+        expiresAt: Date = Date().addingTimeInterval(3600),
+        resolverEngine: String,
+        resolveLatencyMs: Int = 0
+    ) {
+        self.videoID = videoID
+        self.title = title
+        self.durationSeconds = durationSeconds
+        self.primaryFormat = primaryFormat
+        self.alternateFormats = alternateFormats
+        self.captions = captions
+        self.chapters = chapters
+        self.storyboard = storyboard
+        self.resolvedAt = resolvedAt
+        self.expiresAt = expiresAt
+        self.resolverEngine = resolverEngine
+        self.resolveLatencyMs = resolveLatencyMs
+    }
+
+    public static func == (lhs: ResolvedStream, rhs: ResolvedStream) -> Bool {
+        lhs.videoID == rhs.videoID && lhs.title == rhs.title && lhs.durationSeconds == rhs.durationSeconds
+            && lhs.primaryFormat == rhs.primaryFormat && lhs.alternateFormats == rhs.alternateFormats
+            && lhs.captions == rhs.captions && lhs.chapters == rhs.chapters && lhs.storyboard == rhs.storyboard
+            && lhs.resolvedAt == rhs.resolvedAt && lhs.expiresAt == rhs.expiresAt
+            && lhs.resolverEngine == rhs.resolverEngine && lhs.resolveLatencyMs == rhs.resolveLatencyMs
+    }
+
+    public func isFresh(now: Date = Date()) -> Bool {
+        now.addingTimeInterval(120) < expiresAt
+    }
+}
+
+// MARK: - Watch Progress Models (strictly separating local vs verified remote account history)
+
+public enum ProgressOrigin: String, Codable, Hashable, Sendable {
+    case localDeviceOnly = "local_device_only"
+    case verifiedRemoteAccount = "verified_remote_account"
+
+    public var badgeLabel: String {
+        switch self {
+        case .localDeviceOnly: return "This Apple TV"
+        case .verifiedRemoteAccount: return "Account Synced"
+        }
+    }
+}
+
+public struct WatchProgressRecord: Identifiable, Hashable, Codable, Sendable {
+    public var id: String { "\(accountID)::\(videoID)" }
+    public let accountID: String
+    public let videoID: String
+    public let title: String
+    public let channelTitle: String
+    /// Optional so records saved before it existed still decode.
+    public let channelID: String?
+    public let thumbnailURL: String?
+    public let positionSeconds: Double
+    public let durationSeconds: Double
+    public let isCompleted: Bool
+    public let updatedAt: Date
+    public let origin: ProgressOrigin
+    /// When the account's YouTube watch history took this place. Nil when YouTube has not been
+    /// told it.
+    public let reportedAt: Date?
+
+    public init(
+        accountID: String,
+        videoID: String,
+        title: String = "",
+        channelTitle: String = "",
+        channelID: String? = nil,
+        thumbnailURL: String? = nil,
+        positionSeconds: Double,
+        durationSeconds: Double,
+        isCompleted: Bool,
+        updatedAt: Date = Date(),
+        origin: ProgressOrigin,
+        reportedAt: Date? = nil
+    ) {
+        self.accountID = accountID
+        self.videoID = videoID
+        self.title = title
+        self.channelTitle = channelTitle
+        self.channelID = channelID
+        self.thumbnailURL = thumbnailURL
+        self.positionSeconds = positionSeconds
+        self.durationSeconds = durationSeconds
+        self.isCompleted = isCompleted
+        self.updatedAt = updatedAt
+        self.origin = origin
+        self.reportedAt = reportedAt
+    }
+
+    public var fraction: Double {
+        guard durationSeconds > 0 else { return 0 }
+        return min(1, max(0, positionSeconds / durationSeconds))
+    }
+
+    public var remainingLabel: String {
+        let remaining = max(0, durationSeconds - positionSeconds)
+        if isCompleted || remaining < 30 {
+            return "Watched"
+        }
+        // The nearest minute, at least one, and never more whole minutes than the video has:
+        // rounded up, 3:20 left of a 3:24 video read "4 min left" beside its 3:24 badge.
+        let mins = max(1, min(Int((remaining / 60).rounded()), Int(durationSeconds / 60)))
+        return "\(mins) min left"
+    }
+}

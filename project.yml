@@ -1,0 +1,113 @@
+name: YouTubeTV
+options:
+  deploymentTarget:
+    tvOS: "27.0"
+    macOS: "26.0"
+  xcodeVersion: "27.2"
+configFiles:
+  Debug: Defaults.xcconfig
+  Release: Defaults.xcconfig
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    GENERATE_INFOPLIST_FILE: YES
+    DEAD_CODE_STRIPPING: YES
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+packages:
+  TVUIKit:
+    url: https://github.com/Cufee/tv-kit.git
+    exactVersion: "0.3.25"
+  YouTubeTVKit:
+    url: https://github.com/Cufee/youtube-tv-apple.git
+    exactVersion: "0.3.1"
+  MPVKit:
+    url: https://github.com/mpvkit/MPVKit
+    exactVersion: "1.1.0-n9.0.2"
+targetTemplates:
+  Client:
+    type: application
+    sources:
+      - path: Sources
+        excludes: [Resources, MacResources]
+      - path: Sources/Resources
+        buildPhase: resources
+    dependencies:
+      - sdk: AVKit.framework
+      - sdk: JavaScriptCore.framework
+      - package: YouTubeTVKit
+        product: YouTubeTVKit
+      - package: TVUIKit
+        product: TVUIKit
+      - package: TVUIKit
+        product: TVPlayerKit
+      - package: MPVKit
+        product: MPVKit
+    settings:
+      base:
+        INFOPLIST_FILE: Info.plist
+        INFOPLIST_KEY_CFBundleDisplayName: Scanline TV
+targets:
+  YouTubeTV:
+    templates: [Client]
+    platform: tvOS
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(TV_BUNDLE_ID)
+        ASSETCATALOG_COMPILER_APPICON_NAME: "App Icon & Top Shelf Image"
+        # Keep the AVKit category that supplies UIWindow.avDisplayManager in Release.
+        OTHER_LDFLAGS: ["$(inherited)", "-Wl,-needed_framework,AVKit", "-L${TARGET_BUILD_DIR}", "-lyoutube_tv_core"]
+  YouTubeTVMac:
+    templates: [Client]
+    platform: macOS
+    sources:
+      - path: Sources/MacResources
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(MAC_BUNDLE_ID)
+        PRODUCT_NAME: YouTubeTV
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.video
+        ENABLE_HARDENED_RUNTIME: YES
+        OTHER_LDFLAGS: ["$(inherited)", "-L${TARGET_BUILD_DIR}", "-lyoutube_tv_core"]
+  YouTubeTVTests:
+    type: bundle.unit-test
+    platform: tvOS
+    sources: [Tests]
+    dependencies:
+      - target: YouTubeTV
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(TV_BUNDLE_ID).tests
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/YouTubeTV.app/YouTubeTV"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+  YouTubeTVUITests:
+    type: bundle.ui-testing
+    platform: tvOS
+    sources: [UITests]
+    dependencies:
+      - target: YouTubeTV
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(TV_BUNDLE_ID).uitests
+        TEST_TARGET_NAME: YouTubeTV
+schemes:
+  YouTubeTV:
+    build:
+      targets:
+        YouTubeTV: all
+        YouTubeTVTests: [test]
+    test:
+      targets: [YouTubeTVTests]
+  YouTubeTVMac:
+    build:
+      targets:
+        YouTubeTVMac: all
+  YouTubeTVUITests:
+    build:
+      targets:
+        YouTubeTV: all
+        YouTubeTVUITests: [test]
+    test:
+      targets: [YouTubeTVUITests]

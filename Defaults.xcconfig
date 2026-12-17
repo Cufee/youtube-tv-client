@@ -1,0 +1,5 @@
+TV_BUNDLE_ID = org.example.scanline.tv
+MAC_BUNDLE_ID = org.example.scanline.mac
+LAUNCHER_FEED_PATH =
+
+#include? "Local.xcconfig"

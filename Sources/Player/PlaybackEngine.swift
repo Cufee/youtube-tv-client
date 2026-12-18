@@ -389,6 +389,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
 
     private var loadStartedAt: Date?
     private var didReportFirstFrame = false
+    private var displayMatchTask: Task<Void, Never>?
     /// Fails a video that has not started within `startTimeLimit` of `load`.
     private var startLimitTask: Task<Void, Never>?
     /// AVPlayer waits on a media request that gets no answer for as long as the network holds it,
@@ -417,6 +418,8 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     private var audibleOptions: [String: AVMediaSelectionOption] = [:]
     private var selectionObserver: NSObjectProtocol?
     var audioFallbackLanguages: [String] = []
+    var nextAudioLanguage: String?
+    var nextQualityLabel: String?
     private var legibleGroup: AVMediaSelectionGroup?
     private var hasUserCaptionChoice = false
     private var preferredCaptionID: String?
@@ -646,7 +649,9 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         }
         let asset = asset ?? AVURLAsset(url: url, options: options)
         let item = AVPlayerItem(asset: asset)
-        let criteria = AVPlayerMediaSelectionCriteria(preferredLanguages: [PlaybackAudioTrack.appLanguage] + audioFallbackLanguages,
+        let languages = [nextAudioLanguage, PlaybackAudioTrack.appLanguage].compactMap { $0 } + audioFallbackLanguages
+        nextAudioLanguage = nil
+        let criteria = AVPlayerMediaSelectionCriteria(preferredLanguages: languages,
                                                       preferredMediaCharacteristics: nil)
         player.setMediaSelectionCriteria(criteria, forMediaCharacteristic: .audible)
 
@@ -655,6 +660,8 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         snapshot.positionSeconds = clampedStart
         snapshot.rate = desiredRate
         snapshot.activeQualityLabel = qualityLabel
+        snapshot.selectedQualityLabel = nextQualityLabel
+        nextQualityLabel = nil
         reportedVariants = []
         resetItemCaptions()
         snapshot.audioTracks = []
@@ -1072,6 +1079,12 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
                 from: reportedVariants,
                 hardwareDecodesVP9: generatedHLS || VTIsHardwareDecodeSupported(kCMVideoCodecType_VP9)
             )
+            if let fixed = snapshot.selectedQualityLabel {
+                let option = snapshot.qualityOptions.first { $0.label == fixed }
+                snapshot.selectedQualityLabel = option?.label
+                item.preferredMaximumResolution = option?.maxResolution ?? .zero
+                item.preferredPeakBitRate = option?.maxPeakBitRate ?? 0
+            }
             refreshPlayingQuality()
             emitSnapshot()
         }
@@ -1236,6 +1249,8 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     }
 
     private func tearDownItemObservers() {
+        displayMatchTask?.cancel()
+        displayMatchTask = nil
         if let selectionObserver { NotificationCenter.default.removeObserver(selectionObserver) }
         selectionObserver = nil
         if let legibleOutput {
@@ -1340,7 +1355,8 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     }
 
     private func applyDisplayCriteriaIfAvailable(for item: AVPlayerItem) {
-        PlaybackPlatform.matchDisplay(to: item, in: hostView)
+        displayMatchTask?.cancel()
+        displayMatchTask = PlaybackPlatform.matchDisplay(to: item, in: hostView)
     }
 
     private func clearDisplayCriteria() {

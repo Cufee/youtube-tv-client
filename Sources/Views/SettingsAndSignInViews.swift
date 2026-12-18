@@ -190,7 +190,7 @@ struct SettingsView: View {
     @State private var describedRow: Row = .account
 
     enum Row: Hashable {
-        case account, home, hideShorts, hideLive, sponsorBlock, sponsorBlockCategories, autoplay, stillWatching, allowHDR, tvCode, resolver, diagnostics
+        case account, home, hideShorts, hideLive, sponsorBlock, sponsorBlockCategories, autoplay, stillWatching, allowHDR, tvCode, diagnostics
     }
 
     var body: some View {
@@ -304,19 +304,13 @@ struct SettingsView: View {
                 .remoteFocused($focusedRow, equals: .stillWatching)
                 .pageItem("settings_still_watching")
 
-                Toggle(isOn: Binding(
-                    get: { appState.allowHDR },
-                    set: { appState.setAllowHDR($0) }
-                )) {
-                    Label {
-                        Text("Allow HDR")
-                    } icon: {
-                        SettingGlyph(on: "sun.max.fill", off: "sun.max", isOn: appState.allowHDR)
-                    }
+                NavigationLink {
+                    HDRPicker(appState: appState)
+                } label: {
+                    LabeledContent("HDR", value: appState.hdrPreference.rawValue)
                 }
                 .remoteFocused($focusedRow, equals: .allowHDR)
-                .settingsSwitchRow()
-                .pageItem("settings_toggle_allow_hdr")
+                .pageItem("settings_hdr")
 
                 NavigationLink {
                     TVRemotePairingView(appState: appState)
@@ -325,14 +319,6 @@ struct SettingsView: View {
                 }
                 .remoteFocused($focusedRow, equals: .tvCode)
                 .pageItem("settings_tv_remote")
-
-                NavigationLink {
-                    ResolverSettingsView(appState: appState)
-                } label: {
-                    LabeledContent("Video Source", value: ResolverSettingsView.modeTitle(appState))
-                }
-                .remoteFocused($focusedRow, equals: .resolver)
-                .pageItem("settings_resolver")
 
                 NavigationLink("Diagnostics") {
                     DiagnosticsView(appState: appState)
@@ -359,9 +345,8 @@ struct SettingsView: View {
         case .sponsorBlockCategories: return "SponsorBlock Categories"
         case .autoplay: return appState.autoplayQueue ? "Autoplay Is On" : "Autoplay Is Off"
         case .stillWatching: return "Still Watching?"
-        case .allowHDR: return appState.allowHDR ? "HDR Is Allowed" : "SDR Only"
+        case .allowHDR: return "High Dynamic Range"
         case .tvCode: return "Phone as Remote"
-        case .resolver: return ResolverSettingsView.modeTitle(appState)
         case .diagnostics: return "Diagnostics"
         }
     }
@@ -390,17 +375,35 @@ struct SettingsView: View {
                 : "Playback stops when the video ends. You can still choose another video from the queue."
         case .stillWatching:
             return StillWatchingPicker.detail
-        case .allowHDR:
-            return appState.allowHDR
-                ? "The app can select HDR when available. Changes take effect the next time a video loads."
-                : "The app selects only SDR versions. If none is available, playback shows an error. Changes take effect the next time a video loads."
+        case .allowHDR: return HDRPicker.detail
         case .tvCode:
             return "Use the YouTube app on a phone to pick videos and control playback here. Pairing does not sign you in."
-        case .resolver:
-            return ResolverSettingsView.modeDetail(appState)
         case .diagnostics:
             return "Start-up and playback timings, recent errors, and the image cache."
         }
+    }
+}
+
+private struct HDRPicker: View {
+    let appState: AppState
+    @FocusState private var focusedMode: HDRPreference?
+    static let detail = "Auto uses HDR when the display reports HDR output before playback. Otherwise it uses SDR. On allows HDR when available. Off uses only SDR."
+
+    var body: some View {
+        SettingsPage(title: "HDR") {
+            SettingsAside(symbol: "sun.max", headline: "High Dynamic Range", detail: Self.detail)
+        } rows: {
+            Section {
+                ForEach(HDRPreference.allCases, id: \.self) { mode in
+                    Button { appState.setHDRPreference(mode) } label: {
+                        CheckmarkRowLabel(title: mode.rawValue, isChosen: mode == appState.hdrPreference)
+                    }
+                    .remoteFocused($focusedMode, equals: mode)
+                    .pageItem("hdr_\(mode.rawValue)")
+                }
+            }
+        }
+        .defaultFocus($focusedMode, appState.hdrPreference)
     }
 }
 
@@ -656,7 +659,8 @@ struct TVRemotePairingView: View {
         case .connecting: return "Connecting…"
         case .connected(let name): return "Ready as \(name)"
         case .error(let message):
-            if message == LoungeError.unlinkFailed.localizedDescription || message == LoungeError.storageUnavailable.localizedDescription {
+            if message == LoungeError.unlinkFailed.localizedDescription || message == LoungeError.storageUnavailable.localizedDescription
+                || message == LoungeError.relinkRequired.localizedDescription {
                 return message
             }
             return "Couldn’t connect. Get a new code to try again."
@@ -719,66 +723,6 @@ struct TVRemotePairingView: View {
         .defaultFocus($focusedControl, appState.loungePairingCode == nil ? .generate : .done)
         .onChange(of: appState.loungePairingCode != nil) { _, hasCode in
             if hasCode, focusedControl == .generate { focusedControl = .done }
-        }
-    }
-}
-
-// MARK: - Video Source (where streams are resolved)
-
-struct ResolverSettingsView: View {
-    @Bindable var appState: AppState
-    @State private var urlInput: String = ""
-    @State private var savedBanner: String?
-
-    /// The mode in effect, in the viewer's terms.
-    static func modeTitle(_ appState: AppState) -> String {
-        appState.resolverURLString.isEmpty ? "This Apple TV Only" : "This Apple TV, Then Fallback"
-    }
-
-    static func modeDetail(_ appState: AppState) -> String {
-        appState.resolverURLString.isEmpty
-            ? "Videos are prepared on this Apple TV. There is no fallback server unless you add one."
-            : "Videos are prepared on this Apple TV. If one can’t start here, your fallback server is asked instead."
-    }
-
-    var body: some View {
-        SettingsPage(title: "Video Source") {
-            SettingsAside(
-                symbol: appState.resolverURLString.isEmpty ? "appletv" : "appletv.badge.checkmark",
-                headline: Self.modeTitle(appState),
-                detail: savedBanner ?? Self.modeDetail(appState)
-            )
-        } rows: {
-            Section("Fallback Server") {
-                TextField("Server address", text: $urlInput)
-                    .pageItem("resolver_address")
-
-                Button("Save Address") {
-                    Task {
-                        guard await appState.saveResolverURL(urlInput) else {
-                            savedBanner = "Use an HTTPS address without credentials, query or fragment. Local servers can also use HTTP."
-                            return
-                        }
-                        savedBanner = appState.resolverURLString.isEmpty
-                            ? "No fallback. Videos are prepared on this Apple TV only."
-                            : "Fallback saved."
-                    }
-                }
-                .pageItem("resolver_save")
-
-                Button("Turn Off Fallback") {
-                    Task {
-                        urlInput = ""
-                        await appState.saveResolverURL("")
-                        savedBanner = "Fallback is off. Videos are prepared on this Apple TV only."
-                    }
-                }
-                .disabled(appState.resolverURLString.isEmpty)
-                .pageItem("resolver_off")
-            }
-        }
-        .onAppear {
-            urlInput = appState.resolverURLString
         }
     }
 }

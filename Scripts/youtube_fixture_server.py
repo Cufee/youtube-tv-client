@@ -25,6 +25,7 @@ Provides:
 - Fault/delay/throttle injection (/debug/fault)
 - A 10-minute chaptered, timecoded video with storyboard sheets for every video (/debug/playback)
 - An HLS stream that carries its own subtitles, for every video (/debug/playback, profile "hls")
+- A mixed VP9 ladder for HDR switching (/debug/playback, profile "hdr", needs libvpx-vp9)
 - Caption tracks for every resolved video (/captions/{trackId}.vtt): English and Spanish from
   the uploader, and English from speech recognition, each with a cue every two seconds
 - `--replay <dir>`: an optional local catalog (see Replay), served on `youtubei/v1` with artwork,
@@ -60,7 +61,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse
 
 FFMPEG = ["ffmpeg", "-nostdin", "-loglevel", "error"]
-LOUNGE_VIDEO_IDS = ("fixture_001", "fixture_002")
+LOUNGE_VIDEO_IDS = ("fixture_000", "fixture_004")
 
 VIDEOS = {
     "vid_alpine_4k": {
@@ -571,6 +572,7 @@ UNSHAPED_PREFIXES = ("/debug/", "/healthz", "/api/lounge/bc/bind")
 
 # Logs and request counters may contain route labels, never arbitrary paths or query values.
 FIXED_ROUTES = {
+    "/media/hlg-tag.mp4", "/media/sdr-tag.mp4", "/media/low-tag.mp4",
     "/healthz", "/fixture/history", "/fixture/recommendations", "/fixture/player",
     "/api/stats/playback", "/api/stats/watchtime", "/complete/search", "/v1/test-progress",
     "/youtube/v3/channels", "/youtube/v3/subscriptions", "/youtube/v3/playlists", "/youtube/v3/playlistItems",
@@ -824,6 +826,31 @@ class Replay:
         return asset_file(self.root / "img", selected).read_bytes(), selected != name
 
 
+def ensure_hdr_media(media_dir: Path) -> dict[str, Path]:
+    files = {}
+    for name, size in (("hlg", "1280x720"), ("sdr", "1280x720"), ("low", "640x360")):
+        path = media_dir / f"{name}-tag.mp4"
+        files[f"/media/{path.name}"] = path
+        if path.exists():
+            continue
+        hdr = name == "hlg"
+        with tempfile.TemporaryDirectory(dir=media_dir) as tmp:
+            raw = Path(tmp) / "encoded.mp4"
+            subprocess.run(FFMPEG + [
+                "-f", "lavfi", "-i", f"color=c=0x24445A:s={size}:r=5:d=32",
+                "-f", "lavfi", "-i", "sine=frequency=330:duration=32",
+                "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8",
+                "-pix_fmt", "yuv420p10le" if hdr else "yuv420p", "-c:a", "aac", str(raw),
+            ], check=True)
+            # libvpx drops these tags during encoding. Set them when muxing the final file.
+            subprocess.run(FFMPEG + [
+                "-i", str(raw), "-c", "copy", "-color_primaries", "bt2020" if hdr else "bt709",
+                "-color_trc", "arib-std-b67" if hdr else "bt709", "-colorspace", "bt2020nc" if hdr else "bt709",
+                "-movflags", "+faststart+write_colr", str(path),
+            ], check=True)
+    return files
+
+
 def ensure_replay_media(media_dir: Path) -> Path:
     """60 s of 1080p30 H.264 at about 5 Mbit/s with AAC audio, like a YouTube 1080p stream; the
     noise keeps the encoder from squeezing it below that rate."""
@@ -1003,6 +1030,14 @@ def make_handler(state: FixtureState):
 
         def log_message(self, fmt, *args):
             return
+
+        def _valid_screen(self, screen_id, fields):
+            info = state.lounge_screens.get(screen_id)
+            if (info and info.get("secret") and fields.get("screenIdSecret") == [info["secret"]]
+                    and fields.get("enforce_screen_id_secret_validation") == ["true"]):
+                return True
+            self._json(403, {"error": "invalid_screen_secret"})
+            return False
 
         def _json(self, code: int, obj):
             body = json.dumps(obj).encode("utf-8")
@@ -1517,6 +1552,15 @@ def make_handler(state: FixtureState):
                     self._json(404, {"code": "format_unavailable", "message": "Unknown video"})
                     return
                 media_url = f"{state.base_url()}/media/sample.mp4"
+                if state.playback_profile == "hdr":
+                    def picture(name):
+                        return {"id": name, "url": f"{state.base_url()}/media/{name}-tag.mp4",
+                                "height": 360 if name == "low" else 720, "fps": 5, "mimeType": "video/mp4",
+                                "videoCodec": "vp9.2" if name == "hlg" else "vp9", "isHLS": False}
+                    self._json(200, {"videoId": vid, "title": v["title"], "durationSeconds": 32,
+                                     "primaryFormat": picture("hlg"), "alternateFormats": [picture("sdr"), picture("low")],
+                                     "ttlSeconds": 600, "engine": "fixture-resolver"})
+                    return
                 if state.playback_profile in ("hls", "hls-forced"):
                     self._json(200, {
                         "videoId": vid,
@@ -1546,7 +1590,7 @@ def make_handler(state: FixtureState):
                         "durationSeconds": float(CHAPTER_DEMO_SECONDS),
                         "primaryFormat": {
                             "id": "fixture-chapters-720p", "url": media_url, "mimeType": "video/mp4",
-                            "height": 720, "fps": 30, "isHLS": False, "headers": {},
+                            "height": 720, "fps": 30, "videoCodec": "avc1", "isHLS": False, "headers": {},
                         },
                         "alternateFormats": [],
                         "captions": caption_tracks(state.base_url()),
@@ -1607,28 +1651,30 @@ def make_handler(state: FixtureState):
                 return
 
             if parsed.path == "/api/lounge/pairing/generate_screen_id":
+                if qs.get("enable_screen_id_secret_generation") != ["true"]:
+                    self._json(400, {"error": "screen_secret_required"})
+                    return
                 with state.lock:
                     state.lounge_seq += 1
                     screen_id = f"fixture_screen_{state.lounge_seq}"
+                    secret = f"fixture+{state.lounge_seq}/="
                     tok = f"lt_{screen_id}_1"
                     state.lounge_screens[screen_id] = {
                         "name": "Apple TV",
+                        "secret": secret,
                         "token": tok,
                         "valid_tokens": {tok},
                         "rev": 1,
                     }
-                body = screen_id.encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/plain; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._json(200, {"screenId": screen_id, "screenIdSecret": secret})
                 return
 
             if parsed.path == "/api/lounge/bc/bind":
                 sid = (qs.get("SID") or [""])[0]
                 with state.lock:
                     sess = state.lounge_sessions.get(sid)
+                    if sess and sess.role == "LOUNGE_SCREEN" and not self._valid_screen(sess.screen_id, qs):
+                        return
                 if not sess or sess.closed:
                     body = b"Unknown SID"
                     self.send_response(400)
@@ -1783,6 +1829,8 @@ def make_handler(state: FixtureState):
             if parsed.path == "/debug/playback":
                 cfg = json.loads(body or "{}")
                 with state.lock:
+                    if cfg.get("profile") == "hdr":
+                        state.split_media.update(ensure_hdr_media(state.media_dir))
                     state.playback_profile = cfg.get("profile")
                 self._json(200, {"ok": True})
                 return
@@ -1837,6 +1885,8 @@ def make_handler(state: FixtureState):
                     if not info or token not in info["valid_tokens"]:
                         self._json(401, {"error": "invalid_lounge_token"})
                         return
+                    if not self._valid_screen(screen_id, params):
+                        return
                     info["name"] = screen_name
                     state.lounge_seq += 1
                     code = f"{100000000000 + state.lounge_seq}"
@@ -1882,6 +1932,8 @@ def make_handler(state: FixtureState):
                         info = state.lounge_screens.get(screen_id)
                         if not info or (token and token not in info["valid_tokens"]):
                             self._json(401, {"error": "expired_lounge_token"})
+                            return
+                        if device == "LOUNGE_SCREEN" and not self._valid_screen(screen_id, qs):
                             return
                         state.lounge_seq += 1
                         sid = f"SID_{state.lounge_seq}"
@@ -1930,6 +1982,8 @@ def make_handler(state: FixtureState):
                         self.send_header("Content-Length", str(len(raw)))
                         self.end_headers()
                         self.wfile.write(raw)
+                        return
+                    if sender.role == "LOUNGE_SCREEN" and not self._valid_screen(sender.screen_id, qs):
                         return
                     state.lounge_events.append({
                         "from": sender.role,

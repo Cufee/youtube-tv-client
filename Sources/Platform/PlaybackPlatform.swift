@@ -70,24 +70,25 @@ enum PlaybackPlatform {
     }
 
     /// Match Content on tvOS only.
-    static func matchDisplay(to item: AVPlayerItem, in view: PlatformView) {
+    static func matchDisplay(to item: AVPlayerItem, in view: PlayerSurfaceView) -> Task<Void, Never>? {
         #if os(tvOS)
         guard let window = view.window,
-              window.responds(to: NSSelectorFromString("avDisplayManager")) else { return }
+              window.responds(to: NSSelectorFromString("avDisplayManager")) else { return nil }
         let manager = window.avDisplayManager
-        guard manager.isDisplayCriteriaMatchingEnabled else { return }
-        Task {
+        guard manager.isDisplayCriteriaMatchingEnabled else { return nil }
+        return Task { [weak view] in
             guard let tracks = try? await item.asset.loadTracks(withMediaType: .video),
                   let track = tracks.first,
                   let fps = try? await track.load(.nominalFrameRate),
                   let descs = try? await track.load(.formatDescriptions),
                   let desc = descs.first,
-                  fps > 0 else { return }
-            await MainActor.run {
-                let criteria = AVDisplayCriteria(refreshRate: fps, formatDescription: desc)
-                window.avDisplayManager.preferredDisplayCriteria = criteria
-            }
+                  fps > 0, !Task.isCancelled, view?.window === window,
+                  view?.playerLayer.player?.currentItem === item,
+                  manager.isDisplayCriteriaMatchingEnabled else { return }
+            manager.preferredDisplayCriteria = AVDisplayCriteria(refreshRate: fps, formatDescription: desc)
         }
+        #else
+        return nil
         #endif
     }
 

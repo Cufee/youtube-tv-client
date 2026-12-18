@@ -339,6 +339,13 @@ final class BrowseTourUITests: XCTestCase {
         press(.menu, wait: 1.2)
         expectFocus(app, "settings_sponsorblock_categories", "Back returns to the row that was opened, not the first row")
 
+        moveFocus(app, to: "settings_hdr", pressing: .down)
+        capture("28_settings_hdr")
+        press(.select, wait: 1.5)
+        capture("29_settings_hdr_options")
+        press(.menu, wait: 1.2)
+        expectFocus(app, "settings_hdr", "Back returns to the HDR setting")
+
         moveFocus(app, to: "settings_diagnostics", pressing: .down)
         capture("30_settings_bottom")
         press(.select, wait: 1.5)

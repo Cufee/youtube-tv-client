@@ -25,11 +25,15 @@ For a physical device, copy `Local.xcconfig.example` to `Local.xcconfig`, set `D
 
 Mac launcher integration is optional. Set `LAUNCHER_FEED_PATH` to a trusted directory to enable borderless presentation, `<bundle id>.ready` and `.quit` notifications, and a local JSON feed with titles, artwork, progress and watch links. Both apps open `youtubetv://watch?v=VIDEO_ID&t=SECONDS`.
 
+On Apple TV, **Settings → HDR → Auto** follows the active display output before playback. An HDR-capable TV set to SDR stays on SDR. You can also change this preference in the player when a video offers HDR. An explicit On or Off choice survives updates.
+
+If you linked a phone before YouTube began requiring a screen secret, **link it again once**. Open **Settings → Phone as Remote → Get a Pairing Code** on the TV. In the YouTube phone app, open **Settings → Watch on TV → Link with TV code** and enter the code. The TV saves the new screen identity in Keychain for future connections. This does not change your signed-in account.
+
 On Mac, local resume positions now belong to each bundle ID. Older builds used a shared cache with no owner information. This version leaves that file untouched and starts a new local history rather than importing another installation’s viewing data. Apple TV updates retain the existing store.
 
 ## Test with generated media
 
-For repeatable tests, use Python 3.10+ and FFmpeg with lavfi, libx264, AAC, MJPEG, WebVTT and HLS on your PATH. Start the loopback server, wait for its ready message, and leave it running:
+For repeatable tests, use Python 3.10+ and FFmpeg with lavfi, libx264, AAC, MJPEG, WebVTT and HLS on your PATH. The HDR test also needs libvpx-vp9 with 10-bit support. Start the loopback server, wait for its ready message, and leave it running:
 
 ```sh
 python3 Scripts/youtube_fixture_server.py --media-dir .fixtures
@@ -51,7 +55,7 @@ For a manual tour, add `--fixture-url http://127.0.0.1:44199 --auto-account acct
 
 The app uses unofficial interfaces that may change or stop working. YouTube and its media hosts receive browsing and playback requests. Google receives partial searches for suggestions. Sign-in and TV pairing are optional. The app caches artwork and resume positions locally and reports watches to YouTube when signed in. Treat caches, screenshots and test logs as private.
 
-SponsorBlock is on by default. It sends a four-character SHA-256 prefix of the video ID to [SponsorBlock](https://sponsor.ajay.app/). You can turn it off in Settings. The fallback resolver is empty by default. Only configure a service you trust: it receives video IDs and supplies media URLs. Never include credentials in its address.
+SponsorBlock is on by default. It sends a four-character SHA-256 prefix of the video ID to [SponsorBlock](https://sponsor.ajay.app/). You can turn it off in Settings.
 
 ## License and dependencies
 
@@ -59,7 +63,7 @@ SponsorBlock is on by default. It sends a four-character SHA-256 prefix of the v
 
 | Dependency | Upstream terms |
 | --- | --- |
-| [TVUIKit and TVPlayerKit 0.3.25](https://github.com/Cufee/tv-kit/tree/0.3.25) | [MIT](https://github.com/Cufee/tv-kit/blob/0.3.25/LICENSE) |
+| [TVUIKit and TVPlayerKit 0.3.26](https://github.com/Cufee/tv-kit/tree/0.3.26) | [MIT](https://github.com/Cufee/tv-kit/blob/0.3.26/LICENSE) |
 | [YouTubeTVKit 0.3.1](https://github.com/Cufee/youtube-tv-apple/tree/v0.3.1) | [MIT](https://github.com/Cufee/youtube-tv-apple/blob/v0.3.1/LICENSE). Its manifest fetches the checksum-pinned [YouTubeTVCore 0.7.0](https://github.com/Cufee/youtube-tv-core/releases/tag/v0.7.0) under [its own terms](https://github.com/Cufee/youtube-tv-core/blob/v0.7.0/LICENSE). |
 | [MPVKit 1.1.0-n9.0.2](https://github.com/mpvkit/MPVKit/tree/1.1.0-n9.0.2) | The `MPVKit` product uses [LGPLv3 builds](https://github.com/mpvkit/MPVKit/tree/1.1.0-n9.0.2#license). Its bundled libraries have their own terms. The app does not select `MPVKit-GPL`. |
 

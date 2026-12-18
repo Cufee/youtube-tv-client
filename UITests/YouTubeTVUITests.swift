@@ -13,6 +13,27 @@ extension XCTestCase {
         let port = UInt16(ProcessInfo.processInfo.environment["YT_FIXTURE_PORT"] ?? "") ?? 44199
         return "http://127.0.0.1:\(port)"
     }
+
+    func fixtureData(_ request: URLRequest) -> Data? {
+        let sem = DispatchSemaphore(value: 0)
+        let result = Mutex<Data?>(nil)
+        let task = URLSession.shared.dataTask(with: request) { data, _, _ in
+            result.withLock { $0 = data }
+            sem.signal()
+        }
+        task.resume()
+        guard sem.wait(timeout: .now() + 3) == .success else {
+            task.cancel()
+            return nil
+        }
+        return result.withLock { $0 }
+    }
+
+    func requestCounts() -> [String: Int]? {
+        guard let url = URL(string: "\(fixtureURL)/debug/requests"),
+              let data = fixtureData(URLRequest(url: url)) else { return nil }
+        return try? JSONDecoder().decode([String: Int].self, from: data)
+    }
 }
 
 /// Real `XCUIRemote`-driven tvOS UI & visual QA suite (never uses synthetic taps).
@@ -36,25 +57,8 @@ final class YouTubeTVUITests: XCTestCase {
         try? data.write(to: shotsDir.appendingPathComponent("\(name).png"))
     }
 
-    private func fixtureData(_ request: URLRequest) -> Data? {
-        let sem = DispatchSemaphore(value: 0)
-        let result = Mutex<Data?>(nil)
-        let task = URLSession.shared.dataTask(with: request) { data, _, _ in
-            result.withLock { $0 = data }
-            sem.signal()
-        }
-        task.resume()
-        guard sem.wait(timeout: .now() + 3) == .success else {
-            task.cancel()
-            return nil
-        }
-        return result.withLock { $0 }
-    }
-
     private func requestCount(_ path: String) -> Int {
-        guard let url = URL(string: "\(fixtureURL)/debug/requests"),
-              let data = fixtureData(URLRequest(url: url)),
-              let values = try? JSONSerialization.jsonObject(with: data) as? [String: Int] else { return -1 }
+        guard let values = requestCounts() else { return -1 }
         return values[path] ?? 0
     }
 

@@ -21,6 +21,6 @@
         <true/>
     </dict>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Connects to an optional local stream resolver or test server.</string>
+    <string>Connects to the local test server when running with sample media.</string>
 </dict>
 </plist>

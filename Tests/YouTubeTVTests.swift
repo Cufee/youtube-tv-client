@@ -543,13 +543,18 @@ final class YouTubeTVTests: XCTestCase {
     /// 1. Pair remote via 12-digit code and connect BindChannel on both sides
     /// 2. Start playback on TV -> remote receives `nowPlaying`
     /// 3. Remote requests `getNowPlaying` -> TV replies with live video & position
-    /// 4. TV pauses & resumes -> remote observes `onStateChange` (`state=2`, then `state=1`)
+    /// 4. Remote pauses & resumes -> TV reports `onStateChange` (`state=2`, then `state=1`)
     /// 5. TV performs a local seek -> remote observes updated `currentTime`
     /// 6. Remote saves position, disconnects, refreshes token, and reconnects
     /// 7. TV exits (emits empty idle `nowPlaying`) and restarts video at `0s`
     /// 8. Reconnected remote sends `seekTo(savedPoint)` -> real `AVPlayer` seeks back and confirms via `onStateChange`
     private func runPairedRemoteLifecycleScenario(loungeBaseURL: URL, testScreenSIDRecovery: Bool) async throws {
         let loungeStore = InMemoryLoungeStore()
+        if testScreenSIDRecovery {
+            // An old TV may still have an unexpired token, but it cannot bind without a secret.
+            loungeStore.saveIdentity(.init(screenID: "legacy", screenIDSecret: nil, deviceID: "old", screenName: "TV", tokenExpiresAt: .distantFuture))
+            loungeStore.saveLoungeToken("legacy")
+        }
         let receiver = LoungeReceiver(baseURL: loungeBaseURL, credentialStore: loungeStore)
         let base = fixtureBaseURL
         let appState = await MainActor.run {
@@ -560,12 +565,11 @@ final class YouTubeTVTests: XCTestCase {
                 publicBrowseClient: PublicYouTubeBrowseClient(baseURL: base),
                 sponsorBlockClient: SponsorBlockClient(baseURL: base),
                 loungeProgressTickInterval: 2.0,
-                youTubeTV: FixtureYouTubeTVClient(baseURL: base)
+                youTubeTV: FixtureYouTubeTVClient(baseURL: base),
+                // Both Lounge scenarios play local media, even when the relay is live.
+                streamResolver: HTTPStreamResolver(baseURL: base)
             )
         }
-        await appState.resolver.updateBaseURL(fixtureBaseURL)
-        // Both Lounge scenarios play the local sample MP4, even when the relay is live.
-        await appState.streamResolver.setUseFallbackOnly(true)
 
         let remote = TestLoungeRemoteClient(baseURL: loungeBaseURL, remoteName: "QA Paired Remote")
         defer {
@@ -598,9 +602,9 @@ final class YouTubeTVTests: XCTestCase {
         XCTAssertFalse(connectedRemotes.isEmpty, "TV LoungeReceiver should observe paired remote presence")
 
         // 2. Start playing real 20s MP4 on TV -> remote observes initial nowPlaying
-        // The live Lounge relay expects 11-character IDs. Both still resolve locally.
-        let primaryVideoID = testScreenSIDRecovery ? "vid_alpine_4k" : "fixture_001"
-        let secondaryVideoID = testScreenSIDRecovery ? "vid_synth_lab" : "fixture_002"
+        // YouTube clears the last two padding bits, so 001 and 002 both arrive as 000.
+        let primaryVideoID = testScreenSIDRecovery ? "vid_alpine_4k" : "fixture_000"
+        let secondaryVideoID = testScreenSIDRecovery ? "vid_synth_lab" : "fixture_004"
         let idxBeforeStart = await remote.eventCount()
         let video = YouTubeVideo(id: primaryVideoID, title: "Dolomites", channelTitle: "Alpine Frame", durationSeconds: 20)
         await MainActor.run {
@@ -629,14 +633,14 @@ final class YouTubeTVTests: XCTestCase {
 
         // 4. Observe pause and resume
         let idxBeforePause = await remote.eventCount()
-        await MainActor.run { appState.pausePlayback() }
+        try await remote.sendPause()
         let pausedEv = await remote.waitForEvent(afterIndex: idxBeforePause, timeoutSeconds: 10) { ev in
             ev.commandName == "onStateChange" && ev.payload["state"] == "2"
         }
         XCTAssertNotNil(pausedEv, "Paired remote must observe pause (state=2)")
 
         let idxBeforeResume = await remote.eventCount()
-        await MainActor.run { appState.resumePlayback() }
+        try await remote.sendPlay()
         let resumedEv = await remote.waitForEvent(afterIndex: idxBeforeResume, timeoutSeconds: 10) { ev in
             ev.commandName == "onStateChange" && ev.payload["state"] == "1"
         }
@@ -695,7 +699,13 @@ final class YouTubeTVTests: XCTestCase {
         }
         XCTAssertNotNil(restartedNP, "Reconnected remote must observe restarted video")
 
-        // 8. Reconnected remote seeks TV back to the saved position (~9.5s) and confirms live playhead moved
+        // 8. Pause first so normal playback cannot advance to the target and mask a dropped seek.
+        let beforeSeekPause = await remote.eventCount()
+        try await remote.sendPause()
+        let seekPause = await remote.waitForEvent(afterIndex: beforeSeekPause) { ev in
+            ev.commandName == "onStateChange" && ev.payload["state"] == "2"
+        }
+        XCTAssertNotNil(seekPause, "Reconnected remote must pause the restarted video")
         let idxBeforeRemoteSeek = await remote.eventCount()
         try await remote.sendSeekTo(seconds: savedPosition)
         let seekConfirmedEv = await remote.waitForEvent(afterIndex: idxBeforeRemoteSeek, timeoutSeconds: 12) { ev in
@@ -718,7 +728,7 @@ final class YouTubeTVTests: XCTestCase {
         }
         XCTAssertNotNil(castNP, "TV must switch to remote-cast video via setPlaylist")
 
-        let castSeekConfirmed = await remote.waitForEvent(afterIndex: idxBeforeRemoteCast, timeoutSeconds: 12) { ev in
+        let castSeekConfirmed = await remote.waitForEvent(afterIndex: idxBeforeRemoteCast, timeoutSeconds: 5) { ev in
             guard (ev.commandName == "onStateChange" || (ev.commandName == "nowPlaying" && ev.payload["videoId"] == secondaryVideoID)),
                   let t = Double(ev.payload["currentTime"] ?? "-1") else { return false }
             return abs(t - 12.0) < 2.0
@@ -726,6 +736,18 @@ final class YouTubeTVTests: XCTestCase {
         XCTAssertNotNil(castSeekConfirmed, "Pre-ready seekTo arriving right after setPlaylist must apply once AVPlayerItem is ready")
         let castVideoID = await MainActor.run { appState.activeVideo?.id }
         XCTAssertEqual(castVideoID, secondaryVideoID)
+        let castPosition = await MainActor.run { appState.playerSnapshot.positionSeconds }
+        XCTAssertEqual(castPosition, 12, accuracy: 2, "The new video must start near the phone’s requested position")
+
+        if testScreenSIDRecovery {
+            // Restore only the saved screen. A fresh token must work with its original secret.
+            await receiver.stopListening()
+            let restored = InMemoryLoungeStore()
+            restored.saveIdentity(try XCTUnwrap(loungeStore.loadIdentity()))
+            let restarted = LoungeReceiver(baseURL: loungeBaseURL, credentialStore: restored)
+            _ = try await restarted.requestPairingCode(startBindLoop: false)
+            XCTAssertEqual(restored.loadIdentity()?.screenID, pairedScreen.screenID)
+        }
     }
 
     // MARK: 7. Signed-Out Normal YouTube Client (Public Browse, Search, Channel, Next, Guest Progress)
@@ -918,14 +940,12 @@ final class YouTubeTVTests: XCTestCase {
     @MainActor func testPlaybackChallengeDoesNotTellASignedInViewerToSignInAgain() async throws {
         let client = FixtureYouTubeTVClient(baseURL: fixtureBaseURL)
         let challengeError = YouTubeTVStreamResolver.resolverError(YouTubeTVError.playbackVerificationRequired)
-        let blocked = StubStreamResolver(outcome: .failure(challengeError))
         let name = "YouTubeTVTests.PlaybackChallenge.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: name)!
         defer { defaults.removePersistentDomain(forName: name) }
         defaults.set(false, forKey: "sponsorblock_enabled")
         let app = AppState(defaults: defaults, publicBrowseClient: PublicYouTubeBrowseClient(baseURL: fixtureBaseURL),
-                           youTubeTV: client,
-                           streamResolver: CompositeStreamResolver(primary: blocked, fallback: HTTPStreamResolver(baseURL: nil)))
+                           youTubeTV: client, streamResolver: BlockedStreamResolver(error: challengeError))
         let challenge = try await app.requestSignInCode()
         let account = try await app.finishSignIn(challenge: challenge)
         let queue = ["one", "two"].map { YouTubeVideo(id: $0, title: $0, channelTitle: "Channel") }
@@ -940,101 +960,25 @@ final class YouTubeTVTests: XCTestCase {
         XCTAssertEqual(selected?.id, account.id)
     }
 
-    func testCompositeStreamResolverFallbackBehavior() async throws {
-        let primaryStream = ResolvedStream(
-            videoID: "vid1",
-            title: "Primary 4K",
-            durationSeconds: 120,
-            primaryFormat: PlaybackFormat(
-                id: "hls-master-2160p",
-                url: URL(string: "https://example.invalid/primary.m3u8")!,
-                mimeType: "application/x-mpegURL",
-                height: 2160,
-                isHLS: true
-            ),
-            resolvedAt: Date(),
-            expiresAt: Date().addingTimeInterval(600),
-            resolverEngine: "fixture-primary",
-            resolveLatencyMs: 25
-        )
-        let fallbackStream = ResolvedStream(
-            videoID: "vid1",
-            title: "Direct Fallback",
-            durationSeconds: 120,
-            primaryFormat: PlaybackFormat(
-                id: "on-device-hls",
-                url: URL(string: "https://example.invalid/direct.m3u8")!,
-                mimeType: "application/x-mpegURL",
-                isHLS: true
-            ),
-            resolvedAt: Date(),
-            expiresAt: Date().addingTimeInterval(600),
-            resolverEngine: "on-device-hls",
-            resolveLatencyMs: 90
-        )
-
-        // 1. Primary succeeds without calling fallback.
-        let okPrimary = StubStreamResolver(outcome: .success(primaryStream))
-        let spyFallback = StubStreamResolver(outcome: .success(fallbackStream))
-        let compositeOK = CompositeStreamResolver(primary: okPrimary, fallback: spyFallback)
-        let hit = try await compositeOK.resolve(videoID: "vid1")
-        XCTAssertEqual(hit.resolverEngine, "fixture-primary")
-        let fallbackCallsOnHit = await spyFallback.callCount
-        XCTAssertEqual(fallbackCallsOnHit, 0)
-
-        // 2. Primary unconfigured -> seamlessly falls back to on-device HLS.
-        let unconfiguredPrimary = StubStreamResolver(outcome: .failure(StreamResolverError.resolverNotConfigured))
-        let fallbackOnUnconfigured = StubStreamResolver(outcome: .success(fallbackStream))
-        let compositeOptional = CompositeStreamResolver(primary: unconfiguredPrimary, fallback: fallbackOnUnconfigured)
-        let optHit = try await compositeOptional.resolve(videoID: "vid1")
-        XCTAssertEqual(optHit.resolverEngine, "on-device-hls")
-
-        // 3. Transport failures can still use the configured fallback.
-        for transientErr in [
-            YouTubeTVStreamResolver.resolverError(YouTubeTVError.network("offline")),
-            YouTubeTVStreamResolver.resolverError(YouTubeTVError.requestFailed(statusCode: 503, message: "busy")),
-            StreamResolverError.circuitOpen(retryAfterSeconds: 20),
-            StreamResolverError.formatUnavailable("502")
-        ] {
-            let downPrimary = StubStreamResolver(outcome: .failure(transientErr))
-            let downFallback = StubStreamResolver(outcome: .success(fallbackStream))
-            let compositeDown = CompositeStreamResolver(primary: downPrimary, fallback: downFallback)
-            let recovered = try await compositeDown.resolve(videoID: "vid1")
-            XCTAssertEqual(recovered.resolverEngine, "on-device-hls")
-        }
-
-        // 4. A configured fallback must not override YouTube's access requirements.
-        for failure in [YouTubeTVError.playbackBlocked(.regionBlocked), .playbackBlocked(.ageRestricted),
-                        .playbackBlocked(.requiresSignIn), .playbackVerificationRequired, .playbackBlocked(.membersOnly)] {
-            let block = YouTubeTVStreamResolver.resolverError(failure)
-            let primary = StubStreamResolver(outcome: .failure(block))
-            let fallback = StubStreamResolver(outcome: .success(fallbackStream))
-            let composite = CompositeStreamResolver(primary: primary, fallback: fallback)
-            do {
-                _ = try await composite.resolve(videoID: "vid1")
-                XCTFail("Expected \(block) to propagate")
-            } catch let err as StreamResolverError {
-                XCTAssertEqual(err, block)
+    @MainActor func testFreshAndUpgradedPlaybackUseOnlyTheClient() async throws {
+        let name = "YouTubeTVTests.Resolver.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        for upgrading in [false, true] {
+            if upgrading {
+                defaults.set(fixtureBaseURL.absoluteString, forKey: "stream_resolver_url")
+                defaults.set(true, forKey: "autoplay_queue")
             }
-            let calls = await fallback.callCount
-            XCTAssertEqual(calls, 0, "Fallback consulted for \(failure)")
-        }
-
-        // 5. There is no fallback server unless the viewer enters one, and without one a failed
-        // start reports the primary's error as it is, with nothing else asked first.
-        let failing = StubStreamResolver(outcome: .failure(StreamResolverError.formatUnavailable("no formats")))
-        let alone = CompositeStreamResolver(primary: failing, fallback: HTTPStreamResolver(baseURL: nil))
-        do {
-            _ = try await alone.resolve(videoID: "vid1")
-            XCTFail("Expected the primary's error")
-        } catch let err as StreamResolverError {
-            XCTAssertEqual(err, .formatUnavailable("no formats"))
-        }
-        let defaults = UserDefaults(suiteName: "YouTubeTVTests.Resolver.\(UUID().uuidString)")!
-        await MainActor.run {
-            XCTAssertEqual(AppState(defaults: defaults).resolverURLString, "", "A new install has no fallback")
-            defaults.set("https://example.org", forKey: "stream_resolver_url")
-            XCTAssertEqual(AppState(defaults: defaults).resolverURLString, "https://example.org")
+            // The client reports no streams for a video the HTTP fixture would play.
+            let app = AppState(defaults: defaults, youTubeTV: FixtureYouTubeTVClient(baseURL: fixtureBaseURL))
+            XCTAssertNil(defaults.object(forKey: "stream_resolver_url"))
+            XCTAssertEqual(app.autoplayQueue, upgrading)
+            do {
+                _ = try await app.streamResolver.resolve(videoID: "vid_alpine_4k", preferredMaxHeight: 2160)
+                XCTFail("The client did not supply a stream")
+            } catch let error as StreamResolverError {
+                XCTAssertEqual(error, YouTubeTVStreamResolver.resolverError(YouTubeTVError.streamsUnavailable))
+            }
         }
     }
 
@@ -1050,15 +994,6 @@ final class YouTubeTVTests: XCTestCase {
         XCTAssertNil(ProcessInfo.fixtureURL(in: ["app", "--fixture-url"]))
         XCTAssertNil(ProcessInfo.fixtureURL(in: ["app", "--fixture-url", "https://example.org"]))
         XCTAssertEqual(LocalDeviceProgressStore.defaultFileURL().lastPathComponent, "youtubetv-fixture-progress.json")
-    }
-
-    func testResolverAddressNeverPersistsCredentialsOrRemoteCleartext() {
-        for invalid in ["file:///video", "http://example.org", "https://user@example.org", "https://example.org/?secret=value"] {
-            XCTAssertNil(HTTPStreamResolver.serverURL(invalid))
-        }
-        for valid in ["https://example.org/media", "http://127.0.0.1:44199", "http://resolver.local:1234"] {
-            XCTAssertEqual(HTTPStreamResolver.serverURL(valid)?.absoluteString, valid)
-        }
     }
 
     func testStreamWithoutAManifestUsesTheBestStreamWithPictureAndSound() throws {
@@ -1099,12 +1034,12 @@ final class YouTubeTVTests: XCTestCase {
             return try XCTUnwrap(YouTubeTVStreamResolver.stream(from: playback))
         }
         for height in [nil, 2160] {
-            let stream = try await resolve(height).forPlayback(allowHDR: true)
+            let stream = try await resolve(height).playbackOptions().stream(allowHDR: true)
             XCTAssertEqual(stream.playbackAsset?.url, url)
             XCTAssertTrue(stream.primaryFormat.isHLS)
             XCTAssertEqual(stream.resolverEngine, "youtubetvkit")
         }
-        let limited = try await resolve(1080).forPlayback(allowHDR: true)
+        let limited = try await resolve(1080).playbackOptions().stream(allowHDR: true)
         XCTAssertEqual(limited.primaryFormat.height, 2160)
         XCTAssertEqual(limited.alternateFormats.map(\.height), [1080])
         XCTAssertEqual(limited.separateAudio.map(\.url), [url])
@@ -1122,17 +1057,23 @@ final class YouTubeTVTests: XCTestCase {
         let playback = YouTubeTVPlayback(videoID: "mixed", hlsManifest: .init(url: url, maxHeight: 1080),
                                          formats: formats, expiresAt: Date().addingTimeInterval(600))
         let stream = try XCTUnwrap(YouTubeTVStreamResolver.stream(from: playback))
-        let sdr = try await stream.forPlayback(allowHDR: false)
+        let options = await stream.playbackOptions()
+        XCTAssertTrue(options.offersHDR)
+        let sdr = try options.stream(allowHDR: false)
         XCTAssertEqual(sdr.primaryFormat.url.lastPathComponent, "315")
         XCTAssertEqual(sdr.alternateFormats.map(\.id), ["codec-313", "codec-303"])
         XCTAssertEqual(sdr.separateAudio.map(\.url), [url])
         XCTAssertNil(sdr.playbackAsset)
-        let original = try await stream.forPlayback(allowHDR: true)
+        let standardOnly = await sdr.playbackOptions()
+        XCTAssertFalse(standardOnly.offersHDR)
+        let original = try options.stream(allowHDR: true)
         XCTAssertEqual(original.primaryFormat.id, "codec-337")
         let onlyHDR = YouTubeTVPlayback(videoID: "hdr", formats: [audio, hdr], expiresAt: Date())
         let unavailable = try XCTUnwrap(YouTubeTVStreamResolver.stream(from: onlyHDR))
+        let hdrOnly = await unavailable.playbackOptions()
+        XCTAssertFalse(hdrOnly.offersHDR)
         do {
-            _ = try await unavailable.forPlayback(allowHDR: false)
+            _ = try hdrOnly.stream(allowHDR: false)
             XCTFail("HDR-only playback must not start in SDR mode")
         } catch StreamResolverError.playbackBlocked(let message) {
             XCTAssertTrue(message.contains("SDR"))
@@ -1200,7 +1141,6 @@ final class YouTubeTVTests: XCTestCase {
         XCTAssertEqual(stream.captions.count, 1)
         XCTAssertEqual(stream.chapters.count, 1)
 
-        // Each failure keeps the meaning it has for the player and for the fallback resolver.
         XCTAssertEqual(YouTubeTVStreamResolver.resolverError(YouTubeTVError.playbackBlocked(.ageRestricted)), .ageRestricted)
         XCTAssertEqual(YouTubeTVStreamResolver.resolverError(YouTubeTVError.playbackBlocked(.regionBlocked)), .geoBlocked)
         XCTAssertEqual(YouTubeTVStreamResolver.resolverError(YouTubeTVError.playbackBlocked(.requiresSignIn)), .loginRequired)
@@ -1227,17 +1167,11 @@ final class YouTubeTVTests: XCTestCase {
     }
 }
 
-private actor StubStreamResolver: StreamResolver {
-    let outcome: Result<ResolvedStream, Error>
-    private(set) var callCount = 0
-
-    init(outcome: Result<ResolvedStream, Error>) {
-        self.outcome = outcome
-    }
+private struct BlockedStreamResolver: StreamResolver {
+    let error: StreamResolverError
 
     func resolve(videoID: String, preferredMaxHeight: Int) async throws -> ResolvedStream {
-        callCount += 1
-        return try outcome.get()
+        throw error
     }
 
     func invalidateCache(videoID: String?) async {}

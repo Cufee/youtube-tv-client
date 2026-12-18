@@ -485,11 +485,15 @@ public struct PlaybackFormat: Identifiable, Hashable, Codable, Sendable {
         return !isHLS && !isHDR && (isVP9 || codec.hasPrefix("avc1") || codec.hasPrefix("h264"))
     }
 
-    /// The name YouTube gives the picture, such as "1080p60" or "2160p60 HDR"; nil without one.
-    public var menuLabel: String? {
+    /// Keep the row's identity when switching between SDR and HDR at the same resolution.
+    var qualityID: String? {
         guard let height, height > 0 else { return nil }
         let variant = PlaybackVariant(width: width ?? height * 16 / 9, height: height, frameRate: fps, peakBitRate: 0)
-        return variant.qualityLabel.map { isHDR ? "\($0) HDR" : $0 }
+        return variant.qualityLabel
+    }
+
+    public var menuLabel: String? {
+        qualityID.map { isHDR ? "\($0) HDR" : $0 }
     }
 
     /// The Quality menu for a video played one file at a time: one entry per picture YouTube
@@ -507,7 +511,7 @@ public struct PlaybackFormat: Identifiable, Hashable, Codable, Sendable {
         }
         var best: [String: PlaybackFormat] = [:]
         for format in playable {
-            let key = format.isHDR ? String(format.menuLabel!.dropLast(4)) : format.menuLabel!
+            let key = format.qualityID!
             if let held = best[key] {
                 let better = (format.isHDR ? 1 : 0, format.bitrate ?? 0) > (held.isHDR ? 1 : 0, held.bitrate ?? 0)
                 if better { best[key] = format }
@@ -565,32 +569,57 @@ public struct ResolvedStream: Equatable, Codable, Sendable {
     /// Retains the library's resource loader for as long as this stream is in use.
     public var playableAsset: YouTubeTVPlayableAsset? = nil
 
-    /// Select before loading, so Auto, quality changes and retries all use the same files.
-    func forPlayback(allowHDR: Bool) async throws -> Self {
-        let files = ([primaryFormat] + alternateFormats).filter { allowHDR || $0.isSDRFile }
-        let vp9 = PlaybackFormat.menuChoices(files, alternateBackend: true, hdrCapable: allowHDR).first
-        var selected = self
-        if primaryFormat.isHLS, (vp9?.height ?? 0) <= (primaryFormat.height ?? Int.max) {
-            if allowHDR { return self }
-            // A resolution cap cannot keep an adaptive player on SDR when an HDR
-            // rendition has the same dimensions. Use only a wholly SDR playlist.
+    struct PlaybackOptions {
+        let unrestricted: ResolvedStream
+        let sdr: ResolvedStream?
+        let offersHDR: Bool
+
+        func stream(allowHDR: Bool) throws -> ResolvedStream {
+            if allowHDR { return unrestricted }
+            guard let sdr else {
+                throw StreamResolverError.playbackBlocked("Couldn’t find a playable SDR version. Set HDR to On in Settings to try HDR.")
+            }
+            return sdr
+        }
+    }
+
+    /// Keep both selections so turning HDR off never removes the way to turn it back on.
+    func playbackOptions() async -> PlaybackOptions {
+        let files = [primaryFormat] + alternateFormats
+        let vp9 = PlaybackFormat.menuChoices(files, alternateBackend: true, hdrCapable: true)
+        let sdrFiles = files.filter(\.isSDRFile)
+        let standard = PlaybackFormat.menuChoices(sdrFiles, alternateBackend: true, hdrCapable: false).first
+        let native = PlaybackFormat.menuChoices(sdrFiles, alternateBackend: false, hdrCapable: false).first
+        let best = (native?.height ?? 0, native?.fps ?? 0) > (standard?.height ?? 0, standard?.fps ?? 0) ? native : standard
+        var sdr = best.map { selecting($0, from: sdrFiles) }
+        var unrestricted = vp9.first.map { selecting($0, from: files) } ?? self
+        var hasHDR = vp9.contains(where: \.isHDR) || (vp9.isEmpty && primaryFormat.isHDR)
+        let limit = primaryFormat.height ?? Int.max
+        if primaryFormat.isHLS, (standard?.height ?? 0) <= limit {
+            // A resolution cap alone cannot exclude an HDR twin of the same dimensions.
             let asset = playbackAsset ?? AVURLAsset(url: primaryFormat.url, options: ["AVURLAssetHTTPHeaderFieldsKey": primaryFormat.headers])
-            if let variants = try? await asset.load(.variants), !variants.isEmpty,
-               variants.allSatisfy({ $0.videoAttributes?.videoRange == .sdr }) {
-                selected.playbackAsset = asset
-                selected.alternateFormats = []
-                return selected
+            let variants = (try? await asset.load(.variants)) ?? []
+            var playlist = self
+            playlist.playbackAsset = asset
+            playlist.alternateFormats = []
+            if !variants.isEmpty, variants.allSatisfy({ $0.videoAttributes?.videoRange == .sdr }) {
+                sdr = playlist
+            }
+            let playlistHDR = variants.contains { variant in
+                let range = variant.videoAttributes?.videoRange
+                return range == .hlg || range == .pq
+            }
+            let fileHeight = vp9.first?.height ?? 0
+            if fileHeight <= limit, !hasHDR || (playlistHDR && fileHeight < limit) {
+                unrestricted = playlist
+                hasHDR = playlistHDR
             }
         }
-        if allowHDR && vp9 == nil { return self }
-        var best = vp9
-        if !allowHDR, let native = PlaybackFormat.menuChoices(files, alternateBackend: false, hdrCapable: false).first,
-           (native.height ?? 0, native.fps ?? 0) > (vp9?.height ?? 0, vp9?.fps ?? 0) {
-            best = native
-        }
-        guard let best else {
-            throw StreamResolverError.playbackBlocked("Couldn’t find a playable SDR version. Turn on Allow HDR in Settings to try HDR.")
-        }
+        return PlaybackOptions(unrestricted: unrestricted, sdr: sdr, offersHDR: hasHDR && sdr != nil)
+    }
+
+    private func selecting(_ best: PlaybackFormat, from files: [PlaybackFormat]) -> Self {
+        var selected = self
         selected.primaryFormat = best
         selected.alternateFormats = files.filter { !$0.isHLS && $0.id != best.id && $0.isVP9 == best.isVP9 }
         selected.playbackAsset = nil

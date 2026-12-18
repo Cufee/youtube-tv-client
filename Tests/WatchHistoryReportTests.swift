@@ -680,7 +680,61 @@ final class WatchHistoryReportTests: XCTestCase {
         XCTAssertFalse(player.paused)
     }
 
-    /// A phone's seek that comes while a video's session is being begun is where the video
+    @MainActor
+    func testFailedPhoneCastStopsPreviousVideoAndKeepsItsWatchPosition() async throws {
+        let suite = "cast-handoff-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(false, forKey: "sponsorblock_enabled")
+        let player = HandoffPlayer()
+        // FixtureYouTubeTVClient has no playable streams, so the replacement will fail.
+        let state = AppState(defaults: defaults, playbackEngine: player,
+                             youTubeTV: FixtureYouTubeTVClient(baseURL: URL(string: "http://127.0.0.1:1")!))
+        let first = YouTubeVideo(id: "cast_first", title: "First", channelTitle: "Channel", durationSeconds: 600)
+        state.activeVideo = first
+        state.activeStream = try await FoundAtOnce().resolve(videoID: first.id, preferredMaxHeight: 720)
+        let sink = GatedSink()
+        await state.progressEngine.setRemoteSink(sink)
+        await state.progressEngine.beginSession(accountID: "guest", video: first, startPosition: 0, duration: 600)
+        var snap = PlaybackSnapshot()
+        snap.phase = .playing
+        snap.durationSeconds = 600
+        snap.positionSeconds = 15
+        player.emit(snap)
+        await eventually { sink.events.count == 1 }
+        snap.positionSeconds = 37
+        player.emit(snap)
+        let lateSnapshot = try XCTUnwrap(player.onSnapshotChange)
+        let lateFrame = try XCTUnwrap(player.onFirstFrame)
+        sink.hold()
+        defer { sink.release() }
+        state.handleLoungeCommand(.setPlaylist(videoID: "cast_second", currentTime: 0, listID: nil))
+        XCTAssertEqual(player.stops, 1)
+        await eventually { sink.waiting == 1 || state.playerError != nil }
+        XCTAssertTrue(state.isResolvingPlayback)
+        state.handleLoungeCommand(.pause)
+        XCTAssertFalse(player.paused, "Pause belongs to the replacement, not the stopped player")
+        snap.positionSeconds = 55
+        lateSnapshot(snap)
+        lateFrame(123)
+        XCTAssertNil(state.lastFirstFrameMs)
+        XCTAssertEqual(state.currentLoungeSnapshot().currentTime, 0)
+        XCTAssertNotEqual(state.currentLoungeSnapshot().state, .playing)
+        sink.release()
+        await eventually { state.playerError != nil }
+        XCTAssertNotNil(state.playerError)
+        player.emit(snap)
+        XCTAssertTrue(state.currentLoungeSnapshot().isIdle)
+        XCTAssertEqual(state.playerSnapshot.positionSeconds, 0)
+        XCTAssertTrue(player.starts.isEmpty)
+        state.exitPlayback()
+        let saved = await state.progressEngine.resumeRecord(accountID: "guest", videoID: first.id)
+        XCTAssertEqual(saved?.positionSeconds, 37)
+        XCTAssertEqual(sink.events.map(\.videoID), [first.id, first.id])
+        XCTAssertEqual(sink.events.last?.segmentEndSeconds, 37)
+    }
+
+    /// A phone's seek that comes while the previous session is closing is where the new video
     /// starts, and where its watching starts: begun at 0:00 and started at 0:48, the first report
     /// said 0:00 to 0:48 had been watched.
     @MainActor
@@ -690,11 +744,10 @@ final class WatchHistoryReportTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(false, forKey: "sponsorblock_enabled")
         let player = HandoffPlayer()
-        let found = FoundAtOnce()
         let state = AppState(
             defaults: defaults,
             playbackEngine: player,
-            streamResolver: CompositeStreamResolver(primary: found, fallback: found, fallbackEnabled: false)
+            streamResolver: FoundAtOnce()
         )
         let sink = GatedSink()
         await state.progressEngine.setRemoteSink(sink)
@@ -769,7 +822,7 @@ private struct FoundAtOnce: StreamResolver {
             videoID: videoID,
             title: videoID,
             durationSeconds: 600,
-            primaryFormat: PlaybackFormat(id: "f", url: URL(string: "https://example.invalid/\(videoID).mp4")!, mimeType: "video/mp4"),
+            primaryFormat: PlaybackFormat(id: "f", url: URL(string: "https://example.invalid/\(videoID).mp4")!, mimeType: "video/mp4", height: 720, videoCodec: "avc1"),
             resolverEngine: "test"
         )
     }
@@ -808,6 +861,7 @@ final class HandoffPlayer: PlaybackEngine {
     func selectAudioTrack(id: String?) {}
     private(set) var selectedQualities: [String?] = []
     func selectQuality(label: String?) { selectedQualities.append(label) }
-    func stop() {}
+    private(set) var stops = 0
+    func stop() { stops += 1 }
     func makePlayerView() -> PlatformView { PlatformView() }
 }

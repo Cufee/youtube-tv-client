@@ -24,6 +24,7 @@ public enum LoungeError: Error, Equatable, Sendable, LocalizedError {
     case unknownSession
     case storageUnavailable
     case unlinkFailed
+    case relinkRequired
 
     public var errorDescription: String? {
         switch self {
@@ -33,6 +34,7 @@ public enum LoungeError: Error, Equatable, Sendable, LocalizedError {
         case .unknownSession: return "Lounge session expired"
         case .storageUnavailable: return "Couldn’t access saved pairing data. Try again."
         case .unlinkFailed: return "Couldn’t erase saved pairing data. Try Unpair All Phones again."
+        case .relinkRequired: return "Get a new code to link your phone again."
         }
     }
 }
@@ -281,6 +283,9 @@ public actor LoungeReceiver {
         self.credentialStore = credentialStore
         do {
             (self.identity, self.loungeToken) = try credentialStore.loadCredentials()
+            if identity?.canReconnect == false {
+                self.state = .error(LoungeError.relinkRequired.localizedDescription)
+            }
         } catch {
             self.state = .error(error.localizedDescription)
         }
@@ -307,7 +312,7 @@ public actor LoungeReceiver {
     public func pairingCode() -> String? { currentPairingCode }
     public func remotes() -> [String] { connectedRemotes }
     public func currentIdentity() -> LoungeScreenIdentity? { identity }
-    public func hasSavedIdentity() -> Bool { identity != nil }
+    public func hasSavedIdentity() -> Bool { identity?.canReconnect == true }
     public func activeSessionIDs() -> (sid: String, gsessionID: String)? {
         guard let sid, let gsessionID else { return nil }
         return (sid, gsessionID)
@@ -334,6 +339,9 @@ public actor LoungeReceiver {
                 ("lounge_token", token),
                 ("qr", "1"),
                 ("screen_id", id.screenID),
+                ("screenId", id.screenID),
+                ("screenIdSecret", id.screenIDSecret ?? ""),
+                ("enforce_screen_id_secret_validation", "true"),
                 ("screen_name", id.screenName),
             ])
 
@@ -475,9 +483,8 @@ public actor LoungeReceiver {
             try checkGeneration(generation)
             let rid = nextRID()
             let url = bindURL(
-                deviceID: id.deviceID,
+                identity: id,
                 loungeToken: token,
-                screenName: id.screenName,
                 rid: String(rid)
             )
             var req = URLRequest(url: url, timeoutInterval: 15)
@@ -539,9 +546,8 @@ public actor LoungeReceiver {
                 }
 
                 let url = bindURL(
-                    deviceID: id.deviceID,
+                    identity: id,
                     loungeToken: token,
-                    screenName: id.screenName,
                     sid: currentSID,
                     gsessionID: currentGSID,
                     aid: lastAID,
@@ -680,9 +686,8 @@ public actor LoungeReceiver {
             let rid = nextRID()
             let ofs = nextOfs()
             let url = bindURL(
-                deviceID: id.deviceID,
+                identity: id,
                 loungeToken: token,
-                screenName: id.screenName,
                 sid: currentSID,
                 gsessionID: currentGSID,
                 aid: lastAID,
@@ -826,7 +831,7 @@ public actor LoungeReceiver {
                 throw error
             }
         }
-        if let identity {
+        if let identity, identity.canReconnect {
             if let loungeToken, identity.tokenExpiresAt > Date().addingTimeInterval(120) {
                 return (identity, loungeToken)
             }
@@ -836,21 +841,22 @@ public actor LoungeReceiver {
             return (self.identity ?? identity, refreshed)
         }
 
-        // 1. Generate screen ID
-        let genURL = endpoint("pairing/generate_screen_id")
+        // A token refresh cannot add a secret to a legacy screen. Register a new pair together.
+        let genURL = endpoint("pairing/generate_screen_id?enable_screen_id_secret_generation=true")
         let (idData, idResp) = try await session.data(from: genURL)
         try checkGeneration(generation)
         guard let http = idResp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-              let screenID = String(data: idData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !screenID.isEmpty else {
+              let json = try? JSONSerialization.jsonObject(with: idData) as? [String: Any],
+              let screenID = json["screenId"] as? String, !screenID.isEmpty,
+              let secret = json["screenIdSecret"] as? String, !secret.isEmpty else {
             throw LoungeError.invalidResponse((idResp as? HTTPURLResponse)?.statusCode ?? 0)
         }
 
-        // 2. Fetch lounge token
         let (token, expiresAt) = try await fetchLoungeTokenBatch(screenID: screenID)
         try checkGeneration(generation)
         let newID = LoungeScreenIdentity(
             screenID: screenID,
+            screenIDSecret: secret,
             deviceID: UUID().uuidString,
             screenName: screenName,
             tokenExpiresAt: expiresAt
@@ -865,6 +871,7 @@ public actor LoungeReceiver {
         try checkGeneration(generation)
         let updated = LoungeScreenIdentity(
             screenID: existing.screenID,
+            screenIDSecret: existing.screenIDSecret,
             deviceID: existing.deviceID,
             screenName: existing.screenName,
             tokenExpiresAt: expiresAt
@@ -909,9 +916,8 @@ public actor LoungeReceiver {
     }
 
     private func bindURL(
-        deviceID: String,
+        identity: LoungeScreenIdentity,
         loungeToken: String,
-        screenName: String,
         sid: String? = nil,
         gsessionID: String? = nil,
         aid: Int? = nil,
@@ -920,15 +926,15 @@ public actor LoungeReceiver {
     ) -> URL {
         var components = URLComponents(url: endpoint("bc/bind"), resolvingAgainstBaseURL: false)!
         components.queryItems = LoungeWire.buildBindQuery(
-            deviceID: deviceID,
+            identity: identity,
             loungeToken: loungeToken,
-            screenName: screenName,
             sid: sid,
             gsessionID: gsessionID,
             aid: aid,
             rid: rid,
             isLongPoll: isLongPoll
         )
+        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         return components.url!
     }
 

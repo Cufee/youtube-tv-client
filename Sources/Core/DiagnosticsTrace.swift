@@ -30,6 +30,7 @@ public actor DiagnosticsTrace {
     }
 
     public struct TraceDocument: Codable, Sendable {
+        var idleDisplay: DisplayOutput?
         public var videoOutput: VideoOutput?
         public var updatedAt: Date
         public var buildConfiguration: String
@@ -113,6 +114,11 @@ public actor DiagnosticsTrace {
         if doc.notes.count > 40 {
             doc.notes.removeFirst(doc.notes.count - 40)
         }
+        flush()
+    }
+
+    func recordOutput(_ output: DisplayOutput) {
+        doc.idleDisplay = output
         flush()
     }
 

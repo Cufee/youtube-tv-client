@@ -209,6 +209,27 @@ final class PlayerUXTests: XCTestCase {
         XCTAssertEqual(native.compactMap(\.menuLabel), ["360p"], "The native player gets the file with both picture and sound")
     }
 
+    @MainActor func testHDRFollowsIdleOutputUnlessExplicitlyOverridden() {
+        let name = "PlayerUXTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        let sdr = DisplayOutput(headroom: 1, matchingEnabled: true, switching: false)
+        let hdr = DisplayOutput(headroom: 2, matchingEnabled: false, switching: false)
+        let app = AppState(defaults: defaults, playbackEngine: HandoffPlayer())
+        XCTAssertEqual(app.hdrPreference, .automatic)
+        XCTAssertTrue(app.hdrPreference.allowsHDR(output: hdr))
+        XCTAssertFalse(app.hdrPreference.allowsHDR(output: sdr))
+        XCTAssertFalse(app.hdrPreference.allowsHDR(output: DisplayOutput()))
+        XCTAssertFalse(app.hdrPreference.allowsHDR(output: DisplayOutput(headroom: 2, switching: true)))
+        for value in [true, false] {
+            defaults.set(value, forKey: "allow_hdr")
+            let restored = AppState(defaults: defaults, playbackEngine: HandoffPlayer())
+            XCTAssertEqual(restored.hdrPreference.allowsHDR(output: value ? sdr : hdr), value)
+            restored.setHDRPreference(.automatic)
+            XCTAssertNil(defaults.object(forKey: "allow_hdr"))
+        }
+    }
+
     @MainActor func testSharedQualityColumnRoutesAutoToTheCurrentBackend() async throws {
         let name = "PlayerUXTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: name)!
@@ -237,8 +258,8 @@ final class PlayerUXTests: XCTestCase {
                                  mimeType: "video/webm", height: 2160, videoCodec: "vp9.2")
         let stream = ResolvedStream(videoID: item.id, title: item.title, durationSeconds: 120,
                                     primaryFormat: hdr, alternateFormats: [file(720), file(360)], resolverEngine: "test")
-        app.setAllowHDR(false)
-        app.activeStream = try await stream.forPlayback(allowHDR: app.allowHDR)
+        app.setHDRPreference(.off)
+        app.activeStream = try await stream.playbackOptions().stream(allowHDR: app.allowHDR)
         XCTAssertEqual(app.activeStream?.primaryFormat.id, "720")
         XCTAssertEqual(session.quality?.choices.map(\.id), ["720p", "360p"])
         session.selectQuality(id: "360p")

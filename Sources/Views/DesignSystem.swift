@@ -827,7 +827,7 @@ private struct ChannelResolverKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
-    @Entry var playbackResolver: CompositeStreamResolver? = nil
+    @Entry var playbackResolver: (any StreamResolver)? = nil
 
     var channelResolver: (@MainActor (YouTubeVideo) async -> YouTubeChannel?)? {
         get { self[ChannelResolverKey.self] }

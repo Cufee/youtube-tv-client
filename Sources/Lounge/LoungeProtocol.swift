@@ -85,16 +85,21 @@ public struct LoungeChunkEvent: Equatable, Sendable {
 
 public struct LoungeScreenIdentity: Codable, Equatable, Sendable {
     public let screenID: String
+    // Absent on screens registered before YouTube required a matching secret.
+    let screenIDSecret: String?
     public let deviceID: String
     public let screenName: String
     public let tokenExpiresAt: Date
 
-    public init(screenID: String, deviceID: String, screenName: String, tokenExpiresAt: Date) {
+    public init(screenID: String, screenIDSecret: String?, deviceID: String, screenName: String, tokenExpiresAt: Date) {
         self.screenID = screenID
+        self.screenIDSecret = screenIDSecret
         self.deviceID = deviceID
         self.screenName = screenName
         self.tokenExpiresAt = tokenExpiresAt
     }
+
+    var canReconnect: Bool { screenIDSecret?.isEmpty == false }
 }
 
 public struct LoungeBindHandshake: Equatable, Sendable {
@@ -354,9 +359,8 @@ public enum LoungeWire {
     /// `id` names this device, not the screen; the `loungeIdToken` already identifies the screen.
     /// Some remotes bind with the screen ID. Sharing that ID would merge the bindings and drop reports.
     public static func buildBindQuery(
-        deviceID: String,
+        identity: LoungeScreenIdentity,
         loungeToken: String,
-        screenName: String,
         sid: String? = nil,
         gsessionID: String? = nil,
         aid: Int? = nil,
@@ -365,8 +369,10 @@ public enum LoungeWire {
     ) -> [URLQueryItem] {
         var items = [
             URLQueryItem(name: "device", value: "LOUNGE_SCREEN"),
-            URLQueryItem(name: "id", value: deviceID),
-            URLQueryItem(name: "name", value: screenName),
+            URLQueryItem(name: "id", value: identity.deviceID),
+            URLQueryItem(name: "name", value: identity.screenName),
+            URLQueryItem(name: "screenIdSecret", value: identity.screenIDSecret),
+            URLQueryItem(name: "enforce_screen_id_secret_validation", value: "true"),
             URLQueryItem(name: "app", value: appName),
             URLQueryItem(name: "theme", value: "cl"),
             URLQueryItem(name: "capabilities", value: "dsp,mic,dpa"),

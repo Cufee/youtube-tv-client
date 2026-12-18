@@ -28,7 +28,7 @@ actor TestLoungeRemoteClient {
     init(
         baseURL: URL,
         remoteName: String = "Test Remote",
-        session: URLSession = .shared
+        session: URLSession = URLSession(configuration: .ephemeral)
     ) {
         self.baseURL = baseURL
         self.remoteName = remoteName

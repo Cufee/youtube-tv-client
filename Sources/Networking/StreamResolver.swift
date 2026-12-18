@@ -1,7 +1,6 @@
 import Foundation
 
 public enum StreamResolverError: Error, Equatable, LocalizedError, Sendable {
-    case resolverNotConfigured
     case resolverUnavailable(String)
     case circuitOpen(retryAfterSeconds: Int)
     case formatUnavailable(String)
@@ -14,8 +13,6 @@ public enum StreamResolverError: Error, Equatable, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .resolverNotConfigured:
-            return "No fallback resolver configured."
         case .resolverUnavailable(let detail):
             return "Stream resolver unreachable (\(detail))."
         case .circuitOpen(let secs):
@@ -42,11 +39,16 @@ public enum StreamResolverError: Error, Equatable, LocalizedError, Sendable {
 /// Strictly decoupled from account authorization and watch-progress sync:
 /// a resolver only maps `videoID -> ResolvedStream` (URLs, formats, captions, chapters).
 public protocol StreamResolver: Sendable {
+    func prepare(videoID: String) async
     func resolve(videoID: String, preferredMaxHeight: Int) async throws -> ResolvedStream
     func invalidateCache(videoID: String?) async
 }
 
-/// Optional self-hosted resolver (`GET /v1/resolve/{videoId}?maxHeight=2160`).
+extension StreamResolver {
+    public func prepare(videoID: String) async {}
+}
+
+/// Local fixture playback (`GET /v1/resolve/{videoId}?maxHeight=2160`).
 ///
 /// Design properties:
 /// - **Zero Google credentials sent:** no `Authorization` header, no cookies, no user IDs.
@@ -54,11 +56,6 @@ public protocol StreamResolver: Sendable {
 /// - **Bounded circuit breaker:** trips after 3 consecutive network/5xx errors for 30 s so
 ///   unreachable-server failures fail fast instead of hanging the player.
 public actor HTTPStreamResolver: StreamResolver {
-    static func serverURL(_ value: String) -> URL? {
-        guard let url = mediaURL(value), url.query == nil, url.fragment == nil else { return nil }
-        return url
-    }
-
     static func mediaURL(_ value: String) -> URL? {
         guard let url = URL(string: value), let host = url.host?.lowercased(), !host.isEmpty,
               url.user == nil, url.password == nil else { return nil }
@@ -71,7 +68,7 @@ public actor HTTPStreamResolver: StreamResolver {
         return url
     }
 
-    private var baseURL: URL?
+    private let baseURL: URL
     private let session: URLSession
     private var cache: [String: ResolvedStream] = [:]
     private var consecutiveFailures = 0
@@ -80,7 +77,7 @@ public actor HTTPStreamResolver: StreamResolver {
     private let cooldownSeconds: TimeInterval
 
     public init(
-        baseURL: URL? = nil,
+        baseURL: URL,
         session: URLSession? = nil,
         failureThreshold: Int = 3,
         cooldownSeconds: TimeInterval = 30
@@ -92,17 +89,6 @@ public actor HTTPStreamResolver: StreamResolver {
         self.session = session ?? URLSession(configuration: config)
         self.failureThreshold = failureThreshold
         self.cooldownSeconds = cooldownSeconds
-    }
-
-    public func updateBaseURL(_ url: URL?) {
-        baseURL = url
-        consecutiveFailures = 0
-        circuitOpenedUntil = nil
-        cache.removeAll()
-    }
-
-    public func currentBaseURL() -> URL? {
-        baseURL
     }
 
     public func invalidateCache(videoID: String? = nil) {
@@ -122,10 +108,6 @@ public actor HTTPStreamResolver: StreamResolver {
         preferredMaxHeight: Int = 2160,
         now: Date
     ) async throws -> ResolvedStream {
-        guard let baseURL else {
-            throw StreamResolverError.resolverNotConfigured
-        }
-
         if let cached = cache[videoID], cached.isFresh(now: now) {
             return cached
         }
@@ -579,78 +561,5 @@ public actor DirectYouTubeStreamResolver: StreamResolver {
             ))
         }
         return results
-    }
-}
-
-/// Warm the on-device client without contacting the optional fallback server.
-extension CompositeStreamResolver {
-    public func prepare(videoID: String) async {
-        if !useFallbackOnly, let primary = primary as? YouTubeTVStreamResolver {
-            await primary.prepare(videoID: videoID)
-        }
-    }
-}
-
-public actor CompositeStreamResolver: StreamResolver {
-    private let primary: any StreamResolver
-    private let fallback: any StreamResolver
-    private var fallbackEnabled: Bool
-    private var useFallbackOnly: Bool = false
-
-    public init(
-        primary: any StreamResolver,
-        fallback: any StreamResolver,
-        fallbackEnabled: Bool = true
-    ) {
-        self.primary = primary
-        self.fallback = fallback
-        self.fallbackEnabled = fallbackEnabled
-    }
-
-    public func setFallbackEnabled(_ enabled: Bool) {
-        fallbackEnabled = enabled
-    }
-
-    public func setUseFallbackOnly(_ enabled: Bool) {
-        useFallbackOnly = enabled
-    }
-
-    public func invalidateCache(videoID: String? = nil) async {
-        await primary.invalidateCache(videoID: videoID)
-        await fallback.invalidateCache(videoID: videoID)
-    }
-
-    public func resolve(videoID: String, preferredMaxHeight: Int = 2160) async throws -> ResolvedStream {
-        if useFallbackOnly {
-            return try await fallback.resolve(videoID: videoID, preferredMaxHeight: preferredMaxHeight)
-        }
-        do {
-            return try await primary.resolve(videoID: videoID, preferredMaxHeight: preferredMaxHeight)
-        } catch let primaryError {
-            guard fallbackEnabled else {
-                throw primaryError
-            }
-            if let resolverError = primaryError as? StreamResolverError {
-                switch resolverError {
-                case .ageRestricted, .geoBlocked, .loginRequired, .verificationRequired, .playbackBlocked:
-                    throw resolverError
-                case .resolverNotConfigured,
-                     .resolverUnavailable,
-                     .circuitOpen,
-                     .formatUnavailable,
-                     .decodingFailed:
-                    break
-                }
-            }
-            do {
-                return try await fallback.resolve(videoID: videoID, preferredMaxHeight: preferredMaxHeight)
-            } catch let fallbackError {
-                // If optional fallback isn't configured, surface the primary plugin error cleanly.
-                if let rErr = fallbackError as? StreamResolverError, rErr == .resolverNotConfigured {
-                    throw primaryError
-                }
-                throw fallbackError
-            }
-        }
     }
 }

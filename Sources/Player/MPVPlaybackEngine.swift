@@ -147,9 +147,12 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     }
 
     /// The resolver puts the preferred track first. Quality reloads keep the last one heard.
-    func setSeparateAudio(_ options: [MPVSeparateAudio]) {
+    func setSeparateAudio(_ options: [MPVSeparateAudio], preferredLanguage: String? = nil) {
         separateAudioOptions = options
-        separateAudioChoiceID = options.first?.id
+        let matching = preferredLanguage.flatMap { language in
+            options.first { $0.languageCode == language } ?? options.first { PlaybackAudioTrack.matches($0.languageCode, language) }
+        }
+        separateAudioChoiceID = (matching ?? options.first)?.id
         pendingSeparateAudio = nil
     }
 
@@ -297,6 +300,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
 
     public func stop() {
         isActivePlayback = false
+        PlaybackPlatform.clearDisplayMatch(in: surfaceView)
         fileLoaded = false
         seekPending = false
         captionLoadGeneration += 1
@@ -503,6 +507,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
                 guard isActivePlayback, startedEntryID == loadedEntryID else { break }
                 Task { await DiagnosticsTrace.shared.addNote("mpv file loaded") }
                 fileLoaded = true
+                updateDisplayCriteria()
                 mpv_set_property_string(mpv, "start", "none")
                 let duration = getDouble("duration")
                 if duration.isFinite, duration > 0 { snapshot.durationSeconds = duration }
@@ -659,6 +664,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     }
 
     private func updateDisplayCriteria() {
+        guard isActivePlayback, fileLoaded else { return }
         let width = Int(getInt64("video-params/w"))
         let height = Int(getInt64("video-params/h"))
         let fps = getDouble("container-fps")

@@ -17,7 +17,7 @@ settings:
 packages:
   TVUIKit:
     url: https://github.com/Cufee/tv-kit.git
-    exactVersion: "0.3.25"
+    exactVersion: "0.3.26"
   YouTubeTVKit:
     url: https://github.com/Cufee/youtube-tv-apple.git
     exactVersion: "0.3.1"

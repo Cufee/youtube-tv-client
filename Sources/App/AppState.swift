@@ -1,7 +1,51 @@
 import Foundation
+import AVFoundation
 import SwiftUI
 import class TVPlayerKit.PlayerUIModel
 import YouTubeTVKit
+#if os(tvOS)
+import AVKit
+#endif
+
+enum HDRPreference: String, CaseIterable {
+    case automatic = "Auto", on = "On", off = "Off"
+
+    init(saved: Bool?) {
+        self = saved.map { $0 ? .on : .off } ?? .automatic
+    }
+
+    func allowsHDR(output: DisplayOutput) -> Bool {
+        switch self {
+        case .automatic: output.hdr
+        case .on: true
+        case .off: false
+        }
+    }
+}
+
+/// tvOS reports matching in aggregate, not the individual Match Dynamic Range switch.
+/// Only the idle screen's current headroom is evidence of an active HDR output.
+struct DisplayOutput: Codable, Sendable {
+    var headroom: Double?
+    var matchingEnabled: Bool?
+    var switching: Bool?
+
+    var hdr: Bool { switching == false && (headroom ?? 0) > 1 }
+
+    @MainActor static func current() -> Self {
+        #if os(tvOS)
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }),
+              let window = scene.keyWindow, window.responds(to: NSSelectorFromString("avDisplayManager")) else { return Self() }
+        let manager = window.avDisplayManager
+        guard manager.preferredDisplayCriteria == nil else { return Self() }
+        return Self(headroom: Double(scene.screen.currentEDRHeadroom), matchingEnabled: manager.isDisplayCriteriaMatchingEnabled,
+                    switching: manager.isDisplayModeSwitchInProgress)
+        #else
+        return Self()
+        #endif
+    }
+}
 
 extension ProcessInfo {
     static let isTestRun = processInfo.arguments.contains("--fixture-url") || processInfo.environment["XCTestConfigurationFilePath"] != nil
@@ -169,8 +213,7 @@ public final class AppState {
     /// YouTube sign-in and everything the app reads or changes for an account. The app has no
     /// other way to reach YouTube with an account.
     public var youTubeTV: any YouTubeTVClient
-    public let resolver: HTTPStreamResolver
-    public let streamResolver: CompositeStreamResolver
+    public let streamResolver: any StreamResolver
     public let sponsorBlockClient: SponsorBlockClient
     public let progressEngine: WatchProgressEngine
     public let loungeReceiver: LoungeReceiver
@@ -182,12 +225,15 @@ public final class AppState {
     // Account & Configuration
     public private(set) var activeAccount: YouTubeTVAccount?
     public private(set) var savedAccounts: [YouTubeTVAccount] = []
-    public var resolverURLString: String = ""
     public var homeDestination: HomeDestination = .defaultHome
 
     // Viewing preferences (persisted in UserDefaults)
     public private(set) var autoplayQueue = false
-    public private(set) var allowHDR: Bool
+    private(set) var hdrPreference: HDRPreference
+    private(set) var displayOutput = DisplayOutput()
+    var allowHDR: Bool { hdrPreference.allowsHDR(output: displayOutput) }
+    private var playbackOptions: ResolvedStream.PlaybackOptions?
+    var offersHDR: Bool { playbackOptions?.offersHDR == true }
     private(set) var stillWatchingLimit: StillWatchingLimit = .three
     public var hideShorts: Bool = false
     public var hideLiveContent: Bool = false
@@ -299,7 +345,7 @@ public final class AppState {
     public private(set) var homeRequests = 0
     /// The video a link is playing, until any other playback starts.
     public private(set) var linkedVideoID: String?
-    /// A link that arrived before the app knew its account and servers; `bootstrap` plays it.
+    /// A link that arrived before the app knew its account; `bootstrap` plays it.
     private var pendingLink: WatchLink?
     private var isConfigured = false
     private var launchWork: Task<Void, Never>?
@@ -332,12 +378,13 @@ public final class AppState {
         sponsorBlockClient: SponsorBlockClient? = nil,
         loungeProgressTickInterval: TimeInterval = 10.0,
         youTubeTV: (any YouTubeTVClient)? = nil,
-        streamResolver: CompositeStreamResolver? = nil
+        streamResolver: (any StreamResolver)? = nil
     ) {
         self.defaults = defaults
         let args = ProcessInfo.processInfo.arguments
+        let fixtureURL = ProcessInfo.fixtureURL(in: args)
         // A malformed fixture argument must never fall back to a real service.
-        let fixture = ProcessInfo.isTestRun ? (ProcessInfo.fixtureURL(in: args) ?? URL(string: "http://127.0.0.1:1")!) : nil
+        let fixture = ProcessInfo.isTestRun ? (fixtureURL ?? URL(string: "http://127.0.0.1:1")!) : nil
         self.publicBrowseClient = publicBrowseClient ?? PublicYouTubeBrowseClient(baseURL: fixture ?? PublicYouTubeBrowseClient.defaultBaseURL)
         let client: any YouTubeTVClient
         if let youTubeTV {
@@ -348,11 +395,14 @@ public final class AppState {
         } else {
             client = YouTubeTV.client(YouTubeTVConfiguration())
         }
-        let youTubeTVResolver = YouTubeTVStreamResolver(client: client)
-        let fallback = HTTPStreamResolver()
         self.youTubeTV = client
-        self.resolver = fallback
-        self.streamResolver = streamResolver ?? CompositeStreamResolver(primary: youTubeTVResolver, fallback: fallback)
+        if let streamResolver {
+            self.streamResolver = streamResolver
+        } else if let fixtureURL {
+            self.streamResolver = HTTPStreamResolver(baseURL: fixtureURL)
+        } else {
+            self.streamResolver = YouTubeTVStreamResolver(client: client)
+        }
         self.sponsorBlockClient = sponsorBlockClient ?? SponsorBlockClient(baseURL: fixture ?? SponsorBlockClient.defaultBaseURL)
         self.progressEngine = WatchProgressEngine()
         // The fixture server stands in for YouTube. A run against it never reads or replaces the
@@ -370,14 +420,10 @@ public final class AppState {
            let decoded = try? JSONDecoder().decode(HomeDestination.self, from: rawHome) {
             self.homeDestination = decoded
         }
-        if let saved = defaults.string(forKey: "stream_resolver_url"), HTTPStreamResolver.serverURL(saved) != nil {
-            self.resolverURLString = saved
-        }
+        defaults.removeObject(forKey: "stream_resolver_url")
         self.autoplayQueue = defaults.bool(forKey: "autoplay_queue")
-        #if os(tvOS)
-        defaults.register(defaults: ["allow_hdr": true])
-        #endif
-        self.allowHDR = defaults.bool(forKey: "allow_hdr")
+        // The former registered default was never written to disk. Only explicit choices remain.
+        self.hdrPreference = HDRPreference(saved: defaults.object(forKey: "allow_hdr") as? Bool)
         if let saved = defaults.object(forKey: "still_watching_after") as? Int {
             stillWatchingLimit = StillWatchingLimit(rawValue: saved) ?? .three
         }
@@ -398,13 +444,17 @@ public final class AppState {
     }
 
     private func configurePlaybackCallbacks() {
+        let cpn = activePlaybackCPN
         playbackEngine.onSnapshotChange = { [weak self] snap in
+            guard self?.activePlaybackCPN == cpn else { return }
             self?.handlePlaybackSnapshot(snap)
         }
         playbackEngine.onFirstFrame = { [weak self] ms in
+            guard self?.activePlaybackCPN == cpn else { return }
             self?.handleFirstFrame(ms: ms)
         }
         playbackEngine.onDidSeek = { [weak self] seconds in
+            guard self?.activePlaybackCPN == cpn else { return }
             self?.handlePlaybackDidSeek(seconds: seconds)
         }
     }
@@ -435,13 +485,13 @@ public final class AppState {
         }
 
         // Launch arguments for deterministic UI tests & fixture QA
-        if let fixtureBase {
-            await configureForFixtureServer(baseURL: fixtureBase, args: args)
+        if fixtureBase != nil {
+            await configureForFixtureServer(args: args)
         } else {
             await loadSavedConfiguration()
         }
 
-        // A link that launched the app plays now that the account and servers are known.
+        // A link that launched the app plays now that the account is known.
         isConfigured = true
         if let link = pendingLink {
             pendingLink = nil
@@ -481,6 +531,7 @@ public final class AppState {
 
     /// The app is in front again: a report made as it left may not have gone out.
     public func appBecameActive() {
+        refreshDisplayOutput()
         Task { await watchHistorySink?.retry() }
     }
 
@@ -542,9 +593,6 @@ public final class AppState {
     }
 
     private func loadSavedConfiguration() async {
-        if let url = URL(string: resolverURLString), !resolverURLString.isEmpty {
-            await resolver.updateBaseURL(url)
-        }
         await loadAccounts()
         await reportWatchesToYouTube()
         await ensureLoungeCallbacksWired()
@@ -557,11 +605,8 @@ public final class AppState {
         }
     }
 
-    private func configureForFixtureServer(baseURL: URL, args: [String]) async {
+    private func configureForFixtureServer(args: [String]) async {
         await ensureLoungeCallbacksWired()
-        await resolver.updateBaseURL(baseURL)
-        await streamResolver.setUseFallbackOnly(true)
-        resolverURLString = baseURL.absoluteString
         await reportWatchesToYouTube()
 
         await loadAccounts()
@@ -586,16 +631,6 @@ public final class AppState {
     }
 
     // MARK: - Configuration Updates
-
-    @discardableResult public func saveResolverURL(_ raw: String) async -> Bool {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let address = HTTPStreamResolver.serverURL(trimmed)
-        guard trimmed.isEmpty || address != nil else { return false }
-        resolverURLString = trimmed
-        defaults.set(trimmed, forKey: "stream_resolver_url")
-        await resolver.updateBaseURL(address)
-        return true
-    }
 
     public func setHomeDestination(_ destination: HomeDestination) {
         if isChangingAccount, case .playlist = destination { return }
@@ -637,9 +672,38 @@ public final class AppState {
         defaults.set(enabled, forKey: "autoplay_queue")
     }
 
-    public func setAllowHDR(_ enabled: Bool) {
-        allowHDR = enabled
-        defaults.set(enabled, forKey: "allow_hdr")
+    func refreshDisplayOutput() {
+        guard activeVideo == nil else { return }
+        displayOutput = .current()
+        Task { [displayOutput] in await DiagnosticsTrace.shared.recordOutput(displayOutput) }
+    }
+
+    func setHDRPreference(_ preference: HDRPreference) {
+        let previous = allowHDR
+        hdrPreference = preference
+        if preference == .automatic { defaults.removeObject(forKey: "allow_hdr") }
+        else { defaults.set(preference == .on, forKey: "allow_hdr") }
+        guard previous != allowHDR, offersHDR, !isResolvingPlayback,
+              let stream = try? playbackOptions?.stream(allowHDR: allowHDR), let video = activeVideo else { return }
+        let snapshot = playerSnapshot
+        let oldEngine = playbackEngine
+        activeStream = stream
+        selectPlaybackBackend(for: stream)
+        let language = snapshot.audioTracks.first { $0.id == snapshot.selectedAudioTrackID }?.languageCode
+        let fixed = chosenQualityLabel ?? snapshot.selectedQualityLabel
+        if oldEngine !== playbackEngine {
+            (playbackEngine as? MPVPlaybackEngine)?.setSeparateAudio(stream.separateAudio, preferredLanguage: language)
+        }
+        if let native = playbackEngine as? AVPlayerPlaybackEngine {
+            native.audioFallbackLanguages = stream.audioFallbackLanguages
+            native.nextAudioLanguage = language
+            native.nextQualityLabel = stream.primaryFormat.isHLS ? fixed : nil
+        }
+        let choices = qualityChoices
+        let twin = choices.first { $0.qualityID == fixed }
+        chosenQualityLabel = choices.count > 1 ? twin?.qualityID : nil
+        reload(twin ?? stream.primaryFormat, video: video, previous: snapshot, asset: stream.playbackAsset)
+        if oldEngine !== playbackEngine { playbackEngine.setRate(snapshot.rate) }
     }
 
     func setStillWatchingLimit(_ limit: StillWatchingLimit) {
@@ -1429,8 +1493,18 @@ public final class AppState {
         guard !isChangingAccount else { return }
         playerControls?.cancelScrub()
         playerControls?.sourceChanged()
+        // Stop can itself emit a snapshot. Retire the old callbacks before changing the video
+        // and keep its last position even if resolving the replacement fails.
+        let previous = isResolvingPlayback ? nil : activeStream.map {
+            (playerSnapshot.positionSeconds, max(playerSnapshot.durationSeconds, $0.durationSeconds))
+        }
+        activePlaybackCPN = LoungeWire.makeCPN()
+        if previous != nil { playbackEngine.stop() }
+        playerSnapshot = PlaybackSnapshot()
         ProfileTrace.event("play", ["video": video.id])
         linkedVideoID = nil
+        refreshDisplayOutput()
+        playbackOptions = nil
         activeVideo = video
         activeQueue = filterVideos(queue)
         activeStream = nil
@@ -1439,7 +1513,6 @@ public final class AppState {
         skippedSponsorSegmentIDs = []
         playerError = nil
         isResolvingPlayback = true
-        activePlaybackCPN = LoungeWire.makeCPN()
         lastPublishedLoungeVideoID = nil
         lastPublishedLoungePhase = nil
         lastLoungeTickBroadcastAt = .distantPast
@@ -1475,6 +1548,10 @@ public final class AppState {
             }
             // Read before anything is waited for: after that the places may be another account's.
             let accountPlace = activeAccount == nil ? nil : accountPlaces[video.id]
+            if let (position, duration) = previous {
+                await progressEngine.endSession(position: position, duration: duration, reason: "transition")
+                guard isStillThisStart() else { return }
+            }
             let savedPlace = explicitStartPosition == nil
                 ? await progressEngine.resumeRecord(accountID: accountID, videoID: video.id)
                 : nil
@@ -1490,10 +1567,11 @@ public final class AppState {
                     duration: video.durationSeconds,
                     streamDuration: resolved.durationSeconds
                 )
-                let streamToPlay = try await resolved.forPlayback(allowHDR: allowHDR)
+                let options = await resolved.playbackOptions()
                 guard isStillThisStart() else { return }
+                let streamToPlay = try options.stream(allowHDR: allowHDR)
+                playbackOptions = options
                 activeStream = streamToPlay
-                selectPlaybackBackend(for: streamToPlay)
                 lastResolveMs = resolved.resolveLatencyMs
                 ProfileTrace.event("resolved", ["video": video.id, "ms": resolved.resolveLatencyMs])
                 notedPlayerFailureVideoID = nil
@@ -1513,6 +1591,7 @@ public final class AppState {
                 }
 
                 await DiagnosticsTrace.shared.addNote("beginning playback session")
+                guard isStillThisStart() else { return }
                 await progressEngine.beginSession(
                     accountID: accountID,
                     video: named,
@@ -1532,10 +1611,11 @@ public final class AppState {
                     guard isStillThisStart() else { return }
                 }
                 isAwaitingSeekLanding = false
-                await DiagnosticsTrace.shared.recordBackend(
-                    mpv: playbackEngine is MPVPlaybackEngine, format: streamToPlay.primaryFormat, allowHDR: allowHDR
-                )
-                guard isStillThisStart() else { return }
+                selectPlaybackBackend(for: streamToPlay)
+                let mpv = playbackEngine is MPVPlaybackEngine
+                Task { [allowHDR] in
+                    await DiagnosticsTrace.shared.recordBackend(mpv: mpv, format: streamToPlay.primaryFormat, allowHDR: allowHDR)
+                }
                 (playbackEngine as? AVPlayerPlaybackEngine)?.audioFallbackLanguages = streamToPlay.audioFallbackLanguages
                 (playbackEngine as? MPVPlaybackEngine)?.setSeparateAudio(streamToPlay.separateAudio)
                 playbackEngine.load(
@@ -1549,8 +1629,6 @@ public final class AppState {
                     asset: streamToPlay.playbackAsset
                 )
                 if pauseAfterResolution { playbackEngine.pause() }
-                // Only now: until the player has taken the new video, its snapshot is still the
-                // last one's, subtitle included, and the wait keeps that off the screen.
                 isResolvingPlayback = false
                 playbackEngine.setSidecarCaptionTracks(resolved.captions)
             } catch {
@@ -1558,6 +1636,7 @@ public final class AppState {
                 isResolvingPlayback = false
                 playerError = error.localizedDescription
                 ProfileTrace.event("playError", ["video": video.id, "error": error.localizedDescription])
+                await loungeReceiver.postNowPlaying(.idle)
                 await DiagnosticsTrace.shared.addNote("no stream")
             }
         }
@@ -1584,7 +1663,7 @@ public final class AppState {
             previous.onSnapshotChange = nil
             previous.onFirstFrame = nil
             previous.onDidSeek = nil
-            previous.stop()
+            if !isResolvingPlayback { previous.stop() }
         }
         configurePlaybackCallbacks()
     }
@@ -1607,24 +1686,30 @@ public final class AppState {
     public func switchQuality(label: String?) {
         let choices = qualityChoices
         guard choices.count > 1, label != chosenQualityLabel, let video = activeVideo,
-              let format = label.map({ label in choices.first { $0.menuLabel == label } }) ?? choices.first
+              let format = label.map({ label in choices.first { $0.qualityID == label } }) ?? choices.first
         else { return }
         let previous = playerSnapshot
         chosenQualityLabel = label
         guard format.menuLabel != previous.activeQualityLabel else { return }
+        reload(format, video: video, previous: previous, asset: nil)
+    }
+
+    private func reload(_ format: PlaybackFormat, video: YouTubeVideo, previous: PlaybackSnapshot, asset: AVURLAsset?) {
         playerControls?.sourceChanged()
+        let mpv = playbackEngine is MPVPlaybackEngine
+        Task { [allowHDR] in await DiagnosticsTrace.shared.recordBackend(mpv: mpv, format: format, allowHDR: allowHDR) }
         playbackEngine.load(
             url: format.url,
             headers: format.headers,
-            startPosition: playerSnapshot.positionSeconds,
+            startPosition: previous.positionSeconds,
             title: video.title,
             channel: video.channelTitle,
-            qualityLabel: format.menuLabel ?? format.qualityLabel,
-            asset: nil
+            qualityLabel: format.isHLS ? "Auto" : (format.menuLabel ?? format.qualityLabel),
+            asset: asset
         )
         if previous.phase == .paused { playbackEngine.pause() }
+        playbackEngine.setSidecarCaptionTracks(activeStream?.captions ?? [])
         if let captions = previous.selectedCaptionTrackID {
-            playbackEngine.setSidecarCaptionTracks(activeStream?.captions ?? [])
             playbackEngine.selectCaptionTrack(id: captions)
         }
     }
@@ -1671,9 +1756,12 @@ public final class AppState {
         // Capture the playhead before stopping the engine resets it.
         let pos = playerSnapshot.positionSeconds
         let dur = max(playerSnapshot.durationSeconds, activeStream?.durationSeconds ?? activeVideo?.durationSeconds ?? 0)
+        activePlaybackCPN = LoungeWire.makeCPN()
         playbackEngine.stop()
+        playerSnapshot = PlaybackSnapshot()
         activeVideo = nil
         activeStream = nil
+        playbackOptions = nil
         activeSponsorSegments = []
         playerControls?.sourceChanged()
         skippedSponsorSegmentIDs = []
@@ -1684,8 +1772,8 @@ public final class AppState {
         lastPublishedLoungePhase = nil
         pendingLoungeSeekSeconds = nil
 
+        Task { await loungeReceiver.postNowPlaying(.idle) }
         Task {
-            await loungeReceiver.postNowPlaying(.idle)
             await progressEngine.endSession(position: pos, duration: dur, reason: "exit")
             await refreshContinueWatchingOnly()
         }
@@ -1861,7 +1949,7 @@ public final class AppState {
     }
 
     public func currentLoungeSnapshot(overridePosition: Double? = nil) -> LoungePlaybackSnapshot {
-        guard let video = activeVideo else {
+        guard let video = activeVideo, playerError == nil else {
             return .idle
         }
         let duration = max(playerSnapshot.durationSeconds, activeStream?.durationSeconds ?? video.durationSeconds)
@@ -2188,7 +2276,6 @@ public final class AppState {
             recordRemoteEvent(RecordedRemoteEvent(channel: "Lounge", name: "pause"))
             if isResolvingPlayback {
                 pauseAfterResolution = true
-                playbackEngine.pause()
             } else if let playerControls, playerControls.mode != .loading {
                 playerControls.handle(.pause)
             } else {

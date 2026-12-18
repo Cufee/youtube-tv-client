@@ -138,19 +138,36 @@ final class YouTubePlayerSession: PlayerSession, PlayerEngine {
     var canChangeSource: Bool { false }
     var hasEpisodes: Bool { false }
     var quality: PlayerQuality? {
+        var choices: [PlayerQuality.Choice] = []
+        if app.offersHDR {
+            let mode = app.hdrPreference == .automatic ? "Auto (\(app.allowHDR ? "HDR" : "SDR"))" : app.hdrPreference.rawValue
+            choices.append(.init(id: "hdr", title: "HDR: \(mode)"))
+        }
         if !snapshot.qualityOptions.isEmpty {
             return PlayerQuality(
-                choices: snapshot.qualityOptions.map { .init(id: $0.label, title: $0.label) },
+                choices: choices + snapshot.qualityOptions.map { .init(id: $0.label, title: $0.label) },
                 selectedID: snapshot.selectedQualityLabel,
                 autoDetail: snapshot.playingQualityLabel.map { "Playing \($0)" }
             )
         }
-        let labels = app.qualityChoices.compactMap(\.menuLabel)
-        guard labels.count > 1 else { return nil }
-        return PlayerQuality(choices: labels.map { .init(id: $0, title: $0) }, selectedID: app.chosenQualityLabel)
+        let formats = app.qualityChoices
+        if formats.count > 1 {
+            choices += formats.compactMap { format in
+                guard let id = format.qualityID, let title = format.menuLabel else { return nil }
+                return PlayerQuality.Choice(id: id, title: title)
+            }
+        }
+        guard !choices.isEmpty else { return nil }
+        return PlayerQuality(choices: choices, selectedID: app.chosenQualityLabel)
     }
     func selectQuality(id: String?) {
-        if snapshot.qualityOptions.isEmpty {
+        if id == "hdr", app.offersHDR {
+            switch app.hdrPreference {
+            case .automatic: app.setHDRPreference(.on)
+            case .on: app.setHDRPreference(.off)
+            case .off: app.setHDRPreference(.automatic)
+            }
+        } else if snapshot.qualityOptions.isEmpty {
             app.switchQuality(label: id)
         } else {
             app.playbackEngine.selectQuality(label: id)

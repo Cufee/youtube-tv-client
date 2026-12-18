@@ -9,7 +9,7 @@ final class LoungeStorageTests: XCTestCase {
     private lazy var store = KeychainLoungeStore(keychain: keychain, defaults: defaults)
     private let legacyKey = "lounge_screen_identity_v1"
     private let identity = LoungeScreenIdentity(
-        screenID: "screen", deviceID: "device", screenName: "TV", tokenExpiresAt: .distantFuture
+        screenID: "screen", screenIDSecret: "fixture", deviceID: "device", screenName: "TV", tokenExpiresAt: .distantFuture
     )
 
     override func tearDown() {
@@ -17,8 +17,9 @@ final class LoungeStorageTests: XCTestCase {
         super.tearDown()
     }
 
-    func testMigrationOnlyRemovesLegacyIdentityAfterSuccessfulWriteAndKeepsToken() throws {
-        let data = try JSONEncoder().encode(identity)
+    func testMigrationOnlyRemovesLegacyIdentityAfterSuccessfulWriteAndRequiresRelink() async throws {
+        let legacy = LoungeScreenIdentity(screenID: "old", screenIDSecret: nil, deviceID: "old", screenName: "TV", tokenExpiresAt: .distantFuture)
+        let data = try JSONEncoder().encode(legacy)
         defaults.set(data, forKey: legacyKey)
         keychain.items["lounge_token"] = Data("existing".utf8)
         keychain.rejectWrites = true
@@ -26,16 +27,21 @@ final class LoungeStorageTests: XCTestCase {
         XCTAssertEqual(defaults.data(forKey: legacyKey), data)
 
         keychain.rejectWrites = false
-        XCTAssertEqual(try store.loadIdentity(), identity)
+        XCTAssertEqual(try store.loadIdentity(), legacy)
         XCTAssertNil(defaults.data(forKey: legacyKey))
-        XCTAssertEqual(try store.loadIdentity(), identity)
+        XCTAssertEqual(try store.loadIdentity(), legacy)
         XCTAssertEqual(try store.loadLoungeToken(), "existing")
+        let receiver = LoungeReceiver(credentialStore: store)
+        let canResume = await receiver.hasSavedIdentity()
+        let state = await receiver.currentState()
+        XCTAssertFalse(canResume)
+        XCTAssertEqual(state, .error(LoungeError.relinkRequired.localizedDescription))
     }
 
     func testKeychainWinsOverStaleDefaultsWithoutRewritingEitherItem() throws {
         try store.saveIdentity(identity)
         XCTAssertNil(defaults.data(forKey: legacyKey))
-        let stale = LoungeScreenIdentity(screenID: "old", deviceID: "old", screenName: "TV", tokenExpiresAt: .distantPast)
+        let stale = LoungeScreenIdentity(screenID: "old", screenIDSecret: nil, deviceID: "old", screenName: "TV", tokenExpiresAt: .distantPast)
         defaults.set(try JSONEncoder().encode(stale), forKey: legacyKey)
         keychain.rejectWrites = true
         XCTAssertEqual(try store.loadIdentity(), identity)
@@ -61,7 +67,7 @@ final class LoungeStorageTests: XCTestCase {
     }
 
     func testFailedTokenUpdateDoesNotAdvanceExpiryOrPublishAPairing() async throws {
-        let expired = LoungeScreenIdentity(screenID: "screen", deviceID: "device", screenName: "TV", tokenExpiresAt: .distantPast)
+        let expired = LoungeScreenIdentity(screenID: "screen", screenIDSecret: "fixture", deviceID: "device", screenName: "TV", tokenExpiresAt: .distantPast)
         try store.saveIdentity(expired)
         try store.saveLoungeToken("old")
         keychain.rejectWrites = true

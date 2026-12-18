@@ -31,9 +31,9 @@ final class PlayerRemoteUITests: XCTestCase {
     }
 
     /// Launches signed-out Home and starts the first video with one Select press.
-    private func launchAndPlayFirstVideo(autoplay: Bool = false) -> XCUIApplication {
+    private func launchAndPlayFirstVideo(autoplay: Bool = false, extra: [String] = []) -> XCUIApplication {
         let app = XCUIApplication()
-        app.launchArguments = ["--fixture-url", fixtureURL, "--home-default", "--reset-progress"]
+        app.launchArguments = ["--fixture-url", fixtureURL, "--home-default", "--reset-progress"] + extra
         if autoplay { app.launchArguments += ["-autoplay_queue", "YES"] }
         app.launch()
         let allChip = app.buttons["home_chip_all"]
@@ -458,6 +458,92 @@ final class PlayerRemoteUITests: XCTestCase {
         XCTAssertTrue(waitFor(timeout: 2) { app.buttons[button].hasFocus }, "Back returns to \(button)")
     }
 
+    func testInlineHDRKeepsQualityAndResumePoint() throws {
+        // These short, fast-start MP4s each fit in one MPV request. A label alone cannot
+        // tell whether the decoder actually opened a different file.
+        func checkLoads(sdr: Int, low: Int, hlg: Int, line: UInt = #line) throws {
+            let counts = try XCTUnwrap(requestCounts(), line: line)
+            XCTAssertEqual(counts["/media/sdr-tag.mp4", default: 0], sdr, line: line)
+            XCTAssertEqual(counts["/media/low-tag.mp4", default: 0], low, line: line)
+            XCTAssertEqual(counts["/media/hlg-tag.mp4", default: 0], hlg, line: line)
+        }
+        post("/debug/playback", body: ["profile": "hdr"])
+        // UserDefaults parses a plist Boolean here. The string "NO" isn't a saved Bool.
+        let app = launchAndPlayFirstVideo(extra: ["-allow_hdr", "<false/>"])
+        XCTAssertTrue(waitFor(timeout: 15, poll: 1) {
+            press(.up)
+            return (shownPosition(app) ?? 0) >= 7
+        })
+        press(.playPause)
+        XCTAssertTrue(waitFor(timeout: 5) { isPaused(app) })
+        let left = shownPosition(app) ?? 0
+        focusHUDButton(app, optionsButton)
+        press(.select, settle: 1)
+        let auto = app.buttons["player.option.quality-auto"]
+        let hdr = app.buttons["player.option.quality-hdr"]
+        XCTAssertTrue(auto.isSelected)
+        if !auto.hasFocus { press(.right, settle: 0.5) }
+        press(.down, settle: 0.5)
+        XCTAssertEqual(hdr.label, "HDR: Off")
+        XCTAssertTrue(hdr.hasFocus, "Before Off → Auto on an SDR output")
+        try checkLoads(sdr: 1, low: 0, hlg: 0)
+        capture("hdr_off")
+        press(.select, settle: 1)
+        XCTAssertEqual(hdr.label, "HDR: Auto (SDR)")
+        XCTAssertTrue(hdr.hasFocus, "Off → Auto changes only the label, without reloading SDR")
+        try checkLoads(sdr: 1, low: 0, hlg: 0)
+        capture("hdr_auto")
+        press(.down, settle: 0.5)
+        press(.down, settle: 0.5)
+        press(.select, settle: 2)
+        XCTAssertTrue(app.buttons["player.option.quality-360p"].isSelected)
+        try checkLoads(sdr: 1, low: 1, hlg: 0)
+        press(.up, settle: 0.5)
+        press(.select, settle: 2)
+        XCTAssertTrue(app.buttons["player.option.quality-720p"].isSelected)
+        try checkLoads(sdr: 2, low: 1, hlg: 0)
+        press(.up, settle: 0.5)
+        for (from, mode, quality) in [("Auto (SDR)", "On", "720p HDR"), ("On", "Off", "720p"), ("Off", "Auto (SDR)", "720p")] {
+            XCTAssertEqual(hdr.label, "HDR: \(from)")
+            XCTAssertTrue(hdr.hasFocus, "Before \(from) → \(mode)")
+            press(.select, settle: 2)
+            XCTAssertEqual(hdr.label, "HDR: \(mode)")
+            let fixed = app.buttons["player.option.quality-720p"]
+            XCTAssertTrue(fixed.isSelected)
+            XCTAssertEqual(fixed.label, quality)
+            XCTAssertTrue(hdr.hasFocus, "After \(from) → \(mode) at fixed \(quality)")
+            try checkLoads(sdr: mode == "On" ? 2 : 3, low: 1, hlg: 1)
+            capture("hdr_fixed_\(mode)")
+        }
+        press(.up, settle: 0.5)
+        press(.select, settle: 1)
+        XCTAssertTrue(auto.isSelected)
+        try checkLoads(sdr: 3, low: 1, hlg: 1)
+        let subtitles = app.buttons["player.option.sub-off"]
+        press(.down, settle: 0.5)
+        XCTAssertTrue(hdr.hasFocus)
+        press(.left, settle: 0.5)
+        XCTAssertTrue(subtitles.hasFocus, "Left can leave HDR for Subtitles")
+        press(.right, settle: 0.5)
+        if auto.hasFocus { press(.down, settle: 0.5) }
+        XCTAssertTrue(hdr.hasFocus, "Back closes Settings with HDR focused")
+        closeOptions(app, returningTo: optionsButton)
+        press(.select, settle: 1)
+        XCTAssertTrue(subtitles.hasFocus, "Reopening starts on Subtitles, not the last quality row")
+        closeOptions(app, returningTo: optionsButton)
+        XCTAssertTrue(isPaused(app))
+        press(.menu, settle: 1)
+        if inPlayer(app) { press(.menu, settle: 1) }
+        XCTAssertFalse(inPlayer(app))
+        press(.select, settle: 2)
+        XCTAssertTrue(inPlayer(app))
+        press(.playPause, settle: 0.7)
+        let resumed = shownPosition(app) ?? 0
+        try checkLoads(sdr: 4, low: 1, hlg: 1)
+        XCTAssertGreaterThanOrEqual(resumed, left - 1)
+        XCTAssertLessThan(resumed, left + 5)
+    }
+
     func testSharedQualityColumnSelectsFixedAndAutoInPlace() {
         let app = launchAndPlayFirstVideo()
         XCTAssertTrue(waitFor(timeout: 10, poll: 0.5) {
@@ -476,6 +562,7 @@ final class PlayerRemoteUITests: XCTestCase {
         let fixed = app.buttons["player.option.quality-720p"]
         XCTAssertTrue(auto.waitForExistence(timeout: 3))
         XCTAssertTrue(auto.isSelected)
+        XCTAssertFalse(app.buttons["player.option.quality-hdr"].exists)
         XCTAssertFalse(app.staticTexts["Audio"].exists)
         XCTAssertTrue(app.staticTexts["Subtitles"].exists)
         XCTAssertFalse(app.buttons["player.option.rate-1.0"].exists)

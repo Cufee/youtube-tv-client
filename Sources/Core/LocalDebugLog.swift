@@ -14,7 +14,7 @@ struct LocalDebugLog: Sendable {
 
     enum Operation: String, Codable {
         case launch, recommendations, recommendationPage, playlists, subscriptions, likedVideos, history
-        case historyPage, browse, search, next, pairing, listen, handshake, screenCommand
+        case historyPage, playlist, browse, search, next, pairing, listen, handshake, screenCommand
         case resolve, selectFormat, load, playback
     }
 
@@ -117,6 +117,9 @@ struct LocalDebugLog: Sendable {
         do {
             previous = try decoder.decode([T].self, from: Data(contentsOf: file))
         } catch CocoaError.fileReadNoSuchFile {
+            previous = []
+        } catch is DecodingError {
+            // An invalid cache cannot be extended. Start again on the next atomic write.
             previous = []
         } catch {
             return // Don't overwrite evidence we couldn't read.

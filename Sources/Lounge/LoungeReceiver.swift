@@ -536,7 +536,7 @@ public actor LoungeReceiver {
 
     private func runListenLoop(generation: Int, screenName: String) async {
         var backoffSeconds: Double = 0.5
-        var retrying = false
+        var onAcceptance: LocalDebugLog.Result? = .succeeded
 
         while !Task.isCancelled && listenGeneration == generation {
             do {
@@ -560,8 +560,8 @@ public actor LoungeReceiver {
                     isLongPoll: true
                 )
 
-                try await streamLongPoll(url: url, generation: generation, retrying: retrying)
-                retrying = false
+                try await streamLongPoll(url: url, generation: generation, onAcceptance: onAcceptance)
+                onAcceptance = nil
                 // Clean EOF on BrowserChannel long-poll: reconnect immediately with updated AID.
                 backoffSeconds = 0.5
                 continue
@@ -591,12 +591,12 @@ public actor LoungeReceiver {
                 try? await Task.sleep(for: .milliseconds(Int(delay * 1000)))
             }
             guard !Task.isCancelled && listenGeneration == generation else { return }
-            retrying = true
+            onAcceptance = .recovered
             LocalDebugLog.shared.record(.listen, .retry)
         }
     }
 
-    private func streamLongPoll(url: URL, generation: Int, retrying: Bool) async throws {
+    private func streamLongPoll(url: URL, generation: Int, onAcceptance: LocalDebugLog.Result?) async throws {
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.timeoutInterval = 90
@@ -617,8 +617,8 @@ public actor LoungeReceiver {
                         continuation.finish(throwing: LoungeError.tokenExpired)
                     } else if http.statusCode != 200 {
                         continuation.finish(throwing: LoungeError.invalidResponse(http.statusCode))
-                    } else if retrying {
-                        LocalDebugLog.shared.record(.listen, .recovered)
+                    } else if let onAcceptance {
+                        LocalDebugLog.shared.record(.listen, onAcceptance)
                     }
                 },
                 onChunk: { data in

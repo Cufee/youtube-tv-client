@@ -572,9 +572,10 @@ struct PlaylistDetailView: View {
     }
 
     private func load() async {
+        let retry = if case .failed = state { true } else { false }
         state = .pending
         do {
-            let items = try await appState.playlistVideos(id: playlist.id)
+            let items = try await appState.playlistVideos(id: playlist.id, retry: retry)
             state = items.isEmpty ? .empty(reason: "This playlist is empty.") : .loaded(items)
             appState.prefetchThumbnails(for: items)
         } catch {

@@ -1448,9 +1448,10 @@ public final class AppState {
 
     private func fetchCustomHomePlaylist(id: String, token: UUID) async {
         guard customHomePlaylistLoad?.token == token else { return }
+        let retry = if case .failed = customHomePlaylistShelf { true } else { false }
         customHomePlaylistShelf = .pending
         do {
-            let items = try await playlistVideos(id: id)
+            let items = try await playlistVideos(id: id, retry: retry)
             guard customHomePlaylistLoad?.token == token else { return }
             customHomePlaylistShelf = items.isEmpty
                 ? .empty(reason: "This playlist has no playable videos.")
@@ -1462,8 +1463,20 @@ public final class AppState {
         }
     }
 
-    func playlistVideos(id: String) async throws -> [YouTubeVideo] {
+    func playlistVideos(id: String, retry: Bool = false) async throws -> [YouTubeVideo] {
         guard !isChangingAccount else { throw CancellationError() }
+        debugLog.record(.playlist, retry ? .retry : .started)
+        do {
+            let videos = try await fetchPlaylistVideos(id: id)
+            debugLog.record(.playlist, retry ? .recovered : .succeeded)
+            return videos
+        } catch {
+            debugLog.failed(.playlist, error)
+            throw error
+        }
+    }
+
+    private func fetchPlaylistVideos(id: String) async throws -> [YouTubeVideo] {
         let asked = pageRequest()
         if activeAccount != nil {
             let page = try await youTubeTV.playlist(id: id)
@@ -2280,7 +2293,6 @@ public final class AppState {
         debugLog.record(.listen, .started)
         do {
             try await loungeReceiver.startListening(screenName: screenName)
-            debugLog.record(.listen, .succeeded)
         } catch {
             debugLog.failed(.listen, error)
             throw error

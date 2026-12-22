@@ -15,8 +15,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Cufee/tv-kit.git",
       "state" : {
-        "revision" : "533d01dfcd36106207547479c5115f863dacb88c",
-        "version" : "0.3.26"
+        "revision" : "d45c1abb97e76a54b01694894130d42732798029"
       }
     },
     {

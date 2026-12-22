@@ -83,6 +83,50 @@ final class YouTubeTVTests: XCTestCase {
         XCTAssertEqual(engine.snapshot.phase, .paused)
     }
 
+    @MainActor func testDisconnectDuringLoadStaysPausedUntilPlayOnBothEngines() async throws {
+        guard await isFixtureReachable() else { throw XCTSkip("Fixture server not running") }
+        let window = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.windows.first }.first)
+        let mpv = MPVPlaybackEngine()
+        defer { mpv.shutdown() }
+        for engine: any PlaybackEngine in [AVPlayerPlaybackEngine(), mpv] {
+            let surface = engine.makePlayerView()
+            window.addSubview(surface)
+            surface.frame = window.bounds
+            defer { engine.stop(); surface.removeFromSuperview() }
+            engine.load(url: fixtureBaseURL.appendingPathComponent("media/sample.mp4"), headers: [:],
+                        startPosition: 0, title: "Disconnect", channel: "Fixture", qualityLabel: "Auto", asset: nil)
+            NotificationCenter.default.post(name: AVAudioSession.routeChangeNotification, object: AVAudioSession.sharedInstance(),
+                userInfo: [AVAudioSessionRouteChangeReasonKey: AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue])
+            for _ in 0..<200 where engine.snapshot.firstFrameMs == nil { try await Task.sleep(for: .milliseconds(50)) }
+            XCTAssertNotNil(engine.snapshot.firstFrameMs)
+            XCTAssertEqual(engine.snapshot.phase, .paused)
+            engine.pause()
+            try await Task.sleep(for: .seconds(1))
+            XCTAssertLessThan(engine.snapshot.positionSeconds, 0.5)
+            engine.play()
+            for _ in 0..<100 where engine.snapshot.positionSeconds < 0.5 { try await Task.sleep(for: .milliseconds(50)) }
+            XCTAssertGreaterThanOrEqual(engine.snapshot.positionSeconds, 0.5)
+        }
+    }
+
+    @MainActor func testMediaResetDuringLoadStaysFailedUntilRetry() async throws {
+        guard await isFixtureReachable() else { throw XCTSkip("Fixture server not running") }
+        let engine = AVPlayerPlaybackEngine()
+        defer { engine.stop() }
+        func load() {
+            engine.load(url: fixtureBaseURL.appendingPathComponent("media/sample.mp4"),
+                        title: "Retry", channel: "Fixture", qualityLabel: "Auto")
+        }
+        load()
+        engine.pause()
+        engine.handleMediaServicesReset()
+        try await Task.sleep(for: .seconds(1))
+        guard case .failed = engine.snapshot.phase else { return XCTFail("Only Retry can replace the failed item") }
+        load()
+        for _ in 0..<100 where engine.snapshot.positionSeconds < 0.5 { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertGreaterThanOrEqual(engine.snapshot.positionSeconds, 0.5)
+    }
+
     @MainActor func testSplitPlaybackWaitsForAudioWithoutLosingTheStart() async throws {
         guard await isFixtureReachable() else { throw XCTSkip("Fixture server not running") }
         let engine = MPVPlaybackEngine()

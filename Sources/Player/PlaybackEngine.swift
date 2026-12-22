@@ -4,6 +4,7 @@ import Foundation
 import MediaAccessibility
 import MediaPlayer
 import SwiftUI
+import TVPlayerKit
 import VideoToolbox
 
 public enum PlaybackPhase: Equatable, Sendable {
@@ -402,9 +403,8 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     private var lastManualSeekAt: Date?
     private var stallWatch = PlaybackStallWatch()
     private var stallWatchTask: Task<Void, Never>?
-    private var audioSessionObservers: [NSObjectProtocol] = []
-    /// The video was playing when another app or the system took the audio, so it resumes after.
-    private var resumeAfterInterruption = false
+    private let headphones = HeadphonePlayback()
+    private var mediaResetObserver: NSObjectProtocol?
     private var desiredRate: Float = 1.0
     private var currentTitle: String = ""
     private var currentChannel: String = ""
@@ -442,7 +442,13 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         hostView.playerLayer.player = player
         hostView.playerLayer.videoGravity = .resizeAspect
         installObservers()
-        installAudioSessionObservers()
+        #if os(tvOS)
+        mediaResetObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification, object: AVAudioSession.sharedInstance(), queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleMediaServicesReset() }
+        }
+        #endif
         stallWatchTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
@@ -451,7 +457,23 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         }
     }
 
+    isolated deinit {
+        headphones.stop()
+        stallWatchTask?.cancel()
+        if let mediaResetObserver { NotificationCenter.default.removeObserver(mediaResetObserver) }
+    }
+
     // MARK: - Recovering from a stopped video
+
+    /// AVPlayer may already have set its rate to zero before the route change arrives.
+    private var playingIntent: Bool? {
+        guard let item = player.currentItem, item.status != .failed, !mediaServicesWereReset else { return nil }
+        switch snapshot.phase {
+        case .loading, .playing, .buffering: return true
+        case .paused: return false
+        case .idle, .failed, .ended: return nil
+        }
+    }
 
     /// Whether the video should be moving now and has what it needs to: it has shown a picture,
     /// is meant to play, no seek is under way, and media is loaded past where it stands. A video
@@ -509,79 +531,18 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         }
     }
 
-    /// Follows the system's audio: AirPods connecting or dropping, and another app taking the sound. Without this the video stood on its picture, said to play.
-    private func installAudioSessionObservers() {
-        #if os(tvOS)
-        let center = NotificationCenter.default
-        let session = AVAudioSession.sharedInstance()
-        audioSessionObservers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: session, queue: .main) { [weak self] note in
-            let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
-            Task { @MainActor in self?.handleRouteChange(raw.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))) }
-        })
-        audioSessionObservers.append(center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: session, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.handleMediaServicesReset() }
-        })
-        audioSessionObservers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: session, queue: .main) { [weak self] note in
-            let type = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init(rawValue:))
-            let options = AVAudioSession.InterruptionOptions(rawValue: note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0)
-            Task { @MainActor in self?.handleInterruption(type, shouldResume: options.contains(.shouldResume)) }
-        })
-        #endif
-    }
-
     #if os(tvOS)
-    func handleRouteChange(_ reason: AVAudioSession.RouteChangeReason?) {
-        guard player.currentItem != nil else { return }
-        switch snapshot.phase {
-        case .playing, .buffering: break
-        default: return
-        }
-        ProfileTrace.event("routeChange", ["reason": reason.map { Int($0.rawValue) } ?? -1])
-        if reason == .oldDeviceUnavailable {
-            // The headphones went: the player stops, as on every Apple device, and says so.
-            pause()
-        } else {
-            // A new output, or the old one back: carry on through it.
-            activateExclusiveAudioSession()
-            player.rate = desiredRate
-        }
-    }
-
     /// The system restarted its audio and video services. The player in hand cannot play any
     /// more: the video stops with Retry, and the next load builds a new player.
     func handleMediaServicesReset() {
         ProfileTrace.event("mediaServicesReset", [:])
         mediaServicesWereReset = true
+        headphones.stop()
         guard player.currentItem != nil else { return }
         player.pause()
-        resumeAfterInterruption = false
         snapshot.phase = .failed("The Apple TV restarted its audio and video. Try again.")
         emitSnapshot()
     }
-
-    func handleInterruption(_ type: AVAudioSession.InterruptionType?, shouldResume: Bool) {
-        guard player.currentItem != nil else { return }
-        switch type {
-        case .began:
-            let wasPlaying: Bool
-            switch snapshot.phase {
-            case .playing, .buffering: wasPlaying = true
-            default: wasPlaying = false
-            }
-            // Set after the interruption's own pause, which clears it as any pause does: a Pause
-            // pressed during the interruption then keeps the video paused when it ends.
-            if wasPlaying {
-                pause()
-                resumeAfterInterruption = true
-            }
-        case .ended:
-            if resumeAfterInterruption, shouldResume, player.currentItem != nil { play() }
-            resumeAfterInterruption = false
-        default:
-            break
-        }
-    }
-
     #endif
 
     public func makePlayerView() -> PlatformView {
@@ -630,8 +591,6 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         tearDownItemObservers()
         if mediaServicesWereReset { rebuildPlayer() }
         activateExclusiveAudioSession()
-        // A pause for another app's sound belongs to the video it paused.
-        resumeAfterInterruption = false
 
         currentTitle = title
         currentChannel = channel
@@ -667,11 +626,17 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         snapshot.audioTracks = []
         snapshot.selectedAudioTrackID = nil
         snapshot.captionTracks = sidecarTracks.map(PlaybackCaptionTrack.sidecar)
-        emitSnapshot()
 
         observeItem(item)
         player.replaceCurrentItem(with: item)
+        headphones.start(
+            isPlaying: { [weak self] in self?.playingIntent },
+            setPlaying: { [weak self] playing in
+                if playing { self?.resume() } else { self?.pause() }
+            }
+        )
         player.rate = desiredRate
+        emitSnapshot()
         updateNowPlayingInfo()
 
         startLimitTask?.cancel()
@@ -688,17 +653,23 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     }
 
     public func play() {
+        headphones.cancelResume()
         activateExclusiveAudioSession()
+        resume()
+    }
+
+    private func resume() {
         player.rate = desiredRate
         if case .paused = snapshot.phase {
-            snapshot.phase = .playing
+            snapshot.phase = player.currentItem?.status == .unknown ? .loading : .playing
             emitSnapshot()
         }
         updateNowPlayingInfo()
     }
 
     public func pause() {
-        resumeAfterInterruption = false
+        headphones.cancelResume()
+        guard playingIntent != nil else { return }
         player.pause()
         snapshot.phase = .paused
         emitSnapshot()
@@ -706,7 +677,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     }
 
     public func togglePlayPause() {
-        if player.rate > 0 {
+        if playingIntent == true {
             pause()
         } else {
             play()
@@ -781,7 +752,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
 
     public func stop() {
         startLimitTask?.cancel()
-        resumeAfterInterruption = false
+        headphones.stop()
         tearDownItemObservers()
         seekGeneration += 1
         pendingSeekSeconds = nil
@@ -1160,6 +1131,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
                 guard let self, self.player.currentItem === observed else { return }
                 switch observed.status {
                 case .readyToPlay:
+                    guard self.playingIntent != nil else { return }
                     let dur = observed.duration.seconds
                     if dur.isFinite, dur > 0 {
                         self.snapshot.durationSeconds = dur
@@ -1168,7 +1140,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
                     self.applyDisplayCriteriaIfAvailable(for: observed)
                     self.discoverEmbeddedCaptions(for: observed)
                     self.discoverQualities(for: observed)
-                    self.snapshot.phase = self.player.rate > 0 ? .playing : .paused
+                    if self.playingIntent == true { self.snapshot.phase = .playing }
                     if let target = self.pendingSeekSeconds {
                         self.pendingSeekSeconds = nil
                         self.emitSnapshot()
@@ -1189,7 +1161,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
 
         bufferObservation = item.observe(\.isPlaybackBufferEmpty, options: [.new]) { [weak self] observed, _ in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.player.currentItem === observed, self.playingIntent == true else { return }
                 if observed.isPlaybackBufferEmpty && self.player.rate > 0 {
                     self.snapshot.phase = .buffering
                     self.emitSnapshot()
@@ -1201,9 +1173,10 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
             forName: AVPlayerItem.didPlayToEndTimeNotification,
             object: item,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self, weak item] _ in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, let item, self.player.currentItem === item, self.playingIntent != nil else { return }
+                self.headphones.cancelResume()
                 let reason: PlaybackEndReason
                 if let seekAt = self.lastManualSeekAt, Date().timeIntervalSince(seekAt) < 1.5 {
                     reason = .seekedPastEnd
@@ -1239,9 +1212,9 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
             forName: AVPlayerItem.failedToPlayToEndTimeNotification,
             object: item,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self, weak item] _ in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, let item, self.player.currentItem === item, !self.mediaServicesWereReset else { return }
                 self.snapshot.phase = .ended(.networkInterruption)
                 self.emitSnapshot()
             }

@@ -2,6 +2,7 @@ import AVFoundation
 import CoreMedia
 import Foundation
 import MediaPlayer
+import TVPlayerKit
 import VideoToolbox
 
 #if canImport(Libmpv)
@@ -57,6 +58,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
 
     private var loadStartedAt: Date?
     private var didReportFirstFrame = false
+    private let headphones = HeadphonePlayback()
     private var isActivePlayback = false
     private var fileLoaded = false
     private var isPaused = false
@@ -128,6 +130,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     }
 
     isolated deinit {
+        headphones.stop()
         if let mpv {
             mpv_set_wakeup_callback(mpv, nil, nil)
             mpv_terminate_destroy(mpv)
@@ -137,6 +140,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
 
     /// Destroys the mpv instance early when a diagnostic or host wants it gone before deinit.
     public func shutdown() {
+        headphones.stop()
         guard let mpv else { return }
         self.mpv = nil
         isActivePlayback = false
@@ -167,6 +171,14 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     }
 
     // MARK: - Loading and transport
+
+    private var playingIntent: Bool? {
+        guard isActivePlayback else { return nil }
+        switch snapshot.phase {
+        case .idle, .failed, .ended: return nil
+        case .loading, .playing, .buffering, .paused: return !isPaused
+        }
+    }
 
     public func load(
         url: URL,
@@ -208,9 +220,14 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         snapshot.rate = desiredRate
         snapshot.activeQualityLabel = qualityLabel
         snapshot.captionTracks = PlaybackCaptionTrack.merged(embedded: [], sidecars: sidecarTracks)
-        emitSnapshot(force: true)
 
         activateAudioSession()
+        headphones.start(
+            isPlaying: { [weak self] in self?.playingIntent },
+            setPlaying: { [weak self] playing in
+                if playing { self?.resume() } else { self?.pause() }
+            }
+        )
 
         if headers.isEmpty {
             mpv_set_property_string(mpv, "http-header-fields", "")
@@ -238,40 +255,43 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         }
         // loadfile replaces the playlist. A queued FILE_LOADED can still belong to the old entry.
         loadedEntryID = getInt64("playlist/0/id")
+        emitSnapshot(force: true)
         updateNowPlaying()
     }
 
     public func play() {
-        guard ensureInitialized(), let mpv else { return }
+        headphones.cancelResume()
+        guard ensureInitialized() else { return }
         activateAudioSession()
+        resume()
+    }
+
+    private func resume() {
+        guard let mpv else { return }
         if case .ended = snapshot.phase {
             runCommand(["seek", "0", "absolute+exact"])
         }
         mpv_set_property_string(mpv, "pause", "no")
         isPaused = false
-        if snapshot.phase != .loading {
-            snapshot.phase = snapshot.isSeeking ? .buffering : .playing
-        }
+        snapshot.phase = !didReportFirstFrame ? .loading : (snapshot.isSeeking ? .buffering : .playing)
         emitSnapshot(force: true)
         updateNowPlaying()
     }
 
     public func pause() {
-        guard let mpv else { return }
+        headphones.cancelResume()
+        guard let mpv, playingIntent != nil else { return }
         mpv_set_property_string(mpv, "pause", "yes")
         isPaused = true
-        if snapshot.phase != .loading, !snapshot.isSeeking {
-            snapshot.phase = .paused
-        }
+        snapshot.phase = .paused
         emitSnapshot(force: true)
         updateNowPlaying()
     }
 
     public func togglePlayPause() {
-        switch snapshot.phase {
-        case .playing, .buffering:
+        if playingIntent == true {
             pause()
-        default:
+        } else {
             play()
         }
     }
@@ -299,6 +319,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     }
 
     public func stop() {
+        headphones.stop()
         isActivePlayback = false
         PlaybackPlatform.clearDisplayMatch(in: surfaceView)
         fileLoaded = false
@@ -507,6 +528,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
                 guard isActivePlayback, startedEntryID == loadedEntryID else { break }
                 Task { await DiagnosticsTrace.shared.addNote("mpv file loaded") }
                 fileLoaded = true
+                if isPaused { mpv_set_property_string(mpv, "pause", "yes") }
                 updateDisplayCriteria()
                 mpv_set_property_string(mpv, "start", "none")
                 let duration = getDouble("duration")
@@ -599,9 +621,9 @@ public final class MPVPlaybackEngine: PlaybackEngine {
             emitSnapshot()
 
         case .pause:
-            guard property.format == MPV_FORMAT_FLAG,
-                  let data = property.data?.assumingMemoryBound(to: Int32.self) else { return }
-            isPaused = data.pointee != 0
+            // A queued property change can predate the current file or the latest Pause.
+            guard fileLoaded, property.format == MPV_FORMAT_FLAG else { return }
+            isPaused = getFlag("pause")
             updatePhaseFromPlayer()
             emitSnapshot()
 
@@ -752,6 +774,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
 
     private func handleEndOfFile() {
         guard isActivePlayback, fileLoaded else { return }
+        headphones.cancelResume()
         let position = getDouble("time-pos")
         if position.isFinite, position >= 0 { snapshot.positionSeconds = position }
         if !didReportFirstFrame, snapshot.durationSeconds <= 0 {
@@ -1006,6 +1029,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     // MARK: - Errors, audio focus and Now Playing
 
     private func fail(_ message: String) {
+        headphones.stop()
         isActivePlayback = false
         fileLoaded = false
         seekPending = false

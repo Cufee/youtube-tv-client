@@ -499,6 +499,8 @@ public actor LoungeReceiver {
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
 
             if status == 401 && attempt == 0 {
+                LocalDebugLog.shared.failed(.handshake, LoungeError.invalidResponse(status))
+                LocalDebugLog.shared.record(.handshake, .retry)
                 token = try await refreshLoungeToken(for: id)
                 continue
             }
@@ -518,6 +520,7 @@ public actor LoungeReceiver {
             self.gsessionID = hs.gsessionID
             self.lastAID = hs.maxAID
             self.ofsCounter = 0
+            LocalDebugLog.shared.record(.handshake, attempt == 0 ? .succeeded : .recovered)
             updateState(.connected(screenName: id.screenName))
 
             // Dispatch any non-handshake initial events (e.g. loungeStatus, getNowPlaying)
@@ -539,6 +542,10 @@ public actor LoungeReceiver {
             do {
                 if sid == nil || gsessionID == nil {
                     try await performHandshake(screenName: screenName)
+                    if retrying {
+                        LocalDebugLog.shared.record(.listen, .recovered)
+                        retrying = false
+                    }
                     backoffSeconds = 0.5
                 }
 
@@ -687,6 +694,7 @@ public actor LoungeReceiver {
             do {
                 try await performHandshake(screenName: id.screenName)
             } catch {
+                LocalDebugLog.shared.failed(.handshake, error)
                 return false
             }
         }
@@ -718,9 +726,12 @@ public actor LoungeReceiver {
                 try checkGeneration(generation)
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 if (200..<300).contains(status) {
+                    if attempt > 0 { LocalDebugLog.shared.record(.screenCommand, .recovered) }
                     return true
                 }
+                LocalDebugLog.shared.failed(.screenCommand, LoungeError.invalidResponse(status))
                 if (status == 400 || status == 401 || status == 410) && attempt == 0 {
+                    LocalDebugLog.shared.record(.screenCommand, .retry)
                     if status == 401 {
                         _ = try await refreshLoungeToken(for: id)
                         try checkGeneration(generation)
@@ -732,6 +743,7 @@ public actor LoungeReceiver {
                 }
                 return false
             } catch {
+                LocalDebugLog.shared.failed(.screenCommand, error)
                 return false
             }
         }

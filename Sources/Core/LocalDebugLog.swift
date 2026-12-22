@@ -13,13 +13,13 @@ struct LocalDebugLog: Sendable {
     }()
 
     enum Operation: String, Codable {
-        case launch, recommendations, playlists, subscriptions, likedVideos, history
-        case browse, search, next, pairing, listen
+        case launch, recommendations, recommendationPage, playlists, subscriptions, likedVideos, history
+        case browse, search, next, pairing, listen, handshake, screenCommand
         case resolve, selectFormat, load, playback
     }
 
     enum Result: String, Codable {
-        case started, retry, succeeded, finished, firstFrame, recovered
+        case started, retry, stopped, succeeded, finished, firstFrame, recovered
         case streamsUnavailable, noSDR, blocked, verificationRequired, loginRequired, ageRestricted, regionBlocked
         case invalidResponse, resolverUnavailable, network, http, expired, handshake, storage, relinkRequired
         case avPlayerFailed, mpvFailed, unknown
@@ -40,6 +40,13 @@ struct LocalDebugLog: Sendable {
 
     let directory: URL
     private let writer = DispatchQueue(label: "Scanline.localDiagnostics", qos: .utility)
+
+    /// Give pending writes a chance to finish before suspension, without waiting indefinitely for disk I/O.
+    func flushBeforeSuspension() {
+        let drained = DispatchWorkItem {}
+        writer.async(execute: drained)
+        _ = drained.wait(timeout: .now() + .milliseconds(100))
+    }
 
     func record(_ operation: Operation, _ result: Result, attempt: UUID? = nil) {
         enqueue(Event(timestamp: Date(), operation: operation, result: result, code: nil, attempt: attempt))

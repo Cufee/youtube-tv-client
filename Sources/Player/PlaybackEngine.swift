@@ -374,6 +374,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     private var player = AVPlayer()
     private var mediaServicesWereReset = false
     private let hostView = PlayerSurfaceView()
+    var isReadyForDisplay: Bool { hostView.playerLayer.isReadyForDisplay }
     /// The last good picture while a replacement item loads, so quality changes never go black.
     private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?

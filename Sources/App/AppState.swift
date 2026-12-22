@@ -1220,6 +1220,8 @@ public final class AppState {
         guard case .loaded(let feeds) = homeRecommendations, let feed = feeds.first,
               let continuation = feed.page.continuation else { return }
         let gen = loadGeneration
+        let isRetry = viewerRetry || recommendationPageFailures > 0
+        debugLog.record(.recommendationPage, isRetry ? .retry : .started)
         if viewerRetry {
             recommendationPageFailures = 0
         }
@@ -1239,6 +1241,7 @@ public final class AppState {
         guard gen == loadGeneration else { return }
         resetRecommendationPageRetry()
         guard case .loaded(let current) = homeRecommendations, current.first?.page == feed.page else { return }
+        debugLog.record(.recommendationPage, isRetry ? .recovered : .succeeded)
         notePlaces(in: more.videos, from: asked)
         homeRecommendations = .loaded([RecommendationFeed(page: feed.page.appendingUniqueVideos(more))])
     }
@@ -1249,6 +1252,7 @@ public final class AppState {
     /// replaced is ignored.
     private func recommendationPageFailed(_ error: Error, generation: Int) {
         guard generation == loadGeneration, !(error is CancellationError) else { return }
+        debugLog.failed(.recommendationPage, error)
         recommendationPageFailures += 1
         // Once stopped, a failed Try Again leaves it stopped: the viewer asks again, not a timer.
         guard !recommendationPagingStopped, Self.isTransient(error),
@@ -1256,6 +1260,7 @@ public final class AppState {
             recommendationPageRetry?.cancel()
             recommendationPageRetry = nil
             recommendationPagingStopped = true
+            debugLog.record(.recommendationPage, .stopped)
             Task { await DiagnosticsTrace.shared.addNote("recommendations stopped paging") }
             return
         }
@@ -1859,6 +1864,12 @@ public final class AppState {
         playerSnapshot = snap
         guard let video = activeVideo else { return }
 
+        // AVPlayer's timing callback can fire at item readiness, before the layer has a picture.
+        if playbackStage == .load, snap.firstFrameMs != nil,
+           let native = playbackEngine as? AVPlayerPlaybackEngine, native.isReadyForDisplay {
+            noteDisplayedFrame()
+        }
+
         // While the player seeks, its place is the one it was asked for. The first place it
         // gives after that is where it landed, and what is watched next counts from there.
         if snap.isSeeking {
@@ -2026,9 +2037,13 @@ public final class AppState {
         )
     }
 
-    private func handleFirstFrame(ms: Int) {
+    private func noteDisplayedFrame() {
         playbackStage = .playback
         debugLog.record(.playback, .firstFrame, attempt: playbackAttempt)
+    }
+
+    private func handleFirstFrame(ms: Int) {
+        if !(playbackEngine is AVPlayerPlaybackEngine) { noteDisplayedFrame() }
         lastFirstFrameMs = ms
         ProfileTrace.event("firstFrame", ["ms": ms])
         let resolveMs = lastResolveMs ?? 0

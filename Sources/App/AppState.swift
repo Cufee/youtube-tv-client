@@ -279,6 +279,7 @@ public final class AppState {
     /// The list a request for more is running for. One for a list since replaced neither adds to
     /// the new list nor keeps it from asking for its own next part.
     private var watchHistoryListLoadingMore: Int?
+    @ObservationIgnored private var failedHistoryPageList: Int?
     private var watchHistoryGeneration = 0
     @ObservationIgnored private var watchHistoryRefresh: (generation: Int, task: Task<Void, Never>)?
     /// True while the account is being changed and the new one is not yet published.
@@ -358,6 +359,7 @@ public final class AppState {
     @ObservationIgnored var debugLog = LocalDebugLog.shared
     @ObservationIgnored private var playbackAttempt = UUID()
     @ObservationIgnored private var playbackStage: LocalDebugLog.Operation = .resolve
+    @ObservationIgnored private var currentItemReady = false
     @ObservationIgnored private var notedPlayerFailure = false
     private var activePlaybackCPN: String = LoungeWire.makeCPN()
     /// The start whose next video was warmed, so a later first frame of that start (a quality
@@ -1377,6 +1379,8 @@ public final class AppState {
         let list = watchHistoryList
         guard watchHistoryListLoadingMore != list, var continuation = watchHistoryContinuation else { return }
         watchHistoryListLoadingMore = list
+        let retry = failedHistoryPageList == list
+        debugLog.record(.historyPage, retry ? .retry : .started)
         defer { if watchHistoryListLoadingMore == list { watchHistoryListLoadingMore = nil } }
         do {
             var seen = Set(accountHistory.map(\.id))
@@ -1405,8 +1409,13 @@ public final class AppState {
             watchHistoryContinuation = next
             watchHistoryFollowed = followed
             prefetchThumbnails(for: added)
+            failedHistoryPageList = nil
+            debugLog.record(.historyPage, retry ? .recovered : .succeeded)
         } catch {
             // Focus reaching the end again tries again.
+            guard list == watchHistoryList, !(error is CancellationError) else { return }
+            failedHistoryPageList = list
+            debugLog.failed(.historyPage, error)
             await DiagnosticsTrace.shared.addNote("more watch history failed")
         }
     }
@@ -1725,6 +1734,7 @@ public final class AppState {
 
     private func notePlayerLoad() {
         playbackStage = .load
+        currentItemReady = false
         notedPlayerFailure = false
         debugLog.record(.load, .started, attempt: playbackAttempt)
     }
@@ -1865,7 +1875,7 @@ public final class AppState {
         guard let video = activeVideo else { return }
 
         // AVPlayer's timing callback can fire at item readiness, before the layer has a picture.
-        if playbackStage == .load, snap.firstFrameMs != nil,
+        if playbackStage == .load, currentItemReady,
            let native = playbackEngine as? AVPlayerPlaybackEngine, native.isReadyForDisplay {
             noteDisplayedFrame()
         }
@@ -1881,11 +1891,17 @@ public final class AppState {
             }
         }
 
-        if case .failed = snap.phase, !notedPlayerFailure, activeStream != nil {
-            notedPlayerFailure = true
-            debugLog.playbackFailed(playbackStage, playbackEngine is MPVPlaybackEngine ? .mpvFailed : .avPlayerFailed,
-                                    attempt: playbackAttempt, videoID: video.id)
-            Task { await DiagnosticsTrace.shared.addNote("player failed") }
+        if !notedPlayerFailure, activeStream != nil {
+            let failure: LocalDebugLog.Result? = switch snap.phase {
+            case .failed: playbackEngine is MPVPlaybackEngine ? .mpvFailed : .avPlayerFailed
+            case .ended(.networkInterruption): .network
+            default: nil
+            }
+            if let failure {
+                notedPlayerFailure = true
+                debugLog.playbackFailed(playbackStage, failure, attempt: playbackAttempt, videoID: video.id)
+                Task { await DiagnosticsTrace.shared.addNote("player failed") }
+            }
         }
 
         if case .playing = snap.phase, snap.durationSeconds > 0 {
@@ -2043,6 +2059,7 @@ public final class AppState {
     }
 
     private func handleFirstFrame(ms: Int) {
+        currentItemReady = true
         if !(playbackEngine is AVPlayerPlaybackEngine) { noteDisplayedFrame() }
         lastFirstFrameMs = ms
         ProfileTrace.event("firstFrame", ["ms": ms])

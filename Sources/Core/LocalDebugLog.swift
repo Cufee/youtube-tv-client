@@ -14,7 +14,7 @@ struct LocalDebugLog: Sendable {
 
     enum Operation: String, Codable {
         case launch, recommendations, recommendationPage, playlists, subscriptions, likedVideos, history
-        case browse, search, next, pairing, listen, handshake, screenCommand
+        case historyPage, browse, search, next, pairing, listen, handshake, screenCommand
         case resolve, selectFormat, load, playback
     }
 
@@ -113,7 +113,14 @@ struct LocalDebugLog: Sendable {
         let file = directory.appending(path: name)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        let previous = (try? decoder.decode([T].self, from: Data(contentsOf: file))) ?? []
+        let previous: [T]
+        do {
+            previous = try decoder.decode([T].self, from: Data(contentsOf: file))
+        } catch CocoaError.fileReadNoSuchFile {
+            previous = []
+        } catch {
+            return // Don't overwrite evidence we couldn't read.
+        }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         guard let data = try? encoder.encode(Array(previous.suffix(limit - 1)) + [entry]) else { return }

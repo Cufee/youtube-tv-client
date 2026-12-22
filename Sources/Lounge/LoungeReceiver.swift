@@ -542,10 +542,6 @@ public actor LoungeReceiver {
             do {
                 if sid == nil || gsessionID == nil {
                     try await performHandshake(screenName: screenName)
-                    if retrying {
-                        LocalDebugLog.shared.record(.listen, .recovered)
-                        retrying = false
-                    }
                     backoffSeconds = 0.5
                 }
 
@@ -564,11 +560,8 @@ public actor LoungeReceiver {
                     isLongPoll: true
                 )
 
-                try await streamLongPoll(url: url, generation: generation)
-                if retrying {
-                    LocalDebugLog.shared.record(.listen, .recovered)
-                    retrying = false
-                }
+                try await streamLongPoll(url: url, generation: generation, retrying: retrying)
+                retrying = false
                 // Clean EOF on BrowserChannel long-poll: reconnect immediately with updated AID.
                 backoffSeconds = 0.5
                 continue
@@ -603,7 +596,7 @@ public actor LoungeReceiver {
         }
     }
 
-    private func streamLongPoll(url: URL, generation: Int) async throws {
+    private func streamLongPoll(url: URL, generation: Int, retrying: Bool) async throws {
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.timeoutInterval = 90
@@ -624,6 +617,8 @@ public actor LoungeReceiver {
                         continuation.finish(throwing: LoungeError.tokenExpired)
                     } else if http.statusCode != 200 {
                         continuation.finish(throwing: LoungeError.invalidResponse(http.statusCode))
+                    } else if retrying {
+                        LocalDebugLog.shared.record(.listen, .recovered)
                     }
                 },
                 onChunk: { data in

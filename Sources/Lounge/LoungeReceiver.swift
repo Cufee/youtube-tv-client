@@ -351,6 +351,8 @@ public actor LoungeReceiver {
             lastStatus = status
 
             if status == 401 && attempt == 0 {
+                LocalDebugLog.shared.failed(.pairing, LoungeError.invalidResponse(status))
+                LocalDebugLog.shared.record(.pairing, .retry)
                 token = try await refreshLoungeToken(for: id)
                 if let updated = identity { id = updated }
                 continue
@@ -531,6 +533,7 @@ public actor LoungeReceiver {
 
     private func runListenLoop(generation: Int, screenName: String) async {
         var backoffSeconds: Double = 0.5
+        var retrying = false
 
         while !Task.isCancelled && listenGeneration == generation {
             do {
@@ -555,18 +558,25 @@ public actor LoungeReceiver {
                 )
 
                 try await streamLongPoll(url: url, generation: generation)
+                if retrying {
+                    LocalDebugLog.shared.record(.listen, .recovered)
+                    retrying = false
+                }
                 // Clean EOF on BrowserChannel long-poll: reconnect immediately with updated AID.
                 backoffSeconds = 0.5
+                continue
             } catch is CancellationError {
                 return
             } catch LoungeError.unknownSession {
                 guard !Task.isCancelled && listenGeneration == generation else { return }
+                LocalDebugLog.shared.failed(.listen, LoungeError.unknownSession)
                 sid = nil
                 gsessionID = nil
                 lastAID = 0
                 backoffSeconds = 0.5
             } catch LoungeError.tokenExpired {
                 guard !Task.isCancelled && listenGeneration == generation else { return }
+                LocalDebugLog.shared.failed(.listen, LoungeError.tokenExpired)
                 sid = nil
                 gsessionID = nil
                 lastAID = 0
@@ -575,10 +585,14 @@ public actor LoungeReceiver {
                 backoffSeconds = 0.5
             } catch {
                 guard !Task.isCancelled && listenGeneration == generation else { return }
+                LocalDebugLog.shared.failed(.listen, error)
                 let delay = backoffSeconds
                 backoffSeconds = min(10.0, backoffSeconds * 2.0)
                 try? await Task.sleep(for: .milliseconds(Int(delay * 1000)))
             }
+            guard !Task.isCancelled && listenGeneration == generation else { return }
+            retrying = true
+            LocalDebugLog.shared.record(.listen, .retry)
         }
     }
 

@@ -1004,6 +1004,46 @@ final class YouTubeTVTests: XCTestCase {
         XCTAssertEqual(selected?.id, account.id)
     }
 
+    @MainActor func testFailedStartsKeepPrivateIDsAndSeparateRetries() async throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: directory.lastPathComponent))
+        defer { defaults.removePersistentDomain(forName: directory.lastPathComponent) }
+        defaults.set(false, forKey: "sponsorblock_enabled")
+        let app = AppState(defaults: defaults, youTubeTV: FixtureYouTubeTVClient(baseURL: fixtureBaseURL))
+        app.debugLog = LocalDebugLog(directory: directory)
+        let id = "Ab_123-XyZ9"
+        app.startPlayback(video: YouTubeVideo(id: id, title: "private title", channelTitle: ""))
+        for attempt in 1...2 {
+            if attempt == 2 { app.retryPlayback() }
+            for _ in 0..<100 where app.isResolvingPlayback { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(try XCTUnwrap(app.playerError).contains("No playable stream format"))
+        }
+        let secret = "https://example.org/?signature=private"
+        app.debugLog.playbackFailed(.resolve, .unknown, attempt: UUID(), videoID: secret)
+        app.debugLog.failed(.pairing, YouTubeTVError.requestFailed(statusCode: 503, message: secret))
+        let debugFile = directory.appending(path: "youtubetv-debug.json")
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        for _ in 0..<100 {
+            if let events = try? decoder.decode([LocalDebugLog.Event].self, from: Data(contentsOf: debugFile)),
+               events.last?.code == 503 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let debug = try Data(contentsOf: debugFile)
+        let events = try decoder.decode([LocalDebugLog.Event].self, from: debug)
+        let failures = try Data(contentsOf: directory.appending(path: "youtubetv-failures.json"))
+        let rows = try decoder.decode([LocalDebugLog.Failure].self, from: failures)
+        XCTAssertEqual(rows.map(\.videoID), [id, id])
+        XCTAssertEqual(rows.map(\.event.operation), [.resolve, .resolve])
+        XCTAssertEqual(rows.map(\.event.result), [.streamsUnavailable, .streamsUnavailable])
+        XCTAssertEqual(Set(rows.compactMap(\.event.attempt)).count, 2)
+        XCTAssertEqual(events.first { $0.result == .retry }?.attempt, rows.last?.event.attempt)
+        XCTAssertEqual(events.last?.code, 503)
+        XCTAssertFalse(String(decoding: debug, as: UTF8.self).contains(id))
+        XCTAssertFalse(String(decoding: debug + failures, as: UTF8.self).contains("private"))
+    }
+
     @MainActor func testFreshAndUpgradedPlaybackUseOnlyTheClient() async throws {
         let name = "YouTubeTVTests.Resolver.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))

@@ -355,7 +355,10 @@ public final class AppState {
     private let defaults: UserDefaults
     private var loadGeneration = 0
     private let loungeProgressTickInterval: TimeInterval
-    private var notedPlayerFailureVideoID: String?
+    @ObservationIgnored var debugLog = LocalDebugLog.shared
+    @ObservationIgnored private var playbackAttempt = UUID()
+    @ObservationIgnored private var playbackStage: LocalDebugLog.Operation = .resolve
+    @ObservationIgnored private var notedPlayerFailure = false
     private var activePlaybackCPN: String = LoungeWire.makeCPN()
     /// The start whose next video was warmed, so a later first frame of that start (a quality
     /// change reloads the player) does not warm it again.
@@ -468,6 +471,7 @@ public final class AppState {
     }
 
     private func loadAtLaunch() async {
+        debugLog.record(.launch, .started)
         traceFilePath = await DiagnosticsTrace.shared.tracePath()
 
         let args = ProcessInfo.processInfo.arguments
@@ -506,6 +510,7 @@ public final class AppState {
 
         await refreshAllShelves()
         AVPlayerPlaybackEngine.prepareAudioSession()
+        debugLog.record(.launch, .finished)
 
         if !didRecordFirstPaint {
             didRecordFirstPaint = true
@@ -942,6 +947,7 @@ public final class AppState {
     }
 
     public func retryBrowseCategory(_ category: YouTubeBrowseCategory) async {
+        debugLog.record(.browse, .retry)
         browseShelves[category] = .pending
         let start = Date()
         do {
@@ -1065,6 +1071,7 @@ public final class AppState {
             do {
                 let playlists = try await playlistsTask.value.playlists.compactMap(YouTubeTVMapping.libraryPlaylist)
                 guard gen == loadGeneration else { return }
+                debugLog.record(.playlists, .succeeded)
                 playlistsShelf = playlists.isEmpty
                     ? .empty(reason: "No playlists found on this YouTube account.")
                     : .loaded(playlists)
@@ -1076,6 +1083,7 @@ public final class AppState {
                 )
             } catch {
                 guard gen == loadGeneration else { return }
+                debugLog.failed(.playlists, error)
                 playlistsShelf = .failed(message: error.localizedDescription, retryCount: 1)
                 await DiagnosticsTrace.shared.recordShelf(
                     name: "playlists",
@@ -1092,6 +1100,7 @@ public final class AppState {
                 guard gen == loadGeneration else { return }
                 notePlaces(in: likedPage.videos, from: asked)
                 let liked = likedPage.videos.map(YouTubeTVMapping.video)
+                debugLog.record(.likedVideos, .succeeded)
                 likedVideosShelf = liked.isEmpty
                     ? .empty(reason: "No liked videos yet.")
                     : .loaded(liked)
@@ -1104,6 +1113,7 @@ public final class AppState {
                 )
             } catch {
                 guard gen == loadGeneration else { return }
+                debugLog.failed(.likedVideos, error)
                 likedVideosShelf = .failed(message: error.localizedDescription, retryCount: 1)
                 await DiagnosticsTrace.shared.recordShelf(
                     name: "likedVideos",
@@ -1123,6 +1133,7 @@ public final class AppState {
                 guard gen == loadGeneration else { return }
                 notePlaces(in: latestPage.videos, from: asked)
                 let latest = latestPage.videos.map(YouTubeTVMapping.video)
+                debugLog.record(.subscriptions, .succeeded)
                 subscriptionsShelf = latest.isEmpty
                     ? .empty(reason: "No recent uploads from your subscribed channels.")
                     : .loaded(latest)
@@ -1135,6 +1146,7 @@ public final class AppState {
                 )
             } catch {
                 guard gen == loadGeneration else { return }
+                debugLog.failed(.subscriptions, error)
                 subscriptionsShelf = .failed(message: error.localizedDescription, retryCount: 1)
                 await DiagnosticsTrace.shared.recordShelf(
                     name: "subscriptions",
@@ -1156,11 +1168,13 @@ public final class AppState {
             let page = try await task.value
             guard generation == loadGeneration else { return }
             notePlaces(in: page.videos, from: asked)
+            debugLog.record(.recommendations, .succeeded)
             homeRecommendations = page.items.isEmpty
                 ? .empty(reason: "No recommendations right now.")
                 : .loaded([RecommendationFeed(page: page)])
         } catch {
             guard generation == loadGeneration else { return }
+            debugLog.failed(.recommendations, error)
             homeRecommendations = .failed(message: error.localizedDescription, retryCount: 1)
         }
     }
@@ -1284,6 +1298,7 @@ public final class AppState {
     /// fallback again if the request fails.
     public func retryHomeRecommendations() async {
         guard !isChangingAccount, activeAccount != nil else { return }
+        debugLog.record(.recommendations, .retry)
         homeRecommendations = .pending
         let task = Task { try await self.youTubeTV.homeFeed() }
         await applyRecommendations(task, generation: loadGeneration, asked: pageRequest())
@@ -1337,10 +1352,12 @@ public final class AppState {
             watchHistoryList += 1
             watchHistoryFollowed = followed
             accountHistory = videos
+            debugLog.record(.history, .succeeded)
             showPlaces(historyLoaded: true)
             watchHistoryContinuation = page.continuation.flatMap { followed.contains($0) ? nil : $0 }
             prefetchThumbnails(for: videos)
         } catch {
+            debugLog.failed(.history, error)
             await DiagnosticsTrace.shared.addNote("watch history failed")
             // Checked after the await: the account can change during it.
             guard generation == watchHistoryGeneration, !watchHistory.hasResult else { return }
@@ -1500,8 +1517,11 @@ public final class AppState {
         }
         activePlaybackCPN = LoungeWire.makeCPN()
         if previous != nil { playbackEngine.stop() }
+        playbackAttempt = UUID()
+        playbackStage = .resolve
+        debugLog.record(.resolve, .started, attempt: playbackAttempt)
         playerSnapshot = PlaybackSnapshot()
-        ProfileTrace.event("play", ["video": video.id])
+        ProfileTrace.event("play")
         linkedVideoID = nil
         refreshDisplayOutput()
         playbackOptions = nil
@@ -1559,6 +1579,8 @@ public final class AppState {
             do {
                 let resolved = try await streamResolver.resolve(videoID: video.id, preferredMaxHeight: 2160)
                 guard isStillThisStart() else { return }
+                playbackStage = .selectFormat
+                debugLog.record(.selectFormat, .started, attempt: playbackAttempt)
                 // The newer of the place saved here and the one YouTube has for the account,
                 // weighed against the stream's length now that it is known.
                 let resumePos = explicitStartPosition ?? ResumePoint.seconds(
@@ -1573,8 +1595,7 @@ public final class AppState {
                 playbackOptions = options
                 activeStream = streamToPlay
                 lastResolveMs = resolved.resolveLatencyMs
-                ProfileTrace.event("resolved", ["video": video.id, "ms": resolved.resolveLatencyMs])
-                notedPlayerFailureVideoID = nil
+                ProfileTrace.event("resolved", ["ms": resolved.resolveLatencyMs])
 
                 // A video opened by a link may have gained its title while the stream was found.
                 let named = activeVideo ?? video
@@ -1618,6 +1639,7 @@ public final class AppState {
                 }
                 (playbackEngine as? AVPlayerPlaybackEngine)?.audioFallbackLanguages = streamToPlay.audioFallbackLanguages
                 (playbackEngine as? MPVPlaybackEngine)?.setSeparateAudio(streamToPlay.separateAudio)
+                notePlayerLoad()
                 playbackEngine.load(
                     url: streamToPlay.primaryFormat.url,
                     headers: streamToPlay.primaryFormat.headers,
@@ -1634,8 +1656,10 @@ public final class AppState {
             } catch {
                 guard isStillThisStart() else { return }
                 isResolvingPlayback = false
+                let reason = playbackStage == .selectFormat ? .noSDR : LocalDebugLog.resolutionResult(error)
+                debugLog.playbackFailed(playbackStage, reason, attempt: playbackAttempt, videoID: video.id)
                 playerError = error.localizedDescription
-                ProfileTrace.event("playError", ["video": video.id, "error": error.localizedDescription])
+                ProfileTrace.event("playError")
                 await loungeReceiver.postNowPlaying(.idle)
                 await DiagnosticsTrace.shared.addNote("no stream")
             }
@@ -1694,10 +1718,18 @@ public final class AppState {
         reload(format, video: video, previous: previous, asset: nil)
     }
 
+    private func notePlayerLoad() {
+        playbackStage = .load
+        notedPlayerFailure = false
+        debugLog.record(.load, .started, attempt: playbackAttempt)
+    }
+
     private func reload(_ format: PlaybackFormat, video: YouTubeVideo, previous: PlaybackSnapshot, asset: AVURLAsset?) {
         playerControls?.sourceChanged()
         let mpv = playbackEngine is MPVPlaybackEngine
         Task { [allowHDR] in await DiagnosticsTrace.shared.recordBackend(mpv: mpv, format: format, allowHDR: allowHDR) }
+        playbackAttempt = UUID()
+        notePlayerLoad()
         playbackEngine.load(
             url: format.url,
             headers: format.headers,
@@ -1784,6 +1816,7 @@ public final class AppState {
         guard let video = activeVideo else { return }
         Task { await streamResolver.invalidateCache(videoID: video.id) }
         startPlayback(video: video, queue: activeQueue, explicitStartPosition: explicitStartPosition)
+        debugLog.record(.playback, .retry, attempt: playbackAttempt)
     }
 
     public func playNextInQueue() {
@@ -1837,8 +1870,10 @@ public final class AppState {
             }
         }
 
-        if case .failed = snap.phase, notedPlayerFailureVideoID != video.id {
-            notedPlayerFailureVideoID = video.id
+        if case .failed = snap.phase, !notedPlayerFailure, activeStream != nil {
+            notedPlayerFailure = true
+            debugLog.playbackFailed(playbackStage, playbackEngine is MPVPlaybackEngine ? .mpvFailed : .avPlayerFailed,
+                                    attempt: playbackAttempt, videoID: video.id)
             Task { await DiagnosticsTrace.shared.addNote("player failed") }
         }
 
@@ -1992,8 +2027,10 @@ public final class AppState {
     }
 
     private func handleFirstFrame(ms: Int) {
+        playbackStage = .playback
+        debugLog.record(.playback, .firstFrame, attempt: playbackAttempt)
         lastFirstFrameMs = ms
-        ProfileTrace.event("firstFrame", ["video": activeVideo?.id ?? "", "ms": ms])
+        ProfileTrace.event("firstFrame", ["ms": ms])
         let resolveMs = lastResolveMs ?? 0
         let engineName = activeStream?.resolverEngine ?? "avplayer"
         Task {
@@ -2208,7 +2245,14 @@ public final class AppState {
         let generation = pairingGeneration
         await ensureLoungeCallbacksWired()
         guard generation == pairingGeneration else { return }
-        try await loungeReceiver.startListening(screenName: screenName)
+        debugLog.record(.listen, .started)
+        do {
+            try await loungeReceiver.startListening(screenName: screenName)
+            debugLog.record(.listen, .succeeded)
+        } catch {
+            debugLog.failed(.listen, error)
+            throw error
+        }
     }
 
     public func requestLoungePairingCode() async {
@@ -2216,14 +2260,17 @@ public final class AppState {
         await ensureLoungeCallbacksWired()
         guard generation == pairingGeneration else { return }
         loungeState = .connecting
+        debugLog.record(.pairing, .started)
         do {
             let code = try await loungeReceiver.requestPairingCode(screenName: "Apple TV")
             guard generation == pairingGeneration else { return }
+            debugLog.record(.pairing, .succeeded)
             loungePairingCode = code
         } catch is CancellationError {
             return
         } catch {
             guard generation == pairingGeneration else { return }
+            debugLog.failed(.pairing, error)
             loungeState = .error(error.localizedDescription)
         }
     }

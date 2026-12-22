@@ -254,15 +254,22 @@ public actor PublicYouTubeBrowseClient {
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
         ProfileTrace.tag(&request)
 
-        let (data, response) = try await session.data(for: request, delegate: ProfileTrace.taskDelegate)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<300).contains(status) else {
-            throw PublicBrowseError.httpError(statusCode: status)
+        let operation: LocalDebugLog.Operation = endpoint == "search" ? .search : endpoint == "next" ? .next : .browse
+        do {
+            let (data, response) = try await session.data(for: request, delegate: ProfileTrace.taskDelegate)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(status) else {
+                throw PublicBrowseError.httpError(statusCode: status)
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw PublicBrowseError.decodingFailed
+            }
+            LocalDebugLog.shared.record(operation, .succeeded)
+            return json
+        } catch {
+            LocalDebugLog.shared.failed(operation, error)
+            throw error
         }
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw PublicBrowseError.decodingFailed
-        }
-        return json
     }
 
     // MARK: - Pure Static Parsers (directly unit-testable)

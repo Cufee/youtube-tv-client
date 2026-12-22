@@ -57,6 +57,21 @@ The app uses unofficial interfaces that may change or stop working. YouTube and 
 
 SponsorBlock is on by default. It sends a four-character SHA-256 prefix of the video ID to [SponsorBlock](https://sponsor.ajay.app/). You can turn it off in Settings.
 
+### Read local diagnostics after a failure
+
+Release builds keep the last 300 debug events and, separately, the last 50 playback failures in the app’s cache. They survive relaunch, but tvOS can reclaim cache space. The debug file contains UTC times, operations, outcomes, safe numeric codes and random playback attempt IDs. Only the private failure file includes failed YouTube video IDs. Neither file is sent anywhere by the app.
+
+On a paired Mac with Xcode, set `TV_DEVICE` and `TV_BUNDLE_ID` to the device and app identifiers. Copy the debug log without launching the app or attaching a debugger:
+
+```sh
+umask 077
+file=youtubetv-debug.json
+xcrun devicectl device copy from --device "$TV_DEVICE" --domain-type appDataContainer \
+  --domain-identifier "$TV_BUNDLE_ID" --source "Library/Caches/$file" --destination "$PWD/$file"
+```
+
+To identify a failed video, repeat the copy with `file=youtubetv-failures.json`. Keep this file private. Match `event.attempt` to `attempt` in the debug log. Each retry gets a new attempt ID. Use `https://www.youtube.com/watch?v=VIDEO_ID` with the record’s `videoID`. `resolve` means stream lookup, `selectFormat` means picture selection, `load` means before the first frame, and `playback` means after it.
+
 ## License and dependencies
 
 [MIT](LICENSE) covers this project's original code, generated icons and test fixtures. The icons can be regenerated with `swift Scripts/render_brand_assets.swift`. No third-party binaries, account implementation, recordings or YouTube artwork are redistributed in the source tree.

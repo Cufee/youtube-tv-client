@@ -23,8 +23,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Cufee/youtube-tv-apple.git",
       "state" : {
-        "revision" : "7573f38ef32c6139a1450f9c2c7cdeb3e8e59f27",
-        "version" : "0.7.0"
+        "revision" : "f829e70090be5b7d2bbefcbed1dc1917428a299d",
+        "version" : "0.7.1"
       }
     }
   ],

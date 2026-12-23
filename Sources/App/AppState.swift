@@ -373,8 +373,7 @@ public final class AppState {
     private var lastLoungeTickBroadcastAt: Date = .distantPast
     private var pendingLoungeSeekSeconds: Double?
     private let handoffHeadphones = HeadphonePlayback()
-    private(set) var autoplayInterrupted = false
-    private var pauseAfterResolution = false
+    private(set) var pauseRequested = false
     private var loungeCallbacksConfigured = false
     private var pairingGeneration = 0
     private var skippedSponsorSegmentIDs: Set<String> = []
@@ -1537,8 +1536,25 @@ public final class AppState {
 
     // MARK: - Playback Lifecycle
 
+    private func routeInterrupted() {
+        // A queued EOF can replace the engine's paused snapshot. Keep the veto through the countdown.
+        pauseRequested = true
+        guard playbackStage == .load, !isResolvingPlayback else { return }
+        // A loss queued during activation can predate the new engine's observer. Let the engine
+        // own normal headphone return if it received the same event.
+        Task { [weak self, playbackAttempt] in
+            guard let self, self.playbackAttempt == playbackAttempt, pauseRequested,
+                  activeVideo != nil, playerSnapshot.phase != .paused else { return }
+            playbackEngine.pause()
+        }
+    }
+
     public func startPlayback(video: YouTubeVideo, queue: [YouTubeVideo] = [], explicitStartPosition: Double? = nil) {
         guard !isChangingAccount else { return }
+        pauseRequested = false
+        if activeVideo == nil {
+            handoffHeadphones.startPauseOnly { [weak self] in self?.routeInterrupted() }
+        }
         playerControls?.cancelScrub()
         playerControls?.sourceChanged()
         // Stop can itself emit a snapshot. Retire the old callbacks before changing the video
@@ -1568,10 +1584,6 @@ public final class AppState {
         lastPublishedLoungePhase = nil
         lastLoungeTickBroadcastAt = .distantPast
         pendingLoungeSeekSeconds = nil
-        autoplayInterrupted = false
-        pauseAfterResolution = false
-        // Neither engine owns the audio route while we wait for a stream, including auto-next.
-        handoffHeadphones.startPauseOnly { [weak self] in self?.pauseAfterResolution = true }
 
         if sponsorBlockEnabled {
             let targetID = video.id
@@ -1679,7 +1691,6 @@ public final class AppState {
                 (playbackEngine as? AVPlayerPlaybackEngine)?.audioFallbackLanguages = streamToPlay.audioFallbackLanguages
                 (playbackEngine as? MPVPlaybackEngine)?.setSeparateAudio(streamToPlay.separateAudio)
                 notePlayerLoad()
-                handoffHeadphones.stop()
                 playbackEngine.load(
                     url: streamToPlay.primaryFormat.url,
                     headers: streamToPlay.primaryFormat.headers,
@@ -1688,9 +1699,10 @@ public final class AppState {
                     channel: named.channelTitle,
                     // A playlist's top step is not what plays; its own qualities replace this once read.
                     qualityLabel: streamToPlay.primaryFormat.isHLS ? "Auto" : (streamToPlay.primaryFormat.menuLabel ?? streamToPlay.primaryFormat.qualityLabel),
-                    asset: streamToPlay.playbackAsset
+                    asset: streamToPlay.playbackAsset,
+                    shouldStartPaused: { pauseRequested }
                 )
-                if pauseAfterResolution { playbackEngine.pause() }
+                if pauseRequested, playerSnapshot.phase != .paused { playbackEngine.pause() }
                 isResolvingPlayback = false
                 playbackEngine.setSidecarCaptionTracks(resolved.captions)
             } catch {
@@ -1699,7 +1711,6 @@ public final class AppState {
                     exitPlayback()
                     return
                 }
-                handoffHeadphones.stop()
                 isResolvingPlayback = false
                 let reason = playbackStage == .selectFormat ? .noSDR : LocalDebugLog.resolutionResult(error)
                 debugLog.playbackFailed(playbackStage, reason, attempt: playbackAttempt, videoID: video.id,
@@ -1784,9 +1795,9 @@ public final class AppState {
             title: video.title,
             channel: video.channelTitle,
             qualityLabel: format.isHLS ? "Auto" : (format.menuLabel ?? format.qualityLabel),
-            asset: asset
+            asset: asset,
+            shouldStartPaused: { pauseRequested || previous.phase == .paused }
         )
-        if previous.phase == .paused { playbackEngine.pause() }
         playbackEngine.setSidecarCaptionTracks(activeStream?.captions ?? [])
         if let captions = previous.selectedCaptionTrackID {
             playbackEngine.selectCaptionTrack(id: captions)
@@ -1807,6 +1818,7 @@ public final class AppState {
     }
 
     public func resumePlayback() {
+        pauseRequested = false
         playbackEngine.play()
     }
 
@@ -1904,14 +1916,7 @@ public final class AppState {
         if ProfileTrace.isEnabled, snap.phase != playerSnapshot.phase {
             ProfileTrace.event("phase", ["phase": "\(snap.phase)", "position": snap.positionSeconds])
         }
-        if snap.phase != playerSnapshot.phase {
-            if snap.phase == .ended(.verifiedAudioVideoEnd) {
-                handoffHeadphones.startPauseOnly { [weak self] in self?.autoplayInterrupted = true }
-            } else if playerSnapshot.phase == .ended(.verifiedAudioVideoEnd) {
-                handoffHeadphones.stop()
-                autoplayInterrupted = false
-            }
-        }
+        if playerSnapshot.phase == .paused, snap.phase == .playing { pauseRequested = false }
         playerSnapshot = snap
         guard let video = activeVideo else { return }
 
@@ -2384,7 +2389,7 @@ public final class AppState {
         case .play:
             recordRemoteEvent(RecordedRemoteEvent(channel: "Lounge", name: "play"))
             if isResolvingPlayback {
-                pauseAfterResolution = false
+                pauseRequested = false
             } else if let playerControls, playerControls.mode != .loading {
                 playerControls.handle(.play)
             } else {
@@ -2394,7 +2399,7 @@ public final class AppState {
         case .pause:
             recordRemoteEvent(RecordedRemoteEvent(channel: "Lounge", name: "pause"))
             if isResolvingPlayback {
-                pauseAfterResolution = true
+                pauseRequested = true
             } else if let playerControls, playerControls.mode != .loading {
                 playerControls.handle(.pause)
             } else {

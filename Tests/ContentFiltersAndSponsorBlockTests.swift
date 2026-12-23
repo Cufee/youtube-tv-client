@@ -234,7 +234,8 @@ private final class FakeSponsorPlaybackEngine: PlaybackEngine {
         onSnapshotChange?(snap)
     }
 
-    func load(url: URL, headers: [String: String], startPosition: Double, title: String, channel: String, qualityLabel: String, asset: AVURLAsset?) {}
+    func load(url: URL, headers: [String: String], startPosition: Double, title: String, channel: String,
+              qualityLabel: String, asset: AVURLAsset?, shouldStartPaused: () -> Bool) {}
     func selectAudioTrack(id: String?) {}
     func play() {}
     func pause() {}

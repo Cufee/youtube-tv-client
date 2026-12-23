@@ -339,7 +339,8 @@ public protocol PlaybackEngine: AnyObject {
     var onFirstFrame: ((Int) -> Void)? { get set }
     var onDidSeek: ((Double) -> Void)? { get set }
 
-    func load(url: URL, headers: [String: String], startPosition: Double, title: String, channel: String, qualityLabel: String, asset: AVURLAsset?)
+    func load(url: URL, headers: [String: String], startPosition: Double, title: String, channel: String,
+              qualityLabel: String, asset: AVURLAsset?, shouldStartPaused: () -> Bool)
     func play()
     func pause()
     func togglePlayPause()
@@ -584,7 +585,8 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         title: String,
         channel: String,
         qualityLabel: String,
-        asset: AVURLAsset? = nil
+        asset: AVURLAsset? = nil,
+        shouldStartPaused: () -> Bool = { false }
     ) {
         #if os(tvOS)
         if player.currentItem != nil { captureTransitionFrame() }
@@ -629,6 +631,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         snapshot.captionTracks = sidecarTracks.map(PlaybackCaptionTrack.sidecar)
 
         observeItem(item)
+        player.pause()
         player.replaceCurrentItem(with: item)
         headphones.start(
             isPlaying: { [weak self] in self?.playingIntent },
@@ -636,7 +639,11 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
                 if playing { self?.resume() } else { self?.pause() }
             }
         )
-        player.rate = desiredRate
+        if shouldStartPaused() {
+            snapshot.phase = .paused
+        } else {
+            player.rate = desiredRate
+        }
         emitSnapshot()
         updateNowPlayingInfo()
 

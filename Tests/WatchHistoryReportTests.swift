@@ -756,6 +756,11 @@ final class WatchHistoryReportTests: XCTestCase {
         let session = YouTubePlayerSession(app: state, video: queue[0])
         var ended = PlaybackSnapshot()
         ended.phase = .ended(.verifiedAudioVideoEnd)
+        disconnect()
+        player.emit(ended)
+        XCTAssertNil(session.nextVideo, "A queued EOF must not override a route pause")
+
+        state.resumePlayback()
         player.emit(ended)
         XCTAssertEqual(session.nextVideo?.id, "second")
         disconnect()
@@ -767,11 +772,18 @@ final class WatchHistoryReportTests: XCTestCase {
         disconnect()
         await eventually { player.starts.count == 2 }
         XCTAssertEqual(player.starts.count, 2)
+        XCTAssertTrue(player.startedPaused)
         XCTAssertTrue(player.paused, "Auto-next must not start on the TV speakers after a disconnect")
 
+        player.duringLoad = disconnect
         state.retryPlayback()
         await eventually { player.starts.count == 3 }
         XCTAssertEqual(player.starts.count, 3)
+        XCTAssertTrue(player.startedPaused, "Loss during adoption must win before the engine requests playback")
+        player.duringLoad = nil
+        state.retryPlayback()
+        await eventually { player.starts.count == 4 }
+        XCTAssertEqual(player.starts.count, 4)
         XCTAssertFalse(player.paused, "An explicit retry starts a fresh attempt")
     }
 
@@ -886,8 +898,13 @@ final class HandoffPlayer: PlaybackEngine {
         onSnapshotChange?(snap)
     }
 
-    func load(url: URL, headers: [String: String], startPosition: Double, title: String, channel: String, qualityLabel: String, asset: AVURLAsset? = nil) {
-        paused = false
+    var duringLoad: (() -> Void)?
+    private(set) var startedPaused = false
+    func load(url: URL, headers: [String: String], startPosition: Double, title: String, channel: String,
+              qualityLabel: String, asset: AVURLAsset?, shouldStartPaused: () -> Bool) {
+        duringLoad?()
+        startedPaused = shouldStartPaused()
+        paused = startedPaused
         starts.append(startPosition)
         loadedURLs.append(url)
     }

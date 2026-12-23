@@ -94,7 +94,17 @@ final class YouTubeTVTests: XCTestCase {
             surface.frame = window.bounds
             defer { engine.stop(); surface.removeFromSuperview() }
             engine.load(url: fixtureBaseURL.appendingPathComponent("media/sample.mp4"), headers: [:],
-                        startPosition: 0, title: "Disconnect", channel: "Fixture", qualityLabel: "Auto", asset: nil)
+                        startPosition: 0, title: "Pending loss", channel: "Fixture", qualityLabel: "Auto", asset: nil,
+                        shouldStartPaused: { true })
+            XCTAssertEqual(engine.snapshot.phase, .paused)
+            for _ in 0..<200 where engine.snapshot.firstFrameMs == nil { try await Task.sleep(for: .milliseconds(50)) }
+            XCTAssertNotNil(engine.snapshot.firstFrameMs)
+            XCTAssertEqual(engine.snapshot.phase, .paused)
+            XCTAssertLessThan(engine.snapshot.positionSeconds, 0.5)
+            engine.stop()
+            engine.load(url: fixtureBaseURL.appendingPathComponent("media/sample.mp4"), headers: [:],
+                        startPosition: 0, title: "Disconnect", channel: "Fixture", qualityLabel: "Auto", asset: nil,
+                        shouldStartPaused: { false })
             NotificationCenter.default.post(name: AVAudioSession.routeChangeNotification, object: AVAudioSession.sharedInstance(),
                 userInfo: [AVAudioSessionRouteChangeReasonKey: AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue])
             for _ in 0..<200 where engine.snapshot.firstFrameMs == nil { try await Task.sleep(for: .milliseconds(50)) }

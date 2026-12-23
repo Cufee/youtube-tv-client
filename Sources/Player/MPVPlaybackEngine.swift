@@ -187,7 +187,8 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         title: String,
         channel: String,
         qualityLabel: String,
-        asset: AVURLAsset? = nil
+        asset: AVURLAsset? = nil,
+        shouldStartPaused: () -> Bool = { false }
     ) {
         guard ensureInitialized(), let mpv else {
             fail("Failed to initialize libmpv.")
@@ -241,7 +242,9 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         mpv_set_property_string(mpv, "vid", "auto")
         var speed = Double(desiredRate)
         mpv_set_property(mpv, "speed", MPV_FORMAT_DOUBLE, &speed)
-        mpv_set_property_string(mpv, "pause", "no")
+        isPaused = isPaused || shouldStartPaused()
+        if isPaused { snapshot.phase = .paused }
+        mpv_set_property_string(mpv, "pause", isPaused ? "yes" : "no")
 
         // Open both tracks as one file. A synchronous audio-add after FILE_LOADED
         // blocks the UI while the video-only clock runs ahead. Length-quote signed URLs.

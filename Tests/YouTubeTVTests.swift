@@ -400,14 +400,6 @@ final class YouTubeTVTests: XCTestCase {
     // MARK: 4. Release-Safe Multi-Shelf Loading Through the Client
 
     func testReleaseSafeMultiShelfLoadAndAccountIsolation() async throws {
-        let chapters = PublicYouTubeBrowseClient.parseDescriptionChapters(
-            "0:00 Intro\n1:30 Deep Dive\n5:00 Wrap",
-            totalDuration: 420
-        )
-        XCTAssertEqual(chapters.count, 3)
-        XCTAssertEqual(chapters[1].startSeconds, 90)
-        XCTAssertEqual(chapters[1].endSeconds, 300)
-
         let v = YouTubeVideo(id: "x", title: "T", channelTitle: "C", publishedYear: 2026)
         XCTAssertEqual(v.yearLabel, "2026") // Must never contain locale comma "2,026"
 
@@ -442,8 +434,11 @@ final class YouTubeTVTests: XCTestCase {
         let playlist = try await appState.playlistVideos(id: "PL_weekend")
         XCTAssertEqual(playlist.map(\.id), ["vid_alpine_4k", "vid_tokyo_night", "vid_espresso_eng"])
         try await appState.rateVideo(id: "vid_swift_tvos", rating: .like)
-        let ratingA = await appState.videoRating(id: "vid_swift_tvos")
-        XCTAssertEqual(ratingA, .like)
+        let swift = try XCTUnwrap(subsA.first { $0.id == "vid_swift_tvos" })
+        let detailsA = try await appState.videoContext(for: swift)
+        XCTAssertEqual(detailsA.rating, .like)
+        XCTAssertFalse(detailsA.video.descriptionText.isEmpty)
+        XCTAssertFalse(try XCTUnwrap(detailsA.relatedVideos).isEmpty)
 
         // Switch to Account B -> Account A's shelves must NOT leak into Account B
         await appState.switchAccount(to: "acct_b")
@@ -454,8 +449,8 @@ final class YouTubeTVTests: XCTestCase {
         XCTAssertEqual(plB.map(\.id), ["PL_guest"])
         XCTAssertEqual(likesB.map(\.id), ["vid_guest_only"])
         XCTAssertEqual(channelsB.map(\.id), ["UC_guitar"])
-        let ratingB = await appState.videoRating(id: "vid_swift_tvos")
-        XCTAssertEqual(ratingB, .none, "Reading a rating after switching must use the new account")
+        let detailsB = try await appState.videoContext(for: swift)
+        XCTAssertEqual(detailsB.rating, YouTubeTVRating.none, "Reading a rating after switching must use the new account")
     }
 
     /// The Home recommendation feed follows the account and appends continuations without
@@ -834,16 +829,15 @@ final class YouTubeTVTests: XCTestCase {
             PublicYouTubeBrowseClient.normalizeURL("//yt3.ggpht.com/avatar=s176"),
             "https://yt3.ggpht.com/avatar=s176"
         )
-        XCTAssertEqual(PublicYouTubeBrowseClient.parseClockDuration("14:20"), 860)
-        XCTAssertEqual(PublicYouTubeBrowseClient.parseClockDuration("1:02:05"), 3725)
-
-        let browse = PublicYouTubeBrowseClient(baseURL: fixtureBaseURL)
+        let client = FixtureYouTubeTVClient(baseURL: fixtureBaseURL)
+        let browse = PublicYouTubeBrowseClient(baseURL: fixtureBaseURL, client: client)
 
         // All 3 renderer families served by fixture: videoRenderer (News), lockupViewModel (Music), videoCardRenderer (Gaming)
         let news = try await browse.fetchCategoryVideos(.news)
         let music = try await browse.fetchCategoryVideos(.music)
         let gaming = try await browse.fetchCategoryVideos(.gaming)
         XCTAssertEqual(news.first?.id, "vid_alpine_4k")
+        XCTAssertEqual(news.first?.durationSeconds, 860)
         XCTAssertEqual(music.first?.id, "vid_synth_lab")
         XCTAssertEqual(gaming.first?.id, "vid_swift_tvos")
         XCTAssertEqual(news.first?.channelID, "UC_cinema")
@@ -854,30 +848,34 @@ final class YouTubeTVTests: XCTestCase {
         XCTAssertTrue(searchRes.videos.contains(where: { $0.id == "vid_alpine_4k" }))
         XCTAssertTrue(searchRes.channels.contains(where: { $0.id == "UC_cinema" && $0.title == "Alpine Frame" }))
 
-        // Next returns full description, parsed chapters, owner channel, and related videos excluding self
-        let ctx = try await browse.fetchVideoContext(videoID: "vid_alpine_4k")
-        XCTAssertEqual(ctx.channel?.id, "UC_cinema")
-        XCTAssertEqual(ctx.chapters.count, 3)
-        XCTAssertFalse(ctx.relatedVideos.isEmpty)
-        XCTAssertFalse(ctx.relatedVideos.contains(where: { $0.id == "vid_alpine_4k" }))
-
-        // Channel page returns header metadata + channel uploads
-        let channelPage = try await browse.fetchChannelPage(channelID: "UC_cinema")
-        XCTAssertEqual(channelPage.channel.title, "Alpine Frame")
-        XCTAssertEqual(channelPage.channel.subscriberLabel, "420K subscribers")
-        XCTAssertTrue(channelPage.videos.contains(where: { $0.id == "vid_alpine_4k" }))
-
-        // AppState works completely signed out: loads all 6 Home categories + preserves guest Continue Watching
         let appState = await MainActor.run {
             AppState(
                 defaults: UserDefaults(suiteName: "YouTubeTVTests.SignedOut.\(UUID().uuidString)")!,
-                publicBrowseClient: browse
+                publicBrowseClient: browse, youTubeTV: client
             )
         }
+        let alpine = try XCTUnwrap(news.first)
+        let ctx = try await appState.videoContext(for: alpine)
+        let owner = try XCTUnwrap(ctx.video.channel)
+        XCTAssertEqual(owner.id, "UC_cinema")
+        XCTAssertTrue(ctx.video.descriptionText.contains("Italian Dolomites"))
+        XCTAssertEqual(ctx.video.chapters.map(\.startSeconds), [0, 90, 300])
+        XCTAssertEqual(ctx.video.chapters.map(\.endSeconds), [90, 300, 860])
+        XCTAssertNil(ctx.rating)
+        let related = try XCTUnwrap(ctx.relatedVideos)
+        XCTAssertFalse(related.isEmpty)
+        XCTAssertFalse(related.contains(where: { $0.id == alpine.id }))
+
+        let channelPage = try await appState.channelPage(for: owner)
+        XCTAssertEqual(channelPage.channel.title, "Alpine Frame")
+        XCTAssertEqual(channelPage.channel.subscriberLabel, "420K subscribers")
+        XCTAssertTrue(try XCTUnwrap(channelPage.videos).contains(where: { $0.id == alpine.id }))
+
+        // Signed out, all six Home categories and the guest's Continue Watching remain available.
         await appState.progressEngine.clearAccountProgress(accountID: "guest")
         await appState.progressEngine.beginSession(
             accountID: "guest",
-            video: news[0],
+            video: alpine,
             startPosition: 0,
             duration: 860
         )
@@ -904,7 +902,11 @@ final class YouTubeTVTests: XCTestCase {
         guard ProcessInfo.processInfo.environment["YT_RUN_LIVE_BROWSE"] == "1" else {
             throw XCTSkip("Live YouTube public browse test is opt-in (set TEST_RUNNER_YT_RUN_LIVE_BROWSE=1)")
         }
-        let liveBrowse = PublicYouTubeBrowseClient(baseURL: PublicYouTubeBrowseClient.defaultBaseURL)
+        let client = YouTubeTV.client(.init(keychainServiceName: "test.public.\(UUID())"))
+        let liveBrowse = PublicYouTubeBrowseClient(client: client)
+        let app = await MainActor.run {
+            AppState(defaults: UserDefaults(suiteName: "YouTubeTVTests.Live.\(UUID())")!, publicBrowseClient: liveBrowse, youTubeTV: client)
+        }
 
         let news = try await liveBrowse.fetchCategoryVideos(.news, limit: 12)
         let music = try await liveBrowse.fetchCategoryVideos(.music, limit: 12)
@@ -913,18 +915,18 @@ final class YouTubeTVTests: XCTestCase {
         XCTAssertFalse(music.isEmpty, "Live YouTube Music browse must return videos without sign-in")
         XCTAssertFalse(gaming.isEmpty, "Live YouTube Gaming browse must return videos without sign-in")
 
-        let search = try await liveBrowse.search(query: "nature documentary", limit: 10)
+        let search = try await liveBrowse.search(query: "nature documentary")
         XCTAssertFalse(search.videos.isEmpty, "Live YouTube Search must return videos without sign-in")
         XCTAssertFalse(search.channels.isEmpty, "Live YouTube Search must return matching channels")
 
         let video = try XCTUnwrap(search.videos.first { !$0.channelID.isEmpty })
-        let next = try await liveBrowse.fetchVideoContext(videoID: video.id)
-        XCTAssertFalse(next.relatedVideos.isEmpty, "Live YouTube /next must return related videos")
-        XCTAssertEqual(next.channel?.id, video.channelID)
+        let next = try await app.videoContext(for: video)
+        XCTAssertFalse(try XCTUnwrap(next.relatedVideos).isEmpty, "Live YouTube /next must return related videos")
+        XCTAssertEqual(next.video.channelID, video.channelID)
 
-        let channelPage = try await liveBrowse.fetchChannelPage(channelID: video.channelID, limit: 10)
+        let channelPage = try await app.channelPage(for: XCTUnwrap(video.channel))
         XCTAssertFalse(channelPage.channel.title.isEmpty)
-        XCTAssertFalse(channelPage.videos.isEmpty, "Live YouTube channel page must return videos")
+        XCTAssertFalse(try XCTUnwrap(channelPage.videos).isEmpty, "Live YouTube channel page must return videos")
     }
 
     @MainActor func testPlaybackChallengeDoesNotTellASignedInViewerToSignInAgain() async throws {

@@ -62,6 +62,8 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 FFMPEG = ["ffmpeg", "-nostdin", "-loglevel", "error"]
 LOUNGE_VIDEO_IDS = ("fixture_000", "fixture_004")
+# Core only accepts HTTPS thumbnails. ImagePipeline routes this host back to the local fixture.
+ARTWORK_BASE = "https://artwork.fixture.invalid"
 
 VIDEOS = {
     "vid_alpine_4k": {
@@ -69,7 +71,7 @@ VIDEOS = {
         "title": "Dolomites Sunrise in 4K HDR — Ridge Trail Documentary",
         "channelId": "UC_cinema",
         "channelTitle": "Alpine Frame",
-        "description": "0:00 Trailhead\n0:05 Ridge Ascent\n0:10 Summit Panorama\nShot on location across the Italian Dolomites.",
+        "description": "0:00 Trailhead\n1:30 Ridge Ascent\n5:00 Summit Panorama\nShot on location across the Italian Dolomites.",
         "duration": "PT14M20S",
         "durationSeconds": 860.0,
         "publishedAt": "2026-11-18T14:00:00Z",
@@ -577,7 +579,7 @@ FIXED_ROUTES = {
     "/api/stats/playback", "/api/stats/watchtime", "/complete/search", "/v1/test-progress",
     "/youtube/v3/channels", "/youtube/v3/subscriptions", "/youtube/v3/playlists", "/youtube/v3/playlistItems",
     "/youtube/v3/videos", "/youtube/v3/videos/getRating", "/youtube/v3/videos/rate", "/youtube/v3/search",
-    "/youtubei/v1/browse", "/youtubei/v1/search", "/youtubei/v1/next",
+    "/youtubei/v1/browse", "/youtubei/v1/search", "/youtubei/v1/next", "/youtubei/v1/player",
 }
 ROUTE_PREFIXES = ("/v1/resolve/", "/api/skipSegments/", "/api/lounge/", "/media/hls/", "/media/",
                   "/art/", "/avatar/", "/ytimg/", "/replay/img/", "/captions/", "/sb/", "/debug/")
@@ -739,8 +741,8 @@ def replay_key(endpoint: str, body: dict) -> str:
         return f"{endpoint}|continuation|{body['continuation']}"
     if endpoint == "search":
         return f"search|query|{str(body.get('query', '')).strip().lower()}"
-    if endpoint == "next":
-        return f"next|video|{body.get('videoId', '')}"
+    if endpoint in ("next", "player"):
+        return f"{endpoint}|video|{body.get('videoId', '')}"
     return f"browse|{body.get('browseId', '')}|{body.get('params', '')}"
 
 
@@ -796,6 +798,9 @@ class Replay:
         elif endpoint == "next":
             pool = self.pools["next"]
         elif str(body.get("browseId", "")).startswith("UC"):
+            videos = f"{key}EgZ2aWRlb3PyBgQKAjoA"
+            if videos in self.responses:
+                return key, videos, False
             pool = self.pools["channel"]
         else:
             pool = []
@@ -1040,7 +1045,10 @@ def make_handler(state: FixtureState):
             return False
 
         def _json(self, code: int, obj):
-            body = json.dumps(obj).encode("utf-8")
+            text = json.dumps(obj)
+            if self.path.startswith("/youtubei/v1/"):
+                text = text.replace(state.base_url(), ARTWORK_BASE)
+            body = text.encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -1212,7 +1220,7 @@ def make_handler(state: FixtureState):
                 return
             _, served, substituted = state.replay.lookup(endpoint, req)
             self.log_extra.update(substituted=substituted, empty=served is None)
-            raw, gz = state.replay.body(served, state.base_url()) if served else (b"{}", gzip.compress(b"{}"))
+            raw, gz = state.replay.body(served, ARTWORK_BASE) if served else (b"{}", gzip.compress(b"{}"))
             if "gzip" in (self.headers.get("Accept-Encoding") or ""):
                 self._send_bytes(gz, "application/json; charset=utf-8", {"Content-Encoding": "gzip"})
             else:
@@ -1599,8 +1607,12 @@ def make_handler(state: FixtureState):
                              "thumbnailURL": f"{state.base_url()}/sb/chapter_{start}.jpg"}
                             for i, (title, start) in enumerate(CHAPTER_DEMO_CHAPTERS)
                         ],
-                        "storyboardSpec": f"{state.base_url()}/sb/$N.jpg?v={vid}&n={state.storyboard_nonce}"
-                                          f"|160#90#{frames}#{g}#{g}#{STORYBOARD_SECONDS_PER_FRAME * 1000}#M$M#fixture",
+                        "storyboard": {
+                            "level": 0, "width": 160, "height": 90, "count": frames, "columns": g, "rows": g,
+                            "durationSeconds": CHAPTER_DEMO_SECONDS, "intervalSeconds": STORYBOARD_SECONDS_PER_FRAME,
+                            "sheets": [f"{state.base_url()}/sb/M{i}.jpg?v={vid}&n={state.storyboard_nonce}"
+                                       for i in range((frames + g * g - 1) // (g * g))],
+                        },
                         "ttlSeconds": 600,
                         "engine": "fixture-resolver",
                     })
@@ -1757,7 +1769,7 @@ def make_handler(state: FixtureState):
                     key = f"POST {route_label(parsed.path)}"
                     state.request_counts[key] = state.request_counts.get(key, 0) + 1
 
-            if state.replay and parsed.path in ("/youtubei/v1/browse", "/youtubei/v1/search", "/youtubei/v1/next"):
+            if state.replay and parsed.path in ("/youtubei/v1/browse", "/youtubei/v1/search", "/youtubei/v1/next", "/youtubei/v1/player"):
                 self._replay_youtubei(parsed.path.rsplit("/", 1)[1], body)
                 return
 
@@ -1996,6 +2008,24 @@ def make_handler(state: FixtureState):
                         if peer.screen_id == sender.screen_id and peer.role == target_role and not peer.closed and not _merged(peer, sender):
                             peer.push(cmd, payload)
                 self._json(200, {"ok": True})
+                return
+
+            if parsed.path == "/youtubei/v1/player":
+                if self._maybe_fault(parsed.path):
+                    return
+                video = VIDEOS.get(json.loads(body)["videoId"])
+                if not video:
+                    self._json(404, {"error": "unknown_video"})
+                    return
+                self._json(200, {
+                    "playabilityStatus": {"status": "OK"},
+                    "videoDetails": {
+                        "videoId": video["id"], "title": video["title"], "shortDescription": video["description"],
+                        "author": video["channelTitle"], "channelId": video["channelId"],
+                        "lengthSeconds": str(int(video["durationSeconds"])),
+                        "thumbnail": {"thumbnails": [{"url": f"{ARTWORK_BASE}/art/{video['id']}.png", "width": 640, "height": 360}]},
+                    },
+                })
                 return
 
             if parsed.path == "/youtubei/v1/browse":

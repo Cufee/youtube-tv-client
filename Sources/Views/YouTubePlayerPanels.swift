@@ -41,7 +41,7 @@ struct YouTubePlayerPanel: View {
             ) { chapter in
                 ChapterCardLabel(
                     chapter: chapter,
-                    frame: storyboard?.frame(at: chapter.startSeconds + min(3, (chapter.endSeconds - chapter.startSeconds) / 2)),
+                    frame: chapter.thumbnailFrame ?? storyboard?.frame(at: chapter.startSeconds + min(3, (chapter.endSeconds - chapter.startSeconds) / 2)),
                     isCurrent: chapter == current
                 )
                 .accessibilityElement(children: .combine)
@@ -98,12 +98,8 @@ struct StoryboardFrameView: View {
     }
 
     static func cell(of frame: VideoStoryboard.Frame, in sheet: CGImage) -> CGImage? {
-        let cell = CGRect(
-            x: frame.column * frame.frameWidth,
-            y: frame.row * frame.frameHeight,
-            width: frame.frameWidth,
-            height: frame.frameHeight
-        )
+        guard frame.x >= 0, frame.y >= 0, frame.width > 0, frame.height > 0 else { return nil }
+        let cell = CGRect(x: frame.x, y: frame.y, width: frame.width, height: frame.height)
         // The last sheet of a video can be short; a cell past its edge has no frame.
         guard cell.maxX <= CGFloat(sheet.width), cell.maxY <= CGFloat(sheet.height) else { return nil }
         return sheet.cropping(to: cell)

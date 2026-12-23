@@ -264,9 +264,7 @@ public struct PublicBrowsePage: Equatable, Sendable {
 
 struct VideoContext {
     let video: YouTubeVideo
-    let channel: YouTubeChannel?
     let rating: YouTubeTVRating?
-    let isSubscribed: Bool?
     /// A failed listing is retryable even if the video itself loaded.
     let relatedVideos: [YouTubeVideo]?
 }

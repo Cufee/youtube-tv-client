@@ -745,7 +745,7 @@ struct ChannelDetailView: View {
     @State private var loadedChannel: YouTubeChannel?
     @State private var bannerURL: String?
     @State private var descriptionText: String = ""
-    @State private var continuationToken: String?
+    @State private var continuation: YouTubeTVContinuation?
     @State private var isLoadingMore = false
     @State private var selectedVideo: YouTubeVideo?
 
@@ -823,7 +823,7 @@ struct ChannelDetailView: View {
                         onOpenDetails: { selectedVideo = $0 },
                         showsChannel: false,
                         onFocus: { video in
-                            guard continuationToken != nil, nearEnd.contains(video.id) else { return }
+                            guard continuation != nil, nearEnd.contains(video.id) else { return }
                             Task { await loadMoreChannelVideos() }
                         }
                     )
@@ -850,37 +850,34 @@ struct ChannelDetailView: View {
 
     private func loadChannel() async {
         pageState = .pending
-        continuationToken = nil
-        do {
-            // The reply may not name the channel; the page keeps the name it was opened with.
-            let page = try await appState.publicBrowseClient.fetchChannelPage(
-                channelID: channel.id,
-                knownChannel: effectiveChannel
-            )
-            loadedChannel = page.channel
-            bannerURL = page.bannerURL
-            descriptionText = page.descriptionText
-            continuationToken = page.continuationToken
-            pageState = page.videos.isEmpty ? .empty(reason: "No public videos found for this channel.") : .loaded(page.videos)
-            appState.prefetchThumbnails(for: page.videos)
-        } catch {
-            Task { await DiagnosticsTrace.shared.addNote("channel failed") }
+        continuation = nil
+        guard let page = try? await appState.channelPage(for: effectiveChannel) else { return }
+        loadedChannel = page.channel
+        if let banner = page.bannerURL { bannerURL = banner }
+        if !page.descriptionText.isEmpty { descriptionText = page.descriptionText }
+        guard let videos = page.videos else {
             pageState = .failed(message: LoadFailure.message("this channel"), retryCount: 1)
+            return
         }
+        continuation = page.continuation
+        pageState = videos.isEmpty ? .empty(reason: "No public videos found for this channel.") : .loaded(videos)
+        appState.prefetchThumbnails(for: videos)
+        if appState.filterVideos(videos).isEmpty { await loadMoreChannelVideos() }
     }
 
     /// A page that adds nothing shown (all repeats, or all hidden by Hide Shorts or Hide Live)
     /// leaves focus on the same last card, which asks no more, so the next page comes at once
     /// (up to three).
     private func loadMoreChannelVideos() async {
-        guard !isLoadingMore, continuationToken != nil else { return }
+        guard !isLoadingMore, continuation != nil else { return }
         isLoadingMore = true
         defer { isLoadingMore = false }
         for _ in 0..<3 {
-            guard let token = continuationToken else { return }
+            guard let token = continuation else { return }
             do {
-                let page = try await appState.publicBrowseClient.fetchContinuation(endpoint: "browse", token: token)
-                continuationToken = page.continuationToken
+                let page = try await appState.moreUploads(token, for: effectiveChannel)
+                guard continuation == token else { return }
+                continuation = page.continuation == token ? nil : page.continuation
                 var existing = pageState.items
                 var seen = Set(existing.map(\.id))
                 let added = page.videos.filter { seen.insert($0.id).inserted }
@@ -973,7 +970,7 @@ struct VideoDetailView: View {
     /// chapters and the related videos come back to where they left.
     @State private var lastAction = "detail_play"
     @State private var lastChapter: VideoChapter.ID?
-    @State private var videoContext: PublicVideoContext?
+    @State private var videoContext: VideoContext?
     @State private var relatedState: ShelfLoadState<YouTubeVideo> = .pending
     @State private var selectedRelatedVideo: YouTubeVideo?
     @State private var selectedChannel: YouTubeChannel?
@@ -984,47 +981,33 @@ struct VideoDetailView: View {
     @State private var rating: YouTubeTVRating = .none
     @State private var isUpdatingRating = false
 
+    private var resolvedVideo: YouTubeVideo { videoContext?.video ?? video }
+
     private var progress: WatchProgressRecord? {
         guard let point = appState.progressByVideoID[video.id],
-              ResumePoint.seconds(local: point, account: nil, duration: video.durationSeconds) > 0 else { return nil }
+              ResumePoint.seconds(local: point, account: nil, duration: resolvedVideo.durationSeconds) > 0 else { return nil }
         return point
     }
 
-    private var effectiveChapters: [VideoChapter] {
-        if !video.chapters.isEmpty { return video.chapters }
-        return videoContext?.chapters ?? []
-    }
+    private var effectiveChapters: [VideoChapter] { resolvedVideo.chapters }
 
     /// The description, minus its chapter list when the chapters are buttons right under it.
     private var effectiveDescription: String {
-        let text: String
-        if let ctx = videoContext, !ctx.descriptionText.isEmpty {
-            text = ctx.descriptionText
-        } else {
-            text = video.descriptionText
-        }
+        let text = resolvedVideo.descriptionText
         return effectiveChapters.isEmpty ? text : VideoCaption.descriptionWithoutChapterLines(text)
     }
 
-    private var resolvedChannel: YouTubeChannel? {
-        if let ctxChan = videoContext?.channel, !ctxChan.id.isEmpty {
-            return ctxChan
-        }
-        if !video.channelID.isEmpty {
-            return YouTubeChannel(id: video.channelID, title: video.channelTitle)
-        }
-        return nil
-    }
+    private var resolvedChannel: YouTubeChannel? { resolvedVideo.channel }
 
     private var playbackQueue: [YouTubeVideo] {
         let related = relatedState.items
-        return related.isEmpty ? queue : ([video] + related)
+        return related.isEmpty ? queue : ([resolvedVideo] + related)
     }
 
     var body: some View {
         PageScroll {
             // The video's own artwork, blurred, lights the top of the page and the glass over it.
-            PageBackdrop(url: video.thumbnailURL ?? video.bannerURL, tintHex: video.accentHex)
+            PageBackdrop(url: resolvedVideo.thumbnailURL ?? video.bannerURL, tintHex: video.accentHex)
         } content: {
             header
 
@@ -1081,7 +1064,8 @@ struct VideoDetailView: View {
     /// The page leads with the video's artwork from edge to edge; its title, facts and actions sit
     /// over the darkened lower left, and the next section peeks in under them.
     private var header: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        let video = resolvedVideo
+        return VStack(alignment: .leading, spacing: 16) {
             // The text keeps to a column that reads well over the artwork.
             VStack(alignment: .leading, spacing: 16) {
                 Text(video.title)
@@ -1134,7 +1118,7 @@ struct VideoDetailView: View {
             // A 560 pt channel label plus the pill's padding lifts 38 pt on each side.
             WrappingRow(spacing: TVStyle.shelfGap) {
                 Button {
-                    appState.startPlayback(video: video, queue: playbackQueue)
+                    appState.startPlayback(video: resolvedVideo, queue: playbackQueue)
                 } label: {
                     Label(progress != nil ? "Resume" : "Play", systemImage: "play.fill")
                 }
@@ -1144,7 +1128,7 @@ struct VideoDetailView: View {
 
                 if progress != nil {
                     Button {
-                        appState.startPlayback(video: video, queue: playbackQueue, explicitStartPosition: 0)
+                        appState.startPlayback(video: resolvedVideo, queue: playbackQueue, explicitStartPosition: 0)
                     } label: {
                         Label("Start Over", systemImage: "arrow.counterclockwise")
                     }
@@ -1155,7 +1139,8 @@ struct VideoDetailView: View {
 
                 // The card's channel name shows at once; a signed-in feed may leave its ID to the
                 // video's page, which the button waits for only when pressed before it arrives.
-                if let channelTitle = resolvedChannel?.title ?? (video.channelTitle.isEmpty ? nil : video.channelTitle) {
+                if !resolvedVideo.channelTitle.isEmpty {
+                    let channelTitle = resolvedVideo.channelTitle
                     Button {
                         if let channel = resolvedChannel {
                             selectedChannel = channel
@@ -1220,7 +1205,7 @@ struct VideoDetailView: View {
                     ForEach(effectiveChapters) { chapter in
                         Button {
                             appState.startPlayback(
-                                video: video,
+                                video: resolvedVideo,
                                 queue: playbackQueue,
                                 explicitStartPosition: chapter.startSeconds
                             )
@@ -1250,16 +1235,16 @@ struct VideoDetailView: View {
 
     private func loadVideoContext() async {
         relatedState = .pending
-        rating = await appState.videoRating(id: video.id)
-        do {
-            let ctx = try await appState.publicBrowseClient.fetchVideoContext(videoID: video.id)
-            videoContext = ctx
-            relatedState = ctx.relatedVideos.isEmpty
+        let previous = rating
+        guard let ctx = try? await appState.videoContext(for: resolvedVideo) else { return }
+        videoContext = ctx
+        if let current = ctx.rating, !isUpdatingRating, previous == rating { rating = current }
+        if let videos = ctx.relatedVideos {
+            relatedState = videos.isEmpty
                 ? .empty(reason: "No related videos returned.")
-                : .loaded(ctx.relatedVideos)
-            appState.prefetchThumbnails(for: ctx.relatedVideos)
-        } catch {
-            Task { await DiagnosticsTrace.shared.addNote("related videos failed") }
+                : .loaded(videos)
+            appState.prefetchThumbnails(for: videos)
+        } else {
             relatedState = .failed(message: LoadFailure.message("related videos"), retryCount: 1)
         }
         if channelWanted {

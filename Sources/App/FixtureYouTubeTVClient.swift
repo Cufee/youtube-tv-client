@@ -16,8 +16,12 @@ public actor FixtureYouTubeTVClient: YouTubeTVClient {
     private let baseURL: URL
     private let session: URLSession
     private var accounts: [YouTubeTVAccount] = []
+    private var uploadTokens: [YouTubeTVContinuation: String] = [:]
     private var activeAccountID: String? {
-        didSet { accountTurn += 1 }
+        didSet {
+            accountTurn += 1
+            uploadTokens.removeAll()
+        }
     }
     /// Counts the changes of the account in use, as the library does: a watch report belongs to
     /// the turn its tracking was issued in.
@@ -164,8 +168,18 @@ public actor FixtureYouTubeTVClient: YouTubeTVClient {
         return YouTubeTVPage(sections: [YouTubeTVSection(title: nil, items: videos)])
     }
 
+    public func channelMetadata(id: String) async throws -> YouTubeTVChannelMetadata {
+        let data = try await response("browse", ["browseId": id])
+        return try await parseChannel(channelID: id, json: data)
+    }
+
     public func channel(id: String) async throws -> YouTubeTVChannelPage {
-        throw YouTubeTVError.requestFailed(statusCode: nil, message: "The fixture server has no channel pages.")
+        let data = try await response("browse", ["browseId": id, "params": "EgZ2aWRlb3PyBgQKAjoA"])
+        let page = try await cardPage(data, uploads: true)
+        let header = try? await parseChannel(channelID: id, json: data)
+        let channel = YouTubeTVChannel(id: id, title: header?.title ?? "", handle: header?.handle,
+                                       avatarURL: header?.thumbnails.last?.url, subscriberCountLabel: header?.subscriberLabel)
+        return YouTubeTVChannelPage(channel: channel, description: header?.description, bannerURL: header?.banner?.url, page: page)
     }
 
     public func search(_ text: String) async throws -> YouTubeTVPage {
@@ -175,25 +189,63 @@ public actor FixtureYouTubeTVClient: YouTubeTVClient {
         return YouTubeTVPage(sections: [YouTubeTVSection(title: nil, items: videos)])
     }
 
+    public func videoMetadata(id: String, parts: [YouTubeTVVideoPart]) async throws -> YouTubeTVVideoMetadata {
+        let data = try await response("player", ["videoId": id])
+        return try await parseVideo(json: data, videoID: id, parts: parts)
+    }
+
     public func video(id: String) async throws -> YouTubeTVVideoDetails {
-        guard let video = try await videos(withIDs: [id]).first else {
-            throw YouTubeTVError.playbackBlocked(.unavailable)
+        let data = try await response("next", ["videoId": id])
+        let related = try await cardPage(data)
+        var video: YouTubeTVVideo?
+        var rating: YouTubeTVRating?
+        if activeAccountID != nil {
+            video = try await videos(withIDs: [id]).first
+            let ratings = try await get("youtube/v3/videos/getRating", query: [URLQueryItem(name: "id", value: id)])["items"] as? [[String: Any]]
+            rating = Self.rating(ratings?.first?["rating"] as? String)
         }
-        let ratings = try await get("youtube/v3/videos/getRating", query: [URLQueryItem(name: "id", value: id)])["items"] as? [[String: Any]] ?? []
-        let rating = ratings.first?["rating"] as? String
         return YouTubeTVVideoDetails(
-            videoID: video.id,
-            title: video.title,
-            channel: YouTubeTVChannel(id: video.channelID ?? "", title: video.channelTitle ?? ""),
-            viewCountLabel: video.viewCountLabel,
-            isLive: video.isLive,
-            rating: Self.rating(rating),
-            isSubscribed: nil,
-            related: YouTubeTVPage(sections: [])
+            videoID: id, title: video?.title ?? "",
+            channel: video?.channelID.map { YouTubeTVChannel(id: $0, title: video?.channelTitle ?? "") },
+            viewCountLabel: video?.viewCountLabel, isLive: video?.isLive ?? false, rating: rating, related: related
         )
     }
 
+    private func response(_ endpoint: String, _ body: [String: String]) async throws -> Data {
+        var request = URLRequest(url: baseURL.appendingPathComponent("youtubei/v1/\(endpoint)"))
+        request.httpMethod = "POST"
+        request.httpBody = try JSONEncoder().encode(body)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let (data, response) = try await session.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else { throw PublicBrowseError.httpError(statusCode: status) }
+        return data
+    }
+
+    private func cardPage(_ data: Data, uploads: Bool = false) async throws -> YouTubeTVPage {
+        let cards = try await parseCards(json: data)
+        let items = YouTubeTVMapping.videos(cards).map { video in
+            YouTubeTVItem.video(YouTubeTVVideo(
+                id: video.id, title: video.title, channelID: video.channelID, channelTitle: video.channelTitle,
+                thumbnailURL: video.thumbnailURL.flatMap(URL.init(string:)), durationSeconds: video.durationSeconds,
+                viewCountLabel: video.viewCountLabel, publishedLabel: video.publishedLabel,
+                isLive: video.isLive, isShort: video.isShort
+            ))
+        }
+        var continuation: YouTubeTVContinuation?
+        if uploads, let token = PublicYouTubeBrowseClient.extractContinuationToken(from: try JSONSerialization.jsonObject(with: data)) {
+            let next = YouTubeTVContinuation.continuation(token: token)
+            uploadTokens[next] = token
+            continuation = next
+        }
+        return YouTubeTVPage(sections: [YouTubeTVSection(title: nil, items: items, continuation: continuation)])
+    }
+
     public func loadMore(_ continuation: YouTubeTVContinuation) async throws -> YouTubeTVPage {
+        if let token = uploadTokens[continuation] {
+            let data = try await response("browse", ["continuation": token])
+            return try await cardPage(data, uploads: true)
+        }
         for page in 1...100 where continuation == .continuation(token: "recommendations-\(page)") {
             return try await recommendationPage(page)
         }

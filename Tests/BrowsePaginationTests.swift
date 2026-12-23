@@ -77,16 +77,16 @@ final class BrowsePaginationTests: XCTestCase {
         ]
     }
 
-    private func liveByID(_ items: [[String: Any]]) -> [String: Bool] {
-        let videos = PublicYouTubeBrowseClient.extractVideos(from: ["contents": ["items": items]], fallbackChannel: nil, limit: 50)
-        return Dictionary(uniqueKeysWithValues: videos.map { ($0.id, $0.isLive) })
+    private func cards(_ items: [[String: Any]]) async throws -> [YouTubeVideo] {
+        StubYouTubeProtocol.respond { _, _ in ["contents": ["items": items]] }
+        return try await stubbedClient().fetchCategoryPage(.news).videos
     }
 
     // MARK: - Channel avatars
 
     /// A topic's list shows each video's channel avatar beside it. Featured Channels are built
     /// from those videos, and showed a placeholder for every channel while the avatar was dropped.
-    func testAVideoCarriesTheChannelAvatarItsListShows() {
+    func testAVideoCarriesTheChannelAvatarItsListShows() async throws {
         let avatar = "https://yt3.ggpht.com/abc=s68-c-k-c0x00ffffff-no-rj"
         var withAvatar = videoRenderer("with_avatar")
         var renderer = withAvatar["videoRenderer"] as! [String: Any]
@@ -103,17 +103,13 @@ final class BrowsePaginationTests: XCTestCase {
         // first copy keeps its place and takes it.
         var laterCopy = videoRenderer("with_avatar")
         laterCopy["videoRenderer"] = renderer.merging(["videoId": "listed_twice"]) { _, new in new }
-        let videos = PublicYouTubeBrowseClient.extractVideos(
-            from: ["contents": ["items": [withAvatar, videoRenderer("listed_twice"), videoRenderer("without_avatar"), laterCopy]]],
-            fallbackChannel: nil, limit: 50
-        )
+        let videos = try await cards([withAvatar, videoRenderer("listed_twice"), videoRenderer("without_avatar"), laterCopy])
         XCTAssertEqual(videos.map(\.id), ["with_avatar", "listed_twice", "without_avatar"])
         XCTAssertEqual(videos.map(\.channelAvatarURL), [avatar, avatar, nil])
         // The limit counts videos, not copies: a copy past it still gives the one listed its avatar.
-        let limited = PublicYouTubeBrowseClient.extractVideos(
-            from: ["contents": ["items": [videoRenderer("listed_twice"), videoRenderer("without_avatar"), videoRenderer("past_the_limit"), laterCopy]]],
-            fallbackChannel: nil, limit: 2
-        )
+        let items = [videoRenderer("listed_twice"), videoRenderer("without_avatar"), videoRenderer("past_the_limit"), laterCopy]
+        StubYouTubeProtocol.respond { _, _ in ["contents": ["items": items]] }
+        let limited = try await stubbedClient().fetchCategoryVideos(.news, limit: 2)
         XCTAssertEqual(limited.map(\.id), ["listed_twice", "without_avatar"])
         XCTAssertEqual(limited.map(\.channelAvatarURL), [avatar, nil])
         // A channel among search results keeps its avatar beside an entry that is none.
@@ -146,8 +142,8 @@ final class BrowsePaginationTests: XCTestCase {
 
     // MARK: - LIVE detection
 
-    func testLiveDetectionAcrossRendererTypes() {
-        let live = liveByID([
+    func testLiveDetectionAcrossRendererTypes() async throws {
+        let items = try await cards([
             videoRenderer("vr_badge", length: nil, views: "3.4K watching",
                           badges: [["metadataBadgeRenderer": ["style": "BADGE_STYLE_TYPE_LIVE_NOW", "label": "LIVE"]]]),
             videoRenderer("vr_overlay_only", length: nil, views: "Scheduled",
@@ -165,6 +161,7 @@ final class BrowsePaginationTests: XCTestCase {
             videoCard("vcr_vod", metadata: "44K views"),
         ])
 
+        let live = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.isLive) })
         XCTAssertEqual(live, [
             "vr_badge": true,
             "vr_overlay_only": true,
@@ -178,16 +175,23 @@ final class BrowsePaginationTests: XCTestCase {
         ])
 
         // A live video keeps no duration; a finished one keeps its own.
-        let videos = PublicYouTubeBrowseClient.extractVideos(
-            from: [
-                lockup("lvm_live", badge: ["text": "LIVE", "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE"], meta: ["2.1K watching"]),
-                lockup("lvm_vod", badge: ["text": "1:02:05"], meta: ["98K views", "3 days ago"]),
-            ],
-            fallbackChannel: nil,
-            limit: 10
-        )
+        let videos = items.filter { $0.id.hasPrefix("lvm_") }
         XCTAssertEqual(videos.map(\.durationSeconds), [0, 3725])
         XCTAssertEqual(videos.first?.viewCountLabel, "2.1K watching")
+        XCTAssertEqual(items.first { $0.id == "vr_watching_only" }?.contentKindSource, "watching_label")
+    }
+
+    func testUnknownTileSurvivesWithoutPromotingAdsOrPlaylists() async throws {
+        let items = try await cards([
+            ["adSlotRenderer": ["content": videoRenderer("advert")]],
+            ["tileRenderer": ["contentId": "fixture_008", "metadata": ["tileMetadataRenderer": ["title": ["simpleText": "No signal"]]]]],
+            lockup("playlist", contentType: "LOCKUP_CONTENT_TYPE_PLAYLIST", badge: [:], meta: []),
+            ["playlistVideoRenderer": ["videoId": "fixture_009", "title": ["simpleText": "In a list"], "lengthSeconds": "497"]],
+        ])
+        XCTAssertEqual(items.map(\.id), ["fixture_008", "fixture_009"])
+        XCTAssertEqual(items.first?.contentKind, "unknown")
+        XCTAssertNil(items.first?.contentKindSource)
+        XCTAssertEqual(items.last?.durationSeconds, 497)
     }
 
     func testIsLiveCodableIsBackwardCompatible() throws {
@@ -229,6 +233,82 @@ final class BrowsePaginationTests: XCTestCase {
     }
 
     // MARK: - Channel page identity
+
+    @MainActor private func stubbedApp() -> AppState {
+        let client = FixtureYouTubeTVClient(baseURL: URL(string: "https://stub.invalid")!, session: stubbedSession())
+        return AppState(defaults: UserDefaults(suiteName: "BrowseTests.\(UUID())")!, publicBrowseClient: stubbedClient(), youTubeTV: client)
+    }
+
+    @MainActor func testChannelHeaderAndUploadsFailIndependently() async throws {
+        let app = stubbedApp()
+        let known = YouTubeChannel(id: "UC1234567890123456789012", title: "Card Name", handle: "@card",
+                                   subscriberLabel: "5 subscribers", avatarURL: "https://yt3.ggpht.com/known=s88")
+        StubYouTubeProtocol.respond { [self] _, body in
+            if body["continuation"] as? String == "CHANNEL_P2" {
+                return ["contents": [videoRenderer("c2_0")]]
+            }
+            guard body["params"] != nil else { return nil }
+            return ["contents": [videoRenderer("c1_0"), videoRenderer("c1_0"), continuationItem("CHANNEL_P2")]]
+        }
+        let first = try await app.channelPage(for: known)
+        XCTAssertEqual(first.channel, known)
+        XCTAssertEqual(first.videos?.map(\.id), ["c1_0"])
+        XCTAssertEqual(first.videos?.first?.channelAvatarURL, known.avatarURL)
+        let more = try await app.moreUploads(XCTUnwrap(first.continuation), for: known)
+        XCTAssertEqual(more.videos.map(\.id), ["c2_0"])
+        XCTAssertEqual(more.videos.first?.channelID, known.id)
+        XCTAssertNil(more.continuation)
+
+        let thumbnails: [[String: Any]] = [160, 900, 72].map { ["url": "https://yt3.ggpht.com/channel=s\($0)", "width": $0, "height": $0] }
+        StubYouTubeProtocol.respond { _, body in
+            guard body["params"] == nil else { return nil }
+            return ["metadata": ["channelMetadataRenderer": ["title": "Metadata Name", "externalId": known.id,
+                                                              "avatar": ["thumbnails": thumbnails]]]]
+        }
+        let header = try await app.channelPage(for: known)
+        XCTAssertEqual(header.channel.title, "Metadata Name")
+        XCTAssertEqual(header.channel.handle, known.handle)
+        XCTAssertEqual(header.channel.avatarURL, "https://yt3.ggpht.com/channel=s900")
+        XCTAssertNil(header.videos, "A failed listing needs Retry, not an empty shelf")
+        StubYouTubeProtocol.respond { _, _ in [:] }
+        let missing = try await app.channelPage(for: known)
+        XCTAssertEqual(missing.channel, known)
+        XCTAssertEqual(missing.videos, [])
+    }
+
+    @MainActor func testPartialVideoAndRelatedResponsesKeepKnownFields() async throws {
+        let app = stubbedApp()
+        let card = YouTubeVideo(id: "fixture_001", title: "Known", channelID: "UCknown", channelTitle: "Saved",
+                                channelAvatarURL: "https://yt3.ggpht.com/old", thumbnailURL: "https://i.ytimg.com/known.jpg",
+                                durationSeconds: 425, publishedLabel: "yesterday", viewCountLabel: "8K views")
+        StubYouTubeProtocol.respond { [self] path, _ in
+            if path.hasSuffix("/player") { return ["playabilityStatus": ["status": "LOGIN_REQUIRED"]] }
+            return ["contents": [videoRenderer(card.id), videoRenderer("other"), videoRenderer("other")]]
+        }
+        let partial = try await app.videoContext(for: card)
+        XCTAssertEqual(partial.video.title, card.title)
+        XCTAssertEqual(partial.video.channel, card.channel)
+        XCTAssertEqual(partial.video.durationSeconds, 425)
+        XCTAssertEqual(partial.video.thumbnailURL, card.thumbnailURL)
+        XCTAssertEqual(partial.video.publishedLabel, "yesterday")
+        XCTAssertEqual(partial.relatedVideos?.map(\.id), ["other"])
+        XCTAssertEqual(StubYouTubeProtocol.requestCount, 2)
+
+        StubYouTubeProtocol.respond { path, _ in
+            guard path.hasSuffix("/player") else { return nil }
+            return ["playabilityStatus": ["status": "OK"],
+                    "videoDetails": ["videoId": card.id, "title": "New title", "channelId": "UCnew", "author": "New owner",
+                                     "shortDescription": "0:00 Intro\n1:30 Deep Dive\n5:00 Wrap"]]
+        }
+        let updated = try await app.videoContext(for: card)
+        XCTAssertNil(updated.relatedVideos)
+        XCTAssertEqual(updated.video.title, "New title")
+        XCTAssertEqual(updated.video.channelID, "UCnew")
+        XCTAssertNil(updated.video.channelAvatarURL)
+        XCTAssertEqual(updated.video.viewCountLabel, card.viewCountLabel)
+        XCTAssertEqual(updated.video.chapters.map(\.startSeconds), [0, 90, 300])
+        XCTAssertEqual(updated.video.durationSeconds, 425)
+    }
 
     /// The size is part of an avatar's address, and YouTube serves the size asked for.
     func testAvatarAddressAsksForTheSizeItIsDrawnAt() {
@@ -331,13 +411,17 @@ final class BrowsePaginationTests: XCTestCase {
         XCTAssertEqual(catalog.results.items.map(\.id), ["B1", "B2"], "The new query still pages")
     }
 
-    private func stubbedClient() -> PublicYouTubeBrowseClient {
+    private func stubbedSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [StubYouTubeProtocol.self]
-        return PublicYouTubeBrowseClient(baseURL: URL(string: "https://stub.invalid")!, session: URLSession(configuration: config))
+        return URLSession(configuration: config)
     }
 
-    func testCategorySearchAndChannelPagesPaginateThroughFetchContinuation() async throws {
+    private func stubbedClient() -> PublicYouTubeBrowseClient {
+        PublicYouTubeBrowseClient(baseURL: URL(string: "https://stub.invalid")!, session: stubbedSession())
+    }
+
+    func testCategoryAndSearchPagesPaginateThroughFetchContinuation() async throws {
         // 35 first-page videos: more than the 24 `fetchCategoryVideos` returns, so the page must not be cut.
         let firstPage = (0..<35).map { videoRenderer("p1_\($0)") } + [continuationItem("BROWSE_P2")]
         StubYouTubeProtocol.respond { path, body in
@@ -364,8 +448,6 @@ final class BrowsePaginationTests: XCTestCase {
                         self.videoRenderer("s2_0"),
                     ]]],
                 ]]]]]
-            case ("/youtubei/v1/browse", "UCchan", nil, nil):
-                return ["contents": ["items": [self.videoRenderer("c1_0"), self.continuationItem("CHANNEL_P2")]]]
             default:
                 return nil
             }
@@ -398,11 +480,6 @@ final class BrowsePaginationTests: XCTestCase {
         XCTAssertEqual(search2.videos.map(\.id), ["s2_0"])
         XCTAssertEqual(search2.channels.map(\.id), ["UCcats"])
         XCTAssertNil(search2.continuationToken)
-
-        // Channel uploads.
-        let channel = try await client.fetchChannelPage(channelID: "UCchan")
-        XCTAssertEqual(channel.videos.map(\.id), ["c1_0"])
-        XCTAssertEqual(channel.continuationToken, "CHANNEL_P2")
 
         // Continuation requests carry only the token plus the WEB client context.
         let continuationBody = try XCTUnwrap(StubYouTubeProtocol.bodies.first { $0["continuation"] as? String == "BROWSE_P2" })

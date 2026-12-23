@@ -197,6 +197,9 @@ public actor HTTPStreamResolver: StreamResolver {
             return VideoChapter(title: title, startSeconds: start, endSeconds: end, thumbnailURL: (ch["thumbnailURL"] as? String).flatMap(Self.mediaURL))
         }
 
+        let storyboard = (payload["storyboard"] as? [String: Any]).flatMap { object in
+            try? JSONDecoder().decode(YouTubeTVStoryboard.self, from: JSONSerialization.data(withJSONObject: object))
+        }
         let ttlSeconds = (payload["ttlSeconds"] as? Double) ?? 1800
         let stream = ResolvedStream(
             videoID: (payload["videoId"] as? String) ?? videoID,
@@ -206,9 +209,7 @@ public actor HTTPStreamResolver: StreamResolver {
             alternateFormats: alternates,
             captions: captions,
             chapters: chapters,
-            storyboard: (payload["storyboardSpec"] as? String).flatMap {
-                VideoStoryboard(spec: $0, durationSeconds: (payload["durationSeconds"] as? Double) ?? 0)
-            },
+            storyboard: storyboard.flatMap(VideoStoryboard.init),
             resolvedAt: now,
             expiresAt: now.addingTimeInterval(max(180, ttlSeconds)),
             resolverEngine: (payload["engine"] as? String) ?? "http-resolver",

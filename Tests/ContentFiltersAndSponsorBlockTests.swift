@@ -2,6 +2,7 @@ import AVFoundation
 import class TVPlayerKit.PlayerUIModel
 import UIKit
 import XCTest
+import YouTubeTVKit
 @testable import YouTubeTV
 
 final class ContentFiltersAndSponsorBlockTests: XCTestCase {
@@ -48,7 +49,7 @@ final class ContentFiltersAndSponsorBlockTests: XCTestCase {
         }
     }
 
-    func testPublicBrowseDetectsShortsLockupsReelsAndOverlayBadges() {
+    func testPublicBrowseDetectsShortsLockupsReelsAndOverlayBadges() async throws {
         let json: [String: Any] = [
             "contents": [
                 [
@@ -88,11 +89,14 @@ final class ContentFiltersAndSponsorBlockTests: XCTestCase {
             ]
         ]
 
-        let videos = PublicYouTubeBrowseClient.extractVideos(from: json, fallbackChannel: nil, limit: 10)
+        let client = FixtureYouTubeTVClient(baseURL: URL(string: "https://stub.invalid")!)
+        let cards = try await client.parseCards(json: JSONSerialization.data(withJSONObject: json))
+        let videos = YouTubeTVMapping.videos(cards)
         let byID = Dictionary(uniqueKeysWithValues: videos.map { ($0.id, $0) })
         XCTAssertEqual(byID["shortVidA"]?.isShort, true)
         XCTAssertEqual(byID["shortVidB"]?.isShort, true)
         XCTAssertEqual(byID["shortVidC"]?.isShort, true)
+        XCTAssertEqual(byID["shortVidC"]?.contentKindSource, "shorts_url")
         XCTAssertEqual(byID["regularVidD"]?.isShort, false)
     }
 

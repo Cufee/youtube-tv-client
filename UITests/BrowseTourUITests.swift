@@ -182,6 +182,7 @@ final class BrowseTourUITests: XCTestCase {
     func testDetailsChannelRetriesAfterServiceRecovers() {
         // A recommendation can name the channel without supplying an ID.
         post("/debug/fault", #"{"path":"/fixture/recommendations","status":200,"body":{"items":[{"id":"vid_alpine_4k","snippet":{"title":"Alpine","channelTitle":"Alpine Frame International Mountain Photography and Documentary Films"}}]}}"#)
+        post("/debug/fault", #"{"path":"/youtubei/v1/player","status":503}"#)
         post("/debug/fault", #"{"path":"/youtubei/v1/next","status":503}"#)
         let app = launch(signedIn: true)
         openCardMenu(app, item: "Details")

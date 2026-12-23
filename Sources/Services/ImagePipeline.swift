@@ -61,6 +61,8 @@ public actor ImagePipeline {
             guard let server = ProcessInfo.fixtureURL(in: ProcessInfo.processInfo.arguments) else { return nil }
             if url.host == "i.ytimg.com" {
                 fetchURL = server.appendingPathComponent("ytimg").appendingPathComponent(url.path)
+            } else if url.host == "artwork.fixture.invalid" {
+                fetchURL = server.appendingPathComponent(url.path)
             } else if url.scheme != server.scheme || url.host != server.host || url.port != server.port {
                 return nil
             }

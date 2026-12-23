@@ -2,6 +2,7 @@ import CoreMedia
 import CoreText
 import Foundation
 import XCTest
+import YouTubeTVKit
 @testable import YouTubeTV
 
 final class PlayerUXTests: XCTestCase {
@@ -311,47 +312,60 @@ final class PlayerUXTests: XCTestCase {
 
     // MARK: Seeking
 
-    func testStoryboardPicksTheWidestLevelAndFindsEachFramesCell() throws {
+    private func storyboard(_ spec: String, duration: Int) async throws -> VideoStoryboard? {
+        let player: [String: Any] = [
+            "playabilityStatus": ["status": "OK"],
+            "videoDetails": ["videoId": "fixture_001", "title": "Preview", "lengthSeconds": String(duration)],
+            "storyboards": ["playerStoryboardSpecRenderer": ["spec": spec]],
+        ]
+        let client = FixtureYouTubeTVClient(baseURL: URL(string: "https://stub.invalid")!)
+        let metadata = try await client.parseVideo(json: JSONSerialization.data(withJSONObject: player), parts: [.storyboard])
+        return metadata.storyboard.flatMap(VideoStoryboard.init)
+    }
+
+    func testStoryboardPicksTheWidestLevelAndFindsEachFramesCell() async throws {
         // YouTube's shape: base URL, then levels of width#height#count#columns#rows#intervalMs#name#signature.
         let spec = "https://i.ytimg.com/sb/abc/storyboard3_L$L/$N.jpg?sqp=xyz"
             + "|48#27#100#10#10#0#default#rs$A"
             + "|80#45#1603#10#10#10000#M$M#rs$B"
             + "|160#90#1603#5#5#10000#M$M#rs$C"
-        let board = try XCTUnwrap(VideoStoryboard(spec: spec, durationSeconds: 16012))
+        let parsed = try await storyboard(spec, duration: 16012)
+        let board = try XCTUnwrap(parsed)
 
         // 0:00 is the first cell of the first sheet of level 2.
         let first = try XCTUnwrap(board.frame(at: 0))
-        XCTAssertEqual(first.sheetURL.absoluteString, "https://i.ytimg.com/sb/abc/storyboard3_L2/M0.jpg?sqp=xyz&sigh=rs$C")
-        XCTAssertEqual([first.column, first.row, first.frameWidth, first.frameHeight], [0, 0, 160, 90])
+        XCTAssertEqual(first.sheetURL.absoluteString, "https://i.ytimg.com/sb/abc/storyboard3_L2/M0.jpg?sqp=xyz&sigh=rs%24C")
+        XCTAssertEqual([first.x, first.y, first.width, first.height], [0, 0, 160, 90])
 
         // 16:39 is frame 99 (one every 10 s): sheet 3 (frames 75–99), its last cell.
         let late = try XCTUnwrap(board.frame(at: 999.9))
-        XCTAssertEqual(late.sheetURL.absoluteString, "https://i.ytimg.com/sb/abc/storyboard3_L2/M3.jpg?sqp=xyz&sigh=rs$C")
-        XCTAssertEqual([late.column, late.row], [4, 4])
+        XCTAssertEqual(late.sheetURL.absoluteString, "https://i.ytimg.com/sb/abc/storyboard3_L2/M3.jpg?sqp=xyz&sigh=rs%24C")
+        XCTAssertEqual([late.x, late.y], [640, 360])
         // 12:40 is frame 76: sheet 3, second cell of its first row.
         let mid = try XCTUnwrap(board.frame(at: 760))
-        XCTAssertEqual([mid.column, mid.row], [1, 0])
+        XCTAssertEqual([mid.x, mid.y], [160, 0])
 
         // Past the end clamps to the last frame (1602): sheet 64, cell 2.
         let end = try XCTUnwrap(board.frame(at: 99_999))
         XCTAssertTrue(end.sheetURL.absoluteString.contains("/M64.jpg"))
-        XCTAssertEqual([end.column, end.row], [2, 0])
-
-        // Ahead of a forward scan at 12:40 come sheets 4 and 5; behind a backward one, 2 and 1.
-        XCTAssertEqual(board.sheetURLs(after: 760, direction: 1).map { $0.lastPathComponent }, ["M4.jpg", "M5.jpg"])
-        XCTAssertEqual(board.sheetURLs(after: 760, direction: -1).map { $0.lastPathComponent }, ["M2.jpg", "M1.jpg"])
+        XCTAssertEqual([end.x, end.y], [320, 0])
+        XCTAssertNil(board.frame(at: .infinity))
     }
 
-    func testStoryboardWithoutIntervalSpreadsFramesOverTheVideoAndRejectsBadSpecs() throws {
+    func testStoryboardWithoutIntervalSpreadsFramesOverTheVideoAndRejectsBadSpecs() async throws {
         // The single-sheet level gives no interval: 100 frames across a 200 s video is one every 2 s.
-        let board = try XCTUnwrap(VideoStoryboard(spec: "https://x.test/sb/$L/$N.jpg?a=1|48#27#100#10#10#0#default#rs$A", durationSeconds: 200))
+        let parsed = try await storyboard("https://i.ytimg.com/sb/$L/$N.jpg?a=1|48#27#100#10#10#0#default#rs$A", duration: 200)
+        let board = try XCTUnwrap(parsed)
         let frame = try XCTUnwrap(board.frame(at: 25))
-        XCTAssertEqual(frame.sheetURL.absoluteString, "https://x.test/sb/0/default.jpg?a=1&sigh=rs$A")
-        XCTAssertEqual([frame.column, frame.row], [2, 1])
+        XCTAssertEqual(frame.sheetURL.absoluteString, "https://i.ytimg.com/sb/0/default.jpg?a=1&sigh=rs%24A")
+        XCTAssertEqual([frame.x, frame.y], [96, 27])
 
-        XCTAssertNil(VideoStoryboard(spec: "https://x.test/sb/$N.jpg", durationSeconds: 200), "No levels")
-        XCTAssertNil(VideoStoryboard(spec: "https://x.test/sb/$N.jpg|160#90#0#5#5#1000#M$M#s", durationSeconds: 200), "No frames")
-        XCTAssertNil(VideoStoryboard(spec: "https://x.test/sb/$N.jpg|48#27#100#10#10#0#default#s", durationSeconds: 0), "No interval and no duration")
+        let noLevels = try await storyboard("https://i.ytimg.com/sb/$N.jpg", duration: 200)
+        let noFrames = try await storyboard("https://i.ytimg.com/sb/$N.jpg|160#90#0#5#5#1000#M$M#s", duration: 200)
+        let noInterval = try await storyboard("https://i.ytimg.com/sb/$N.jpg|48#27#100#10#10#0#default#s", duration: 0)
+        XCTAssertNil(noLevels)
+        XCTAssertNil(noFrames)
+        XCTAssertNil(noInterval)
     }
 
     // MARK: Captions

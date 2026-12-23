@@ -393,7 +393,6 @@ public final class AppState {
         let fixtureURL = ProcessInfo.fixtureURL(in: args)
         // A malformed fixture argument must never fall back to a real service.
         let fixture = ProcessInfo.isTestRun ? (fixtureURL ?? URL(string: "http://127.0.0.1:1")!) : nil
-        self.publicBrowseClient = publicBrowseClient ?? PublicYouTubeBrowseClient(baseURL: fixture ?? PublicYouTubeBrowseClient.defaultBaseURL)
         let client: any YouTubeTVClient
         if let youTubeTV {
             client = youTubeTV
@@ -404,6 +403,9 @@ public final class AppState {
             client = YouTubeTV.client(YouTubeTVConfiguration())
         }
         self.youTubeTV = client
+        self.publicBrowseClient = publicBrowseClient ?? PublicYouTubeBrowseClient(
+            baseURL: fixture ?? PublicYouTubeBrowseClient.defaultBaseURL, client: client
+        )
         if let streamResolver {
             self.streamResolver = streamResolver
         } else if let fixtureURL {
@@ -900,6 +902,9 @@ public final class AppState {
         savedPlaces = []
         accountPlaces = AccountPlaces()
         watchHistoryReportStatus = .nothingPlayedYet
+        for lookup in channelLookups.values { lookup.cancel() }
+        channelLookups.removeAll()
+        resolvedChannels.removeAll()
         subscribedChannels = []
         subscriptionsShelf = .pending
         likedVideosShelf = .pending
@@ -1496,25 +1501,68 @@ public final class AppState {
         return items
     }
 
-    /// The video's channel. Cards from the signed-in feeds often name the channel without its ID;
-    /// the video's public page has it.
-    /// A lookup already on its way is shared. A failure is noted in Diagnostics and returns nil.
+    /// Metadata can be incomplete or refused independently of the related feed and rating.
+    func videoContext(for video: YouTubeVideo) async throws -> VideoContext {
+        guard !isChangingAccount else { throw CancellationError() }
+        let asked = pageRequest()
+        let client = youTubeTV
+        async let metadata = try? client.videoMetadata(id: video.id, parts: [.details, .chapters])
+        async let next = try? client.video(id: video.id)
+        let (record, details) = await (metadata, next)
+        try Task.checkCancellation()
+        guard !isChangingAccount, asked.accountGeneration == accountGeneration else { throw CancellationError() }
+        let enriched = YouTubeTVMapping.enriched(video, metadata: record, details: details)
+        let related = details.map { details in
+            notePlaces(in: details.related.videos, from: asked)
+            return YouTubeTVMapping.videos(details.relatedCards, page: details.related).filter { $0.id != video.id }
+        }
+        if let channel = enriched.channel { resolvedChannels[video.id] = channel }
+        return VideoContext(video: enriched, rating: details?.rating, relatedVideos: related)
+    }
+
+    func channelPage(for channel: YouTubeChannel) async throws -> ChannelPage {
+        guard !isChangingAccount else { throw CancellationError() }
+        let asked = pageRequest()
+        let client = youTubeTV
+        async let metadata = try? client.channelMetadata(id: channel.id)
+        async let listing = try? client.channel(id: channel.id)
+        let (header, uploads) = await (metadata, listing)
+        try Task.checkCancellation()
+        guard !isChangingAccount, asked.accountGeneration == accountGeneration else { throw CancellationError() }
+        if let uploads { notePlaces(in: uploads.page.videos, from: asked) }
+        return YouTubeTVMapping.channelPage(channel, header: header, uploads: uploads)
+    }
+
+    func moreUploads(_ continuation: YouTubeTVContinuation, for channel: YouTubeChannel) async throws
+        -> (videos: [YouTubeVideo], continuation: YouTubeTVContinuation?) {
+        guard !isChangingAccount else { throw CancellationError() }
+        let asked = pageRequest()
+        let page = try await youTubeTV.loadMore(continuation)
+        try Task.checkCancellation()
+        guard !isChangingAccount, asked.accountGeneration == accountGeneration else { throw CancellationError() }
+        notePlaces(in: page.videos, from: asked)
+        return (YouTubeTVMapping.videos([], page: page, owner: channel), page.continuation)
+    }
+
+    /// Signed-in cards often name the channel without its ID. Share one lookup per missing owner.
     func channel(for video: YouTubeVideo) async -> YouTubeChannel? {
         if let channel = video.channel { return channel }
+        guard !isChangingAccount else { return nil }
         if let known = resolvedChannels[video.id] { return known }
         if let running = channelLookups[video.id] { return await running.value }
-        let client = publicBrowseClient
+        let client = youTubeTV
         let lookup = Task { () -> YouTubeChannel? in
-            do {
-                let channel = try await client.fetchVideoContext(videoID: video.id, relatedLimit: 0).channel
-                return channel.flatMap { $0.id.isEmpty ? nil : $0 }
-            } catch {
-                await DiagnosticsTrace.shared.addNote("channel lookup failed")
-                return nil
+            let metadata = try? await client.videoMetadata(id: video.id, parts: [.player])
+            if Task.isCancelled { return nil }
+            if let channel = YouTubeTVMapping.enriched(video, metadata: metadata).channel { return channel }
+            if let owner = try? await client.video(id: video.id).channel, !owner.id.isEmpty, !Task.isCancelled {
+                return YouTubeTVMapping.channel(owner)
             }
+            return nil
         }
         channelLookups[video.id] = lookup
         let channel = await lookup.value
+        guard !lookup.isCancelled else { return nil }
         channelLookups[video.id] = nil
         if let channel { resolvedChannels[video.id] = channel }
         return channel
@@ -1524,8 +1572,9 @@ public final class AppState {
     @ObservationIgnored private var channelLookups: [String: Task<YouTubeChannel?, Never>] = [:]
 
     func videoRating(id: String) async -> YouTubeTVRating {
-        guard activeAccount != nil else { return .none }
-        guard let details = try? await youTubeTV.video(id: id) else { return .none }
+        guard activeAccount != nil, !isChangingAccount else { return .none }
+        let generation = accountGeneration
+        guard let details = try? await youTubeTV.video(id: id), generation == accountGeneration else { return .none }
         return details.rating ?? .none
     }
 
@@ -1657,9 +1706,11 @@ public final class AppState {
                 lastResolveMs = resolved.resolveLatencyMs
                 ProfileTrace.event("resolved", ["ms": resolved.resolveLatencyMs])
 
-                // A video opened by a link may have gained its title while the stream was found.
-                let named = activeVideo ?? video
-                let duration = max(resolved.durationSeconds, video.durationSeconds)
+                // The playback response already has the player metadata. Never wait for a second
+                // lookup before starting an unknown video from a link or phone.
+                let named = YouTubeTVMapping.enriched(activeVideo ?? video, metadata: resolved.metadata)
+                activeVideo = named
+                let duration = max(resolved.durationSeconds, named.durationSeconds)
 
                 let effectiveStart: Double
                 if let pendingSeek = pendingLoungeSeekSeconds {
@@ -2222,18 +2273,11 @@ public final class AppState {
             explicitStartPosition: link.startSeconds
         )
         linkedVideoID = id
-        guard let details = try? await publicBrowseClient.fetchVideoContext(videoID: id, relatedLimit: 0),
-              !details.title.isEmpty, activeVideo?.id == id, activeVideo?.title.isEmpty == true else { return }
-        let named = YouTubeVideo(
-            id: id,
-            title: details.title,
-            channelID: details.channel?.id ?? "",
-            channelTitle: details.channel?.title ?? "",
-            descriptionText: details.descriptionText,
-            thumbnailURL: thumbnail,
-            durationSeconds: activeVideo?.durationSeconds ?? 0,
-            chapters: details.chapters
-        )
+        let cpn = activePlaybackCPN
+        guard let metadata = try? await youTubeTV.videoMetadata(id: id, parts: [.player]),
+              activePlaybackCPN == cpn, let current = activeVideo, current.id == id, current.title.isEmpty else { return }
+        let named = YouTubeTVMapping.enriched(current, metadata: metadata)
+        guard !named.title.isEmpty else { return }
         activeVideo = named
         await progressEngine.nameSessionVideo(named)
     }

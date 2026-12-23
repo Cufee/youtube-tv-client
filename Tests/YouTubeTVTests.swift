@@ -541,7 +541,9 @@ final class YouTubeTVTests: XCTestCase {
 
     @MainActor func testRecommendedSkipsHiddenAndOverlappingPagesWithoutLosingTheCursor() async throws {
         let (state, defaults) = try await recommendationState()
-        XCTAssertFalse(state.hideMovies)
+        XCTAssertTrue(state.hideMovies)
+        state.setHideMovies(false)
+        XCTAssertFalse(AppState(defaults: defaults, youTubeTV: state.youTubeTV).hideMovies)
         state.setHideMovies(true)
         XCTAssertTrue(AppState(defaults: defaults, youTubeTV: state.youTubeTV).hideMovies)
         let movie: [String: Any] = ["id": "film", "fixtureContentKind": "movie", "snippet": ["title": "North"]]
@@ -606,6 +608,7 @@ final class YouTubeTVTests: XCTestCase {
 
     @MainActor func testRestoringAMovieDuringRefillDoesNotCountItAsANewVideo() async throws {
         let (state, _) = try await recommendationState()
+        state.setHideMovies(false)
         let movie = ["id": "film", "fixtureContentKind": "movie"]
         await injectFault(path: "/fixture/recommendations?page=0", status: 200, body: ["items": [movie], "nextPage": 1])
         await injectFault(path: "/fixture/recommendations?page=1", status: 200, body: ["items": [movie], "nextPage": 2], delayMs: 350)

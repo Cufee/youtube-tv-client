@@ -267,7 +267,7 @@ public final class AppState {
     private(set) var stillWatchingLimit: StillWatchingLimit = .three
     public var hideShorts: Bool = false
     public var hideLiveContent: Bool = false
-    private(set) var hideMovies = false
+    private(set) var hideMovies: Bool
     public var sponsorBlockEnabled: Bool = true
     public var sponsorBlockCategories: Set<SponsorBlockCategory> = SponsorBlockCategory.defaultEnabled
 
@@ -472,7 +472,7 @@ public final class AppState {
         }
         self.hideShorts = defaults.bool(forKey: "filter_hide_shorts")
         self.hideLiveContent = defaults.bool(forKey: "filter_hide_live")
-        self.hideMovies = defaults.bool(forKey: "filter_hide_movies")
+        self.hideMovies = defaults.object(forKey: "filter_hide_movies") as? Bool ?? true
         if defaults.object(forKey: "sponsorblock_enabled") != nil {
             self.sponsorBlockEnabled = defaults.bool(forKey: "sponsorblock_enabled")
         } else {
@@ -668,7 +668,7 @@ public final class AppState {
             accountPlaces = AccountPlaces()
             setHideShorts(false)
             setHideLiveContent(false)
-            setHideMovies(false)
+            setHideMovies(true)
         }
 
         if let homeIdx = args.firstIndex(of: "--home-playlist"), homeIdx + 1 < args.count {

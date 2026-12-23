@@ -168,20 +168,26 @@ final class BrowsePaginationTests: XCTestCase {
             YouTubeTVSection(title: nil, items: [
                 .video(YouTubeTVVideo(id: "first", title: "Original", durationSeconds: 90)),
                 .video(YouTubeTVVideo(id: "second", title: " ")),
+                .video(YouTubeTVVideo(id: "third", title: "Third")),
             ]),
             YouTubeTVSection(title: nil, items: [
                 .video(YouTubeTVVideo(id: "second", title: "Second")),
-                .video(YouTubeTVVideo(id: "first", title: "Duplicate", channelID: "UCguest", channelTitle: "Guest")),
+                .video(YouTubeTVVideo(id: "first", title: "Duplicate", channelID: "UCguest", channelTitle: "Guest", isLive: true)),
+                .video(YouTubeTVVideo(id: "third", title: "Copy", channelTitle: "Creator", isShort: true)),
             ]),
         ])
         let owner = YouTubeChannel(id: "UChost", title: "Host", avatarURL: "https://yt3.ggpht.com/host")
         let uploads = YouTubeTVMapping.videos([], page: page, owner: owner)
-        XCTAssertEqual(uploads.map(\.title), ["Original", "Second"])
+        XCTAssertEqual(uploads.map(\.title), ["Original", "Second", "Third"])
         XCTAssertEqual(uploads.first?.durationSeconds, 90)
-        XCTAssertEqual(uploads.map(\.channelID), ["UCguest", owner.id])
-        XCTAssertEqual(uploads.first?.channelTitle, "Guest")
-        XCTAssertNil(uploads.first?.channelAvatarURL)
-        XCTAssertEqual(YouTubeTVMapping.videos([], page: page).first?.channelID, "UCguest")
+        XCTAssertEqual(uploads.map(\.channelID), ["UCguest", owner.id, owner.id])
+        XCTAssertEqual(uploads.map(\.channelTitle), ["Guest", "Host", "Creator"])
+        XCTAssertEqual(uploads.map(\.channelAvatarURL), [nil, owner.avatarURL, nil])
+        XCTAssertEqual(uploads.map(\.isLive), [true, false, false])
+        XCTAssertEqual(uploads.map(\.isShort), [false, false, true])
+        let related = YouTubeTVMapping.videos([], page: page)
+        XCTAssertEqual(related.first?.channelID, "UCguest")
+        XCTAssertEqual(related.last?.channelTitle, "Creator")
     }
 
     /// A video listed under two topics is shown once, as the first copy. Where only the later
@@ -209,6 +215,7 @@ final class BrowsePaginationTests: XCTestCase {
                           badges: [["metadataBadgeRenderer": ["style": "BADGE_STYLE_TYPE_LIVE_NOW", "label": "LIVE"]]]),
             videoRenderer("vr_overlay_only", length: nil, views: "Scheduled",
                           overlays: [["thumbnailOverlayTimeStatusRenderer": ["style": "LIVE", "text": ["simpleText": "LIVE"]]]]),
+            ["tileRenderer": ["contentId": "vr_watching_only", "metadata": ["tileMetadataRenderer": ["title": ["simpleText": "First tile"]]]]],
             videoRenderer("vr_watching_only", length: nil, views: "812 watching"),
             lockup("lvm_live", badge: ["text": "LIVE", "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE"], meta: ["2.1K watching"]),
             videoCard("vcr_live", metadata: "Card Channel", badges: [["metadataBadgeRenderer": ["label": "LIVE"]]]),
@@ -239,17 +246,22 @@ final class BrowsePaginationTests: XCTestCase {
         let videos = items.filter { $0.id.hasPrefix("lvm_") }
         XCTAssertEqual(videos.map(\.durationSeconds), [0, 3725])
         XCTAssertEqual(videos.first?.viewCountLabel, "2.1K watching")
-        XCTAssertEqual(items.first { $0.id == "vr_watching_only" }?.contentKindSource, "watching_label")
+        let duplicate = try XCTUnwrap(items.first { $0.id == "vr_watching_only" })
+        XCTAssertEqual(duplicate.title, "First tile")
+        XCTAssertEqual(duplicate.channelTitle, "Channel")
+        XCTAssertEqual(duplicate.contentKindSource, "watching_label")
     }
 
     func testUnknownTileSurvivesWithoutPromotingAdsOrPlaylists() async throws {
         let items = try await cards([
             ["adSlotRenderer": ["content": videoRenderer("advert")]],
             ["tileRenderer": ["contentId": "fixture_008", "metadata": ["tileMetadataRenderer": ["title": ["simpleText": "No signal"]]]]],
+            ["tileRenderer": ["contentId": "UCabcdefghi", "metadata": ["tileMetadataRenderer": ["title": ["simpleText": "Video"]]]]],
+            ["tileRenderer": ["contentId": "UC1234567890123456789012", "metadata": ["tileMetadataRenderer": ["title": ["simpleText": "Channel"]]]]],
             lockup("playlist", contentType: "LOCKUP_CONTENT_TYPE_PLAYLIST", badge: [:], meta: []),
             ["playlistVideoRenderer": ["videoId": "fixture_009", "title": ["simpleText": "In a list"], "lengthSeconds": "497"]],
         ])
-        XCTAssertEqual(items.map(\.id), ["fixture_008", "fixture_009"])
+        XCTAssertEqual(items.map(\.id), ["fixture_008", "UCabcdefghi", "fixture_009"])
         XCTAssertEqual(items.first?.contentKind, "unknown")
         XCTAssertNil(items.first?.contentKindSource)
         XCTAssertEqual(items.last?.durationSeconds, 497)

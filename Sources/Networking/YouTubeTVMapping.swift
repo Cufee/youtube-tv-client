@@ -4,7 +4,11 @@ import YouTubeTVKit
 /// Converts what YouTubeTVKit reports into the app's own models.
 enum YouTubeTVMapping {
     private static func text(_ values: String?...) -> String? {
-        values.compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
+        firstText(values)
+    }
+
+    private static func firstText(_ values: [String?]) -> String? {
+        values.lazy.compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
     }
 
     private static func image(_ thumbnails: [YouTubeTVThumbnail]) -> String? {
@@ -21,35 +25,37 @@ enum YouTubeTVMapping {
         for id in listed.map(\.id) + cards.map(\.id) where !id.isEmpty && seen.insert(id).inserted {
             let copies = cardsByID[id] ?? []
             let listings = listingsByID[id] ?? []
-            guard !copies.contains(where: { $0.isPlayable == false }) else { continue }
-            let item = listings.first { text($0.title) != nil } ?? listings.first
-            let card = copies.first { text($0.title) != nil } ?? copies.first
-            guard let title = text(card?.title, item?.title) else { continue }
-            let linked = copies.first { text($0.channelID) != nil }
-            let listedOwner = listings.first { text($0.channelID) != nil }
-            let link = text(linked?.channelID, listedOwner?.channelID)
+            guard !copies.contains(where: { $0.isPlayable == false }),
+                  let title = firstText(copies.map(\.title) + listings.map(\.title)) else { continue }
+            let owners = copies.map { (id: text($0.channelID), name: text($0.channelTitle)) }
+                + listings.map { (id: text($0.channelID), name: text($0.channelTitle)) }
+            let link = owners.first { $0.id != nil }?.id
             let channelID = link ?? owner?.id ?? ""
             let channel = owner?.id == channelID ? owner : nil
-            let byline = text(linked?.channelTitle, text(listedOwner?.channelID) == link ? listedOwner?.channelTitle : nil,
-                              text(card?.channelID) == nil ? card?.channelTitle : nil, text(item?.channelID) == nil ? item?.channelTitle : nil)
+            let byline = owners.first { $0.id == link && $0.name != nil }?.name
+                ?? owners.first { $0.id == nil && $0.name != nil }?.name
             let avatar = copies.first { $0.ownerAvatar != nil && text($0.channelID) == link }?.ownerAvatar
             // A byline can credit a different channel without linking it. An explicit ID wins.
             let usePageAvatar = link != nil || byline == nil
                 || byline?.compare(channel?.title ?? "", options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+            let kinds = copies.map(\.contentKind)
+            let kind = kinds.first { $0.kind == "short" || $0.kind == "stream" }
+                ?? kinds.first { $0.kind != "unknown" } ?? kinds.first
+            let duration = (copies.compactMap(\.durationSeconds) + listings.compactMap(\.durationSeconds)).first { $0 > 0 }
             var result = YouTubeVideo(
                 id: id, title: title, channelID: channelID,
                 channelTitle: byline ?? channel?.title ?? "",
                 channelAvatarURL: avatar?.url.absoluteString ?? (usePageAvatar ? channel?.avatarURL : nil),
-                thumbnailURL: card.flatMap { image($0.thumbnails) } ?? item?.thumbnailURL?.absoluteString
+                thumbnailURL: image(copies.flatMap(\.thumbnails)) ?? listings.compactMap(\.thumbnailURL).first?.absoluteString
                     ?? PublicYouTubeBrowseClient.standardYouTubeThumbnail(videoID: id, hd: false),
-                durationSeconds: card?.durationSeconds ?? item?.durationSeconds ?? 0,
-                publishedLabel: text(card?.publishedLabel, item?.publishedLabel) ?? "",
-                viewCountLabel: text(card?.viewCountLabel, item?.viewCountLabel) ?? "",
-                isLive: card?.contentKind.kind == "stream" || item?.isLive == true,
-                isShort: card?.contentKind.kind == "short" || item?.isShort == true
+                durationSeconds: duration ?? 0,
+                publishedLabel: firstText(copies.map(\.publishedLabel) + listings.map(\.publishedLabel)) ?? "",
+                viewCountLabel: firstText(copies.map(\.viewCountLabel) + listings.map(\.viewCountLabel)) ?? "",
+                isLive: kinds.contains { $0.kind == "stream" } || listings.contains(where: \.isLive),
+                isShort: kinds.contains { $0.kind == "short" } || listings.contains(where: \.isShort)
             )
-            result.contentKind = card?.contentKind.kind
-            result.contentKindSource = card?.contentKind.source
+            result.contentKind = kind?.kind
+            result.contentKindSource = kind?.source
             videos.append(result)
         }
         return videos

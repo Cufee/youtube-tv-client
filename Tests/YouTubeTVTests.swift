@@ -945,18 +945,23 @@ final class YouTubeTVTests: XCTestCase {
         app.setHideShorts(true)
         app.setHideLiveContent(true)
         let current = YouTubeVideo(id: "current", title: "Selected", channelTitle: "", descriptionText: "New details #shorts")
-        let queue = [current,
-                     YouTubeVideo(id: "short", title: "Short", channelTitle: "", isShort: true),
-                     YouTubeVideo(id: "live", title: "Live", channelTitle: "", isLive: true),
-                     YouTubeVideo(id: "next", title: "Next", channelTitle: "")]
-        app.startPlayback(video: current, queue: queue)
-        XCTAssertEqual(app.activeQueue.map(\.id), [current.id, "next"])
-        let next = PlayerUXLogic.upNextVideo(phase: .ended(.verifiedAudioVideoEnd), currentVideoID: current.id,
-                                            queue: app.activeQueue, isSeekingOrRecovering: false)
-        XCTAssertEqual(next?.id, "next")
-        app.playNextInQueue()
-        XCTAssertEqual(app.activeVideo?.id, "next")
-        XCTAssertEqual(app.activeQueue.map(\.id), ["next"])
+        let card = YouTubeVideo(id: current.id, title: "Selected", channelTitle: "")
+        for entry in [current, card] {
+            let queue = [entry,
+                         YouTubeVideo(id: "short", title: "Short", channelTitle: "", isShort: true),
+                         YouTubeVideo(id: "live", title: "Live", channelTitle: "", isLive: true),
+                         YouTubeVideo(id: "next", title: "Next", channelTitle: "")]
+            app.startPlayback(video: current, queue: queue)
+            XCTAssertEqual(app.activeQueue.map(\.id), [current.id, "next"])
+            XCTAssertEqual(app.activeQueue.first, current)
+            let next = PlayerUXLogic.upNextVideo(phase: .ended(.verifiedAudioVideoEnd), currentVideoID: current.id,
+                                                queue: app.activeQueue, isSeekingOrRecovering: false)
+            XCTAssertEqual(next?.id, "next")
+            app.playNextInQueue()
+            XCTAssertEqual(app.activeVideo?.id, "next")
+            XCTAssertEqual(app.activeQueue.map(\.id), ["next"])
+            XCTAssertNil(app.previousVideoForRestartCommand)
+        }
         app.exitPlayback()
     }
 

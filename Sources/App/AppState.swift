@@ -1617,6 +1617,14 @@ public final class AppState {
         }
     }
 
+    private func setPlayingVideo(_ video: YouTubeVideo) {
+        activeVideo = video
+        // Details or playback can reveal a Short. Keep its position for Next and filter it on advance.
+        for index in activeQueue.indices where activeQueue[index].id == video.id {
+            activeQueue[index] = video
+        }
+    }
+
     public func startPlayback(video: YouTubeVideo, queue: [YouTubeVideo] = [], explicitStartPosition: Double? = nil) {
         guard !isChangingAccount else { return }
         pauseRequested = false
@@ -1640,9 +1648,8 @@ public final class AppState {
         linkedVideoID = nil
         refreshDisplayOutput()
         playbackOptions = nil
-        activeVideo = video
-        // Details can reveal a Short after selection. Next still needs the current position.
         activeQueue = queue.filter { $0.id == video.id || isVisible($0) }
+        setPlayingVideo(video)
         activeStream = nil
         chosenQualityLabel = nil
         activeSponsorSegments = []
@@ -1720,7 +1727,7 @@ public final class AppState {
                 // The playback response already has the player metadata. Never wait for a second
                 // lookup before starting an unknown video from a link or phone.
                 let named = YouTubeTVMapping.enriched(activeVideo ?? video, metadata: resolved.metadata)
-                activeVideo = named
+                setPlayingVideo(named)
                 let duration = max(resolved.durationSeconds, named.durationSeconds)
 
                 let effectiveStart: Double
@@ -2289,7 +2296,7 @@ public final class AppState {
               activePlaybackCPN == cpn, let current = activeVideo, current.id == id, current.title.isEmpty else { return }
         let named = YouTubeTVMapping.enriched(current, metadata: metadata)
         guard !named.title.isEmpty else { return }
-        activeVideo = named
+        setPlayingVideo(named)
         await progressEngine.nameSessionVideo(named)
     }
 

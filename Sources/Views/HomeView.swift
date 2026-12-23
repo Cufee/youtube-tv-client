@@ -131,11 +131,11 @@ struct HomeView: View {
     /// has focus, focus moves to the first new video (the last one, if the page brought none),
     /// since the button goes away.
     private func retryRecommendationPage() {
-        let shown = appState.recommendedVideos.count
+        let shown = Set(appState.recommendedVideos.map(\.id))
         Task {
             await appState.loadMoreRecommendations(viewerRetry: true)
             let videos = appState.recommendedVideos
-            guard !appState.recommendationPagingStopped, let target = videos.count > shown ? videos[shown] : videos.last,
+            guard !appState.recommendationPagingStopped, let target = videos.first(where: { !shown.contains($0.id) }) ?? videos.last,
                   focusModel?.focused == Self.recommendationsPageRetryID else { return }
             let id = RowGroupedVideoGrid.itemID(gridID: Self.recommendationsGridID, videoID: target.id)
             // Bound now, focused once the update that shows the card has run (see the grid's onChange).
@@ -144,23 +144,17 @@ struct HomeView: View {
         }
     }
 
-    private var recommendationsPending: Bool {
-        guard appState.activeAccount != nil else { return false }
-        if case .pending = appState.homeRecommendations { return true }
-        return false
-    }
-
     private var playbackQueue: [YouTubeVideo] {
         appState.recommendedVideos.isEmpty ? appState.homeFeedVideos : appState.recommendedVideos
     }
 
     var body: some View {
-        // Recommendations follow Continue Watching when the account has them. The topic bar and
-        // today's public feed stay available as the fallback when it does not.
+        let videos = appState.recommendedVideos
+        let showTopics = videos.isEmpty && !appState.homeRecommendations.isPending && !appState.hasMoreRecommendations
         PageScroll(rowModel: pageRows) {
             // The topics are the page's first row and scroll away with it, as a tvOS top bar
             // does: focus on them brings the page back to its start.
-            if !recommendationsPending && appState.recommendedVideos.isEmpty {
+            if showTopics {
                 HomeTopTopicAndFilterBar(
                     categories: appState.visibleHomeCategories,
                     selectedCategory: appState.selectedHomeCategory,
@@ -171,20 +165,20 @@ struct HomeView: View {
                     onToggleHideShorts: { appState.setHideShorts(!appState.hideShorts) },
                     onToggleHideLive: { appState.setHideLiveContent(!appState.hideLiveContent) }
                 )
-            }
-            if recommendationsPending {
+                if let selectedCategory = appState.selectedHomeCategory {
+                    selectedCategoryFeed(selectedCategory)
+                } else {
+                    allHomeFeed
+                }
+            } else if videos.isEmpty && !appState.recommendationPagingStopped {
                 PageSection(title: "Recommended") {
                     ShelfSkeleton()
                         .holdsPageFocus("home_recommendations_loading")
                         .accessibilityLabel("Loading recommendations")
                 }
-            } else if !appState.recommendedVideos.isEmpty {
-                if isHomeTab { continueWatchingShelf(appState.continueWatchingVideos) }
-                recommendationFeed
-            } else if let selectedCategory = appState.selectedHomeCategory {
-                selectedCategoryFeed(selectedCategory)
             } else {
-                allHomeFeed
+                if isHomeTab { continueWatchingShelf(appState.continueWatchingVideos) }
+                recommendationFeed(videos)
             }
         }
         .navigationDestination(item: $selectedVideoForDetails) { video in
@@ -213,10 +207,10 @@ struct HomeView: View {
             focusModel?.request(id)
             focusAfterPlayer = id
         })
-        .onChange(of: recommendationsPending) { wasPending, isPending in
+        .onChange(of: showTopics) { _, showing in
             // An empty response reveals the fallback after Home appeared. Its topic bar must make
             // the same initial focus claim it would have made if it had been visible at launch.
-            if wasPending && !isPending && appState.recommendedVideos.isEmpty && !railHasFocus {
+            if showing && !railHasFocus {
                 allChipFocused = true
             }
         }
@@ -418,8 +412,7 @@ struct HomeView: View {
     /// The account's recommendation feed. Focusing its final row requests the next page; the
     /// existing cards keep their stable IDs, so focus stays on the card the viewer chose.
     @ViewBuilder
-    private var recommendationFeed: some View {
-        let videos = appState.recommendedVideos
+    private func recommendationFeed(_ videos: [YouTubeVideo]) -> some View {
         let nearEnd = Set(videos.suffix(4).map(\.id))
         PageSection(title: "Recommended") {
             RowGroupedVideoGrid(
@@ -440,11 +433,11 @@ struct HomeView: View {
                 recommendationsFocusAfterRetry = nil
                 pageFocus?.wrappedValue = id
             }
-            if appState.recommendationPagingStopped {
+            if let stop = appState.recommendationPageStop {
                 let loading = appState.isLoadingMoreRecommendations
                 SectionMessage(
-                    text: loading ? "" : LoadFailure.message("more recommendations"),
-                    actionTitle: loading ? "Loading…" : "Try Again",
+                    text: !loading && stop == .failed ? LoadFailure.message("more recommendations") : "",
+                    actionTitle: loading ? "Loading…" : (stop == .failed ? "Try Again" : "Load More"),
                     actionIdentifier: Self.recommendationsPageRetryID
                 ) {
                     retryRecommendationPage()

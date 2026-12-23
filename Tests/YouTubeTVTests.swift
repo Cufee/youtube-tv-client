@@ -58,7 +58,7 @@ final class YouTubeTVTests: XCTestCase {
         _ = try? await URLSession.shared.data(for: req)
     }
 
-    private func requestCount(_ path: String) async -> Int {
+    nonisolated(nonsending) private func requestCount(_ path: String) async -> Int {
         guard let (data, _) = try? await URLSession.shared.data(from: fixtureBaseURL.appendingPathComponent("debug/requests")),
               let counts = try? JSONSerialization.jsonObject(with: data) as? [String: Int] else { return -1 }
         return counts[path] ?? 0
@@ -526,6 +526,70 @@ final class YouTubeTVTests: XCTestCase {
         await appState.switchAccount(to: "acct_b")
         feed = await appState.homeRecommendations
         guard case .empty = feed else { return XCTFail("Expected Account B's empty feed, got \(feed)") }
+    }
+
+    @MainActor func testRecommendedSkipsHiddenAndOverlappingPagesWithoutLosingTheCursor() async throws {
+        guard await isFixtureReachable() else { throw XCTSkip("Fixture server not running") }
+        await resetFixture()
+        let client = FixtureYouTubeTVClient(baseURL: fixtureBaseURL, signedInAs: "acct_a")
+        let name = "YouTubeTVTests.MovieFilter.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let state = AppState(defaults: defaults, publicBrowseClient: PublicYouTubeBrowseClient(baseURL: fixtureBaseURL), youTubeTV: client)
+        XCTAssertFalse(state.hideMovies)
+        state.setHideMovies(true)
+        XCTAssertTrue(AppState(defaults: defaults, youTubeTV: client).hideMovies)
+        let movie: [String: Any] = ["id": "film", "fixtureContentKind": "movie", "snippet": ["title": "North"]]
+        let unknown: [String: Any] = ["id": "episode", "snippet": ["title": "Movie Night, Episode 2"], "contentDetails": ["duration": "PT2H"]]
+        let ordinary: [String: Any] = ["id": "review", "fixtureContentKind": "video", "snippet": ["title": "North: Movie Review"]]
+        await injectFault(path: "/fixture/recommendations?page=0", status: 200, body: ["items": [movie], "nextPage": 1])
+        await injectFault(path: "/fixture/recommendations?page=1", status: 200, body: ["items": [movie, unknown], "nextPage": 2])
+        await injectFault(path: "/fixture/recommendations?page=2", status: 200, body: ["items": [unknown, movie], "nextPage": 3])
+        await injectFault(path: "/fixture/recommendations?page=3", status: 410)
+
+        await state.switchAccount(to: "acct_a")
+        XCTAssertEqual(state.recommendedVideos.map(\.id), ["episode"])
+        await state.loadMoreRecommendations()
+        XCTAssertTrue(state.recommendationPagingStopped)
+        XCTAssertEqual(state.recommendedVideos.map(\.id), ["episode"])
+
+        await injectFault(path: "/fixture/recommendations?page=3", status: 200, body: ["items": [ordinary], "nextPage": 1])
+        await state.loadMoreRecommendations(viewerRetry: true)
+        XCTAssertEqual(state.recommendedVideos.map(\.id), ["episode", "review"])
+        XCTAssertFalse(state.hasMoreRecommendations, "A cursor from an earlier page ends the list")
+        let count = await requestCount("/fixture/recommendations")
+        XCTAssertEqual(count, 5, "Retry starts at the first failed page")
+        state.setHideMovies(false)
+        XCTAssertEqual(state.recommendedVideos.map(\.id), ["film", "episode", "review"])
+        await resetFixture()
+    }
+
+    @MainActor func testLaterMovieSignalOnlyRemovesTheVideoFromRecommended() async throws {
+        guard await isFixtureReachable() else { throw XCTSkip("Fixture server not running") }
+        await resetFixture()
+        let client = FixtureYouTubeTVClient(baseURL: fixtureBaseURL, signedInAs: "acct_a")
+        let name = "YouTubeTVTests.LateMovie.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let state = AppState(defaults: defaults, publicBrowseClient: PublicYouTubeBrowseClient(baseURL: fixtureBaseURL), youTubeTV: client)
+        let first: [String: Any] = ["id": "vid_alpine_4k", "snippet": ["title": "First title"]]
+        let movie = ["id": "vid_alpine_4k", "fixtureContentKind": "movie"]
+        let next = ["id": "vid_synth_lab", "snippet": ["title": "Synth"]] as [String: Any]
+        await injectFault(path: "/fixture/recommendations?page=0", status: 200, body: ["items": [first], "nextPage": 1])
+        await injectFault(path: "/fixture/recommendations?page=1", status: 200, body: ["items": [movie, next], "nextPage": 2])
+        await injectFault(path: "/fixture/history?page=0", status: 200, body: ["items": [movie]])
+        state.setHideMovies(true)
+        await state.switchAccount(to: "acct_a")
+        XCTAssertEqual(state.recommendedVideos.map(\.id), ["vid_alpine_4k"])
+        await state.loadMoreRecommendations()
+        XCTAssertEqual(state.recommendedVideos.map(\.id), ["vid_synth_lab"], "A replacement is a new visible card even if the count stays the same")
+        let history = state.filterShelf(state.watchHistory).items
+        XCTAssertEqual(history.first?.contentKind, "movie")
+        XCTAssertEqual(state.filterVideos(history).map(\.id), ["vid_alpine_4k"])
+        XCTAssertTrue(state.filterShelf(state.likedVideosShelf).items.contains { $0.id == "vid_alpine_4k" })
+        state.setHideMovies(false)
+        XCTAssertEqual(state.recommendedVideos.map(\.title), ["First title", "Synth"])
+        await resetFixture()
     }
 
     // MARK: 5. YouTube Lounge Protocol & Bidirectional Player Control

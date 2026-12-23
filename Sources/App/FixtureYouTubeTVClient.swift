@@ -393,7 +393,8 @@ public actor FixtureYouTubeTVClient: YouTubeTVClient {
             isLive: isLive,
             isShort: !isLive && (YouTubeVideo.containsShortHashtag(title) || (duration > 0 && duration <= 61)),
             watchPercent: watch?["percent"] as? Int,
-            resumePositionSeconds: watch?["resumeSeconds"] as? Double
+            resumePositionSeconds: watch?["resumeSeconds"] as? Double,
+            contentKind: .init(kind: item["fixtureContentKind"] as? String ?? "unknown")
         )
     }
 

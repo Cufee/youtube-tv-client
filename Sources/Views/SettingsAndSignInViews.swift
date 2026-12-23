@@ -190,7 +190,7 @@ struct SettingsView: View {
     @State private var describedRow: Row = .account
 
     enum Row: Hashable {
-        case account, home, hideShorts, hideLive, sponsorBlock, sponsorBlockCategories, autoplay, stillWatching, allowHDR, tvCode, diagnostics
+        case account, home, hideShorts, hideLive, hideMovies, sponsorBlock, sponsorBlockCategories, autoplay, stillWatching, allowHDR, tvCode, diagnostics
     }
 
     var body: some View {
@@ -250,6 +250,20 @@ struct SettingsView: View {
                 .remoteFocused($focusedRow, equals: .hideLive)
                 .settingsSwitchRow()
                 .pageItem("settings_toggle_hide_live")
+
+                Toggle(isOn: Binding(
+                    get: { appState.hideMovies },
+                    set: { appState.setHideMovies($0) }
+                )) {
+                    Label {
+                        Text("Hide Movies")
+                    } icon: {
+                        SettingGlyph(on: "eye.slash.fill", off: "eye", isOn: appState.hideMovies)
+                    }
+                }
+                .remoteFocused($focusedRow, equals: .hideMovies)
+                .settingsSwitchRow()
+                .pageItem("settings_toggle_hide_movies")
             }
 
             Section("SponsorBlock") {
@@ -341,6 +355,7 @@ struct SettingsView: View {
         case .home: return "Home Opens \(appState.homeDestination.displayTitle)"
         case .hideShorts: return appState.hideShorts ? "Shorts Are Hidden" : "Shorts Are Shown"
         case .hideLive: return appState.hideLiveContent ? "Live Is Hidden" : "Live Is Shown"
+        case .hideMovies: return appState.hideMovies ? "Movies Are Hidden" : "Movies Are Shown"
         case .sponsorBlock: return appState.sponsorBlockEnabled ? "Sponsored Segments Are Skipped" : "Sponsored Segments Play"
         case .sponsorBlockCategories: return "SponsorBlock Categories"
         case .autoplay: return appState.autoplayQueue ? "Autoplay Is On" : "Autoplay Is Off"
@@ -365,6 +380,8 @@ struct SettingsView: View {
             return "Leaves Shorts out of Home, Search, channels, and Subscriptions."
         case .hideLive:
             return "Leaves out live streams, upcoming premieres, and the Live topic."
+        case .hideMovies:
+            return "Hides movies only in Recommended. You can still find them in Search, History, and Library."
         case .sponsorBlock:
             return "Jumps past sponsor reads during playback, using the community’s SponsorBlock list."
         case .sponsorBlockCategories:

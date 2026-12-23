@@ -129,7 +129,7 @@ enum YouTubeTVMapping {
     }
 
     static func video(_ video: YouTubeTVVideo) -> YouTubeVideo {
-        YouTubeVideo(
+        var result = YouTubeVideo(
             id: video.id,
             title: video.title,
             channelID: video.channelID ?? "",
@@ -141,6 +141,9 @@ enum YouTubeTVMapping {
             isLive: video.isLive,
             isShort: video.isShort
         )
+        result.contentKind = video.contentKind.kind
+        result.contentKindSource = video.contentKind.source
+        return result
     }
 
     static func channel(_ channel: YouTubeTVChannel) -> YouTubeChannel {

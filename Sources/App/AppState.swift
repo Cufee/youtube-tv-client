@@ -200,10 +200,20 @@ public final class SearchCatalog {
 
 /// The signed-in account's recommendation feed, as the Home page shows it.
 public struct RecommendationFeed: Equatable, Sendable {
-    public let page: YouTubeTVPage
+    public private(set) var page: YouTubeTVPage
+    private var followed: Set<YouTubeTVContinuation> = []
 
     public init(page: YouTubeTVPage) {
         self.page = page
+    }
+
+    var continuation: YouTubeTVContinuation? {
+        page.continuation.flatMap { followed.contains($0) ? nil : $0 }
+    }
+
+    mutating func append(_ more: YouTubeTVPage, after continuation: YouTubeTVContinuation) {
+        followed.insert(continuation)
+        page = page.appendingUniqueVideos(more)
     }
 }
 
@@ -239,6 +249,7 @@ public final class AppState {
     private(set) var stillWatchingLimit: StillWatchingLimit = .three
     public var hideShorts: Bool = false
     public var hideLiveContent: Bool = false
+    private(set) var hideMovies = false
     public var sponsorBlockEnabled: Bool = true
     public var sponsorBlockCategories: Set<SponsorBlockCategory> = SponsorBlockCategory.defaultEnabled
 
@@ -256,9 +267,9 @@ public final class AppState {
     public private(set) var homeRecommendations: ShelfLoadState<RecommendationFeed> =
         .empty(reason: "Sign in to see videos recommended for you.")
     public private(set) var isLoadingMoreRecommendations = false
-    /// True once the next recommendation page has failed for good: YouTube rejected it, or the
-    /// network stayed down through every automatic retry. Only Try Again asks for it then.
-    public private(set) var recommendationPagingStopped = false
+    enum RecommendationPageStop { case failed, noNewVideos }
+    private(set) var recommendationPageStop: RecommendationPageStop?
+    public var recommendationPagingStopped: Bool { recommendationPageStop != nil }
     /// Failed attempts in a row at the next recommendation page, and the retry scheduled after
     /// the last one. A viewer on the last row has no focus move left that would ask again.
     private var recommendationPageFailures = 0
@@ -439,6 +450,7 @@ public final class AppState {
         }
         self.hideShorts = defaults.bool(forKey: "filter_hide_shorts")
         self.hideLiveContent = defaults.bool(forKey: "filter_hide_live")
+        self.hideMovies = defaults.bool(forKey: "filter_hide_movies")
         if defaults.object(forKey: "sponsorblock_enabled") != nil {
             self.sponsorBlockEnabled = defaults.bool(forKey: "sponsorblock_enabled")
         } else {
@@ -634,6 +646,7 @@ public final class AppState {
             accountPlaces = AccountPlaces()
             setHideShorts(false)
             setHideLiveContent(false)
+            setHideMovies(false)
         }
 
         if let homeIdx = args.firstIndex(of: "--home-playlist"), homeIdx + 1 < args.count {
@@ -668,11 +681,12 @@ public final class AppState {
         }
     }
 
-    // MARK: - Content Filters (Hide Shorts / Hide Live) & SponsorBlock Preferences
+    // MARK: - Content Filters & SponsorBlock Preferences
 
     public func setHideShorts(_ hide: Bool) {
         hideShorts = hide
         defaults.set(hide, forKey: "filter_hide_shorts")
+        if hide { refillEmptyRecommendations() }
     }
 
     public func setHideLiveContent(_ hide: Bool) {
@@ -680,6 +694,22 @@ public final class AppState {
         defaults.set(hide, forKey: "filter_hide_live")
         if hide, selectedHomeCategory == .live {
             selectedHomeCategory = nil
+        }
+        if hide { refillEmptyRecommendations() }
+    }
+
+    func setHideMovies(_ hide: Bool) {
+        hideMovies = hide
+        defaults.set(hide, forKey: "filter_hide_movies")
+        if hide { refillEmptyRecommendations() }
+    }
+
+    private func refillEmptyRecommendations() {
+        guard hasMoreRecommendations else { return }
+        let generation = loadGeneration
+        Task {
+            guard generation == loadGeneration, recommendedVideos.isEmpty else { return }
+            await loadMoreRecommendations()
         }
     }
 
@@ -768,14 +798,15 @@ public final class AppState {
 
     /// The recommendation feed as one deduplicated grid, respecting the viewer's filters.
     public var recommendedVideos: [YouTubeVideo] {
-        guard case .loaded(let feeds) = homeRecommendations, let page = feeds.first?.page else { return [] }
-        var seen = Set<String>()
-        return filterVideos(page.videos.map(YouTubeTVMapping.video)).filter { seen.insert($0.id).inserted }
+        guard let page = homeRecommendations.items.first?.page else { return [] }
+        let videos = page.videos
+        // Another copy of the same video in a different shelf can carry the only movie signal.
+        var excluded = hideMovies ? Set(videos.lazy.filter(\.isMovie).map(\.id)) : []
+        return filterVideos(videos.map(YouTubeTVMapping.video)).filter { excluded.insert($0.id).inserted }
     }
 
     public var hasMoreRecommendations: Bool {
-        guard case .loaded(let feeds) = homeRecommendations else { return false }
-        return feeds.first?.page.continuation != nil
+        homeRecommendations.items.first?.continuation != nil
     }
 
     /// Blended, deduplicated YouTube Home feed across visible categories, respecting Hide Shorts / Hide Live.
@@ -1003,6 +1034,8 @@ public final class AppState {
         loadGeneration += 1
         let gen = loadGeneration
         let asked = pageRequest()
+        if activeAccount != nil { homeRecommendations = .pending }
+        isLoadingMoreRecommendations = false
         resetRecommendationPageRetry()
 
         await DiagnosticsTrace.shared.recordAccountState(
@@ -1039,7 +1072,6 @@ public final class AppState {
             subscriptionsShelf = .pending
             likedVideosShelf = .pending
             playlistsShelf = .pending
-            homeRecommendations = .pending
             recommendationsTask = Task { try await self.youTubeTV.homeFeed() }
             subscriptionsTask = Task { try await self.youTubeTV.subscriptions() }
             playlistsTask = Task { try await self.youTubeTV.savedPlaylists() }
@@ -1183,9 +1215,10 @@ public final class AppState {
             guard generation == loadGeneration else { return }
             notePlaces(in: page.videos, from: asked)
             debugLog.record(.recommendations, .succeeded)
-            homeRecommendations = page.items.isEmpty
+            homeRecommendations = page.items.isEmpty && page.continuation == nil
                 ? .empty(reason: "No recommendations right now.")
                 : .loaded([RecommendationFeed(page: page)])
+            if recommendedVideos.isEmpty { await loadMoreRecommendations() }
         } catch {
             guard generation == loadGeneration else { return }
             debugLog.failed(.recommendations, error)
@@ -1227,37 +1260,40 @@ public final class AppState {
         }
     }
 
-    /// Adds the next recommendation page when focus reaches the end of the current one, or when
-    /// the viewer chooses Try Again (`viewerRetry`) after paging stopped.
     public func loadMoreRecommendations(viewerRetry: Bool = false) async {
         guard !isChangingAccount, !isLoadingMoreRecommendations, viewerRetry || !recommendationPagingStopped else { return }
-        guard case .loaded(let feeds) = homeRecommendations, let feed = feeds.first,
-              let continuation = feed.page.continuation else { return }
+        guard var feed = homeRecommendations.items.first, feed.continuation != nil else { return }
         let gen = loadGeneration
-        let isRetry = viewerRetry || recommendationPageFailures > 0
+        let shown = Set(recommendedVideos.map(\.id))
+        let isRetry = recommendationPageFailures > 0
         debugLog.record(.recommendationPage, isRetry ? .retry : .started)
-        if viewerRetry {
-            recommendationPageFailures = 0
-        }
         isLoadingMoreRecommendations = true
-        let asked = pageRequest()
-        defer { if asked.accountGeneration == accountGeneration { isLoadingMoreRecommendations = false } }
-        let more: YouTubeTVPage
-        do {
-            more = try await youTubeTV.loadMore(continuation)
-        } catch {
-            recommendationPageFailed(error, generation: gen)
-            return
+        defer { if gen == loadGeneration { isLoadingMoreRecommendations = false } }
+
+        // A page of repeats or hidden videos gives focus no new card to request the next page.
+        // Bound the automatic requests as on channels, then let the viewer ask for more.
+        var added = false
+        for _ in 0..<3 {
+            guard let continuation = feed.continuation else { break }
+            guard !isChangingAccount else { return }
+            let asked = pageRequest()
+            do {
+                let more = try await youTubeTV.loadMore(continuation)
+                guard gen == loadGeneration else { return }
+                notePlaces(in: more.videos, from: asked)
+                feed.append(more, after: continuation)
+                homeRecommendations = .loaded([feed])
+                recommendationPageFailures = 0
+                added = recommendedVideos.contains { !shown.contains($0.id) }
+                if added { break }
+            } catch {
+                recommendationPageFailed(error, generation: gen)
+                return
+            }
         }
-        // Signing out or switching account clears the feed before a refresh starts, so a page that
-        // arrives after either, or after any refresh, is dropped, and leaves the new feed's
-        // failures alone.
-        guard gen == loadGeneration else { return }
         resetRecommendationPageRetry()
-        guard case .loaded(let current) = homeRecommendations, current.first?.page == feed.page else { return }
+        if !added, feed.continuation != nil { recommendationPageStop = .noNewVideos }
         debugLog.record(.recommendationPage, isRetry ? .recovered : .succeeded)
-        notePlaces(in: more.videos, from: asked)
-        homeRecommendations = .loaded([RecommendationFeed(page: feed.page.appendingUniqueVideos(more))])
     }
 
     /// After a network or server error, tries the page again after a delay that doubles from 1 s
@@ -1273,7 +1309,7 @@ public final class AppState {
               recommendationPageFailures <= Self.recommendationPageAutomaticRetries else {
             recommendationPageRetry?.cancel()
             recommendationPageRetry = nil
-            recommendationPagingStopped = true
+            recommendationPageStop = .failed
             debugLog.record(.recommendationPage, .stopped)
             Task { await DiagnosticsTrace.shared.addNote("recommendations stopped paging") }
             return
@@ -1310,13 +1346,13 @@ public final class AppState {
         recommendationPageFailures = 0
         recommendationPageRetry?.cancel()
         recommendationPageRetry = nil
-        recommendationPagingStopped = false
+        recommendationPageStop = nil
     }
 
     /// Retries only the recommendation request. Home shows its loading state meanwhile and the
     /// fallback again if the request fails.
     public func retryHomeRecommendations() async {
-        guard !isChangingAccount, activeAccount != nil else { return }
+        guard !isChangingAccount, activeAccount != nil, case .failed = homeRecommendations else { return }
         debugLog.record(.recommendations, .retry)
         homeRecommendations = .pending
         let task = Task { try await self.youTubeTV.homeFeed() }

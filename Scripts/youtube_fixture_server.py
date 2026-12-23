@@ -601,8 +601,9 @@ NETWORK_PROFILES = {
 UNSHAPED_PREFIXES = ("/debug/", "/healthz", "/api/lounge/bc/bind")
 
 # Logs and request counters may contain route labels, never arbitrary paths or query values.
+HDR_FILES = {"/media/hlg-tag.mp4", "/media/sdr-tag.mp4", "/media/low-tag.mp4"}
 FIXED_ROUTES = {
-    "/media/hlg-tag.mp4", "/media/sdr-tag.mp4", "/media/low-tag.mp4",
+    *HDR_FILES,
     "/media/hls/quality_720.m3u8", "/media/hls/quality_1080.m3u8",
     "/healthz", "/fixture/history", "/fixture/recommendations", "/fixture/player", "/fixture/not-interested",
     "/api/stats/playback", "/api/stats/watchtime", "/complete/search", "/v1/test-progress",
@@ -1264,6 +1265,11 @@ def make_handler(state: FixtureState):
             page = f"{route}?{parsed.query}"
             with state.lock:
                 state.request_counts[route] = state.request_counts.get(route, 0) + 1
+                # A prepared MPV file can seek to the first audio packet on promotion.
+                # Count opens separately from those nonzero byte-range reads.
+                if route in HDR_FILES and self.headers.get("Range", "bytes=0-").startswith("bytes=0-"):
+                    key = route + "#open"
+                    state.request_counts[key] = state.request_counts.get(key, 0) + 1
                 if page in COUNTED_PAGES:
                     state.request_counts[page] = state.request_counts.get(page, 0) + 1
             # A fault for a path applies to every query; one for `path?query` only to that query.

@@ -396,6 +396,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     private var fixedAsset: YouTubeTVPlayableAsset?
     private var installedQuality: String?
     private var qualityTask: Task<Void, Never>?
+    private var awaitingFixedItem = false
     private var retriedQuality = false
     private var canRenewQuality = false
     private weak var recoveringItem: AVPlayerItem?
@@ -487,8 +488,9 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
 
     /// AVPlayer may already have set its rate to zero before the route change arrives.
     private var playingIntent: Bool? {
-        guard let item = player.currentItem, !mediaServicesWereReset,
-              item.status != .failed || recoveringItem === item || qualityTask != nil else { return nil }
+        let item = player.currentItem
+        guard !mediaServicesWereReset, item != nil || awaitingFixedItem,
+              item?.status != .failed || recoveringItem === item || qualityTask != nil else { return nil }
         switch snapshot.phase {
         case .loading, .playing, .buffering: return true
         case .paused: return false
@@ -611,7 +613,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         if player.currentItem != nil { captureTransitionFrame() }
         #endif
         tearDownItemObservers()
-        let prepared = mediaServicesWereReset || nextAudioLanguage != nil ? nil : nextPreparedPlayer
+        let prepared = mediaServicesWereReset || nextAudioLanguage != nil || nextQualityLabel != nil ? nil : nextPreparedPlayer
         nextPreparedPlayer = nil
         let warmed = prepared?.take()
         if let warmed {
@@ -659,10 +661,20 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         snapshot.selectedAudioTrackID = nil
         snapshot.captionTracks = sidecarTracks.map(PlaybackCaptionTrack.sidecar)
 
-        observeItem(item)
-        if warmed == nil {
+        // A Retry or HDR change can carry a fixed choice into a new delivery. Installing
+        // the unrestricted item even while paused would let AVPlayer fetch another size.
+        if let fixed = snapshot.selectedQualityLabel {
             player.pause()
-            player.replaceCurrentItem(with: item)
+            player.replaceCurrentItem(with: nil)
+            awaitingFixedItem = true
+            canRenewQuality = true
+            applyQuality(fixed)
+        } else {
+            observeItem(item)
+            if warmed == nil {
+                player.pause()
+                player.replaceCurrentItem(with: item)
+            }
         }
         headphones.start(
             isPlaying: { [weak self] in self?.playingIntent },
@@ -677,7 +689,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         )
         if shouldStartPaused() {
             snapshot.phase = .paused
-        } else {
+        } else if !awaitingFixedItem {
             if alreadyPositioned, item.status == .readyToPlay {
                 // The first snapshot can show the controls without constructing a loading backdrop.
                 snapshot.phase = .playing
@@ -691,8 +703,10 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         startLimitTask = Task { [weak self] in
             try? await Task.sleep(for: Self.startTimeLimit)
             // An item that became ready while the app was suspended may not have reported it yet.
-            guard !Task.isCancelled, let self, self.player.currentItem === item, item.status != .readyToPlay,
+            guard !Task.isCancelled, let self, self.player.currentItem?.status != .readyToPlay,
                   case .loading = self.snapshot.phase else { return }
+            self.qualityTask?.cancel()
+            self.awaitingFixedItem = false
             self.tearDownItemObservers()
             self.player.replaceCurrentItem(with: nil)
             self.snapshot.phase = .failed("The video took too long to start.")
@@ -707,9 +721,9 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     }
 
     private func resume() {
-        player.rate = desiredRate
+        if !awaitingFixedItem { player.rate = desiredRate }
         if case .paused = snapshot.phase {
-            snapshot.phase = player.currentItem?.status == .unknown ? .loading : .playing
+            snapshot.phase = awaitingFixedItem || player.currentItem?.status == .unknown ? .loading : .playing
             emitSnapshot()
         }
         updateNowPlayingInfo()
@@ -1060,6 +1074,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     private func resetQuality() {
         qualityTask?.cancel()
         qualityTask = nil
+        awaitingFixedItem = false
         retriedQuality = false
         canRenewQuality = false
         recoveringItem = nil
@@ -1087,19 +1102,25 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         qualityTask = nil
         guard let source = qualitySource else { return }
         guard let label else {
-            if fixedAsset != nil || recoveringItem != nil { replaceQualityItem(asset: source, handle: nil) }
+            if fixedAsset != nil || recoveringItem != nil || awaitingFixedItem { replaceQualityItem(asset: source, handle: nil) }
             return
         }
-        guard let urls = qualityMenu?.urls[label] else { return }
         // Keep the playing item until the new master is available. A newer choice, Stop or
         // another video cancels this task before it can replace the item.
-        qualityTask = Task { [weak self, playbackUserAgent] in
+        qualityTask = Task { [weak self, playbackUserAgent, qualityMenu] in
             do {
+                let menu: QualityMenu
+                if let qualityMenu { menu = qualityMenu }
+                else { menu = try await QualityMenu(asset: source) }
+                try Task.checkCancellation()
+                guard let urls = menu.urls[label] else { throw YouTubeTVError.streamsUnavailable }
                 let handle = try await YouTubeTVPlayableAsset.selectingHLSVariants(
                     urls, in: source, userAgent: playbackUserAgent
                 )
                 guard !Task.isCancelled, let self, qualitySource === source else { return }
                 qualityTask = nil
+                self.qualityMenu = menu
+                snapshot.qualityOptions = menu.options
                 replaceQualityItem(asset: handle.makeAVAsset(), handle: handle)
             } catch {
                 guard !Task.isCancelled, let self, qualitySource === source else { return }
@@ -1131,7 +1152,12 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
 
     private func finishFailedSelection() {
         // A playlist read failure doesn't imply that the installed media also failed.
-        snapshot.selectedQualityLabel = installedQuality
+        if awaitingFixedItem {
+            awaitingFixedItem = false
+            snapshot.phase = .failed("The selected video playlist could not be loaded.")
+        } else {
+            snapshot.selectedQualityLabel = installedQuality
+        }
         if let failed = recoveringItem {
             recoveringItem = nil
             snapshot.phase = .failed(failed.error?.localizedDescription ?? "Playback interrupted")
@@ -1150,7 +1176,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     }
 
     private func replaceQualityItem(asset: AVURLAsset, handle: YouTubeTVPlayableAsset?) {
-        guard let current = player.currentItem, !mediaServicesWereReset else { return }
+        guard player.currentItem != nil || awaitingFixedItem, !mediaServicesWereReset else { return }
         let wasPlaying: Bool
         switch snapshot.phase {
         case .playing, .buffering, .loading: wasPlaying = true
@@ -1158,14 +1184,14 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         default: return
         }
         let item = AVPlayerItem(asset: asset)
-        let time = current.currentTime().seconds
+        let time = player.currentItem?.currentTime().seconds ?? snapshot.positionSeconds
         let position = pendingSeekSeconds ?? (isSeekInFlight ? snapshot.positionSeconds : nil)
             ?? heldPositionSeconds ?? (time.isFinite ? time : snapshot.positionSeconds)
         if isSeekInFlight || pendingSeekSeconds != nil {
             seekGeneration += 1
             isSeekInFlight = false
             pendingSeekSeconds = position
-        } else {
+        } else if !awaitingFixedItem {
             item.seek(to: CMTime(seconds: position, preferredTimescale: 600),
                       toleranceBefore: .zero, toleranceAfter: .zero, completionHandler: nil)
             heldPositionSeconds = position
@@ -1184,6 +1210,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         observeItem(item)
         player.pause()
         player.replaceCurrentItem(with: item)
+        awaitingFixedItem = false
         fixedAsset = handle
         recoveringItem = nil
         installedQuality = snapshot.selectedQualityLabel
@@ -1255,9 +1282,6 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
             guard let menu = try? await QualityMenu(asset: asset), player.currentItem === item else { return }
             qualityMenu = menu
             snapshot.qualityOptions = menu.options
-            if let fixed = snapshot.selectedQualityLabel {
-                if menu.urls[fixed] != nil { applyQuality(fixed) } else { snapshot.selectedQualityLabel = nil }
-            }
             refreshPlayingQuality()
             emitSnapshot()
         }

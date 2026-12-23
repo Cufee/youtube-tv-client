@@ -47,6 +47,12 @@ final class HLSQualityTests: XCTestCase {
         XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
     }
 
+    private func videoRequests(_ height: Int) async throws -> Int {
+        let (data, _) = try await URLSession.shared.data(from: base.appendingPathComponent("debug/requests"))
+        let counts = try JSONDecoder().decode([String: Int].self, from: data)
+        return counts["/media/hls/quality_\(height).m3u8", default: 0]
+    }
+
     private func waitFor(_ state: String, _ condition: () -> Bool) async throws {
         struct Timeout: Error { let waitingFor: String }
         let deadline = ContinuousClock.now + .seconds(8)
@@ -330,6 +336,92 @@ final class HLSQualityTests: XCTestCase {
         engine.load(url: next, title: "Second", channel: "Test", qualityLabel: "File")
         try await Task.sleep(for: .milliseconds(350))
         XCTAssertEqual((player.currentItem?.asset as? AVURLAsset)?.url, next)
+        XCTAssertNil(engine.snapshot.selectedQualityLabel)
+        XCTAssertTrue(engine.snapshot.qualityOptions.isEmpty)
+    }
+
+    func testRetainedQualityNeverOpensAutoAndCanPauseWhileSelecting() async throws {
+        try await requireFixture()
+        let url = base.appendingPathComponent("media/hls/quality.m3u8")
+            .appending(queryItems: [.init(name: "retry", value: UUID().uuidString)])
+        let source = AVURLAsset(url: url)
+        _ = try await source.load(.variants)
+        try await fault(url, delay: 300)
+        let engine = AVPlayerPlaybackEngine()
+        defer { engine.stop() }
+        let player = try XCTUnwrap((engine.makePlayerView() as? PlayerSurfaceView)?.playerLayer.player)
+        let before = try await videoRequests(720)
+        engine.nextQualityLabel = "1080p"
+        engine.load(url: url, startPosition: 4, title: "Retry", channel: "Test", qualityLabel: "Auto", asset: source)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertNil(player.currentItem, "Do not attach the unrestricted item even for a single frame")
+        engine.pause()
+        try await waitFor("fixed first item at the resume point") {
+            (player.currentItem?.asset as? AVURLAsset)?.url.scheme == "yttv-variants" &&
+                player.currentItem?.status == .readyToPlay && abs(player.currentTime().seconds - 4) < 0.25
+        }
+        XCTAssertEqual(player.rate, 0)
+        XCTAssertEqual(engine.snapshot.phase, .paused)
+        let after = try await videoRequests(720)
+        XCTAssertEqual(after, before)
+        let asset = try XCTUnwrap(player.currentItem?.asset as? AVURLAsset)
+        let variants = try await asset.load(.variants)
+        XCTAssertEqual(variants.map { $0.videoAttributes?.presentationSize.height }, [1080])
+        XCTAssertEqual(engine.snapshot.qualityOptions.map(\.label), ["1080p", "720p"])
+        engine.play()
+        try await waitFor("1080p after resume") { engine.snapshot.videoHeight == 1080 && player.timeControlStatus == .playing }
+        engine.selectQuality(label: nil, shouldStartPaused: { false })
+        try await waitFor("restored Auto") { player.currentItem?.asset === source && player.timeControlStatus == .playing }
+    }
+
+    func testRetryStartsOnTheChosenLowerQualityWithoutFetchingTheHigherOne() async throws {
+        try await requireFixture()
+        let original = base.appendingPathComponent("media/hls/quality.m3u8")
+        let renewed = original.appending(queryItems: [.init(name: "retry", value: UUID().uuidString)])
+        let resolver = RenewingResolver(stream(original), stream(renewed))
+        let (app, engine, player) = try makeApp(resolver)
+        defer { app.exitPlayback() }
+        app.startPlayback(video: video, explicitStartPosition: 6)
+        try await waitFor("initial menu") { engine.snapshot.qualityOptions.count == 2 && player.currentTime().seconds >= 6 }
+        engine.selectQuality(label: "720p", shouldStartPaused: app.recheckPauseRequested)
+        try await waitFor("initial fixed 720p") {
+            (player.currentItem?.asset as? AVURLAsset)?.url.scheme == "yttv-variants" &&
+                player.timeControlStatus == .playing && engine.snapshot.videoHeight == 720
+        }
+        app.pausePlayback()
+        let position = app.playerSnapshot.positionSeconds
+        let before = try await videoRequests(1080)
+        app.retryPlayback(explicitStartPosition: position)
+        try await waitFor("paused 720p retry") {
+            app.activeStream?.primaryFormat.url == renewed && engine.snapshot.videoHeight == 720 &&
+                player.currentItem?.status == .readyToPlay && abs(player.currentTime().seconds - position) < 0.25
+        }
+        let after = try await videoRequests(1080)
+        XCTAssertEqual(after, before)
+        XCTAssertEqual(engine.snapshot.selectedQualityLabel, "720p")
+        XCTAssertEqual(engine.snapshot.phase, .paused)
+        XCTAssertEqual(player.rate, 0)
+        let asset = try XCTUnwrap(player.currentItem?.asset as? AVURLAsset)
+        let variants = try await asset.load(.variants)
+        XCTAssertEqual(variants.map { $0.videoAttributes?.presentationSize.height }, [720])
+    }
+
+    func testStartingAnotherVideoCancelsPendingRetainedQuality() async throws {
+        try await requireFixture()
+        let url = base.appendingPathComponent("media/hls/quality.m3u8")
+            .appending(queryItems: [.init(name: "retry", value: UUID().uuidString)])
+        try await fault(url, delay: 250)
+        let engine = AVPlayerPlaybackEngine()
+        defer { engine.stop() }
+        let player = try XCTUnwrap((engine.makePlayerView() as? PlayerSurfaceView)?.playerLayer.player)
+        engine.nextQualityLabel = "1080p"
+        engine.load(url: url, title: "Retry", channel: "Test", qualityLabel: "Auto")
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertNil(player.currentItem)
+        let file = base.appendingPathComponent("media/sample.mp4")
+        engine.load(url: file, title: "Next", channel: "Test", qualityLabel: "720p")
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual((player.currentItem?.asset as? AVURLAsset)?.url, file)
         XCTAssertNil(engine.snapshot.selectedQualityLabel)
         XCTAssertTrue(engine.snapshot.qualityOptions.isEmpty)
     }

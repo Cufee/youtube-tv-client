@@ -458,13 +458,13 @@ final class PlayerRemoteUITests: XCTestCase {
     }
 
     func testInlineHDRKeepsQualityAndResumePoint() throws {
-        // These short, fast-start MP4s each fit in one MPV request. A label alone cannot
-        // tell whether the decoder actually opened a different file.
+        // Count file opens. Promoting a prepared picture can also read the same file at
+        // a nonzero offset to start audio, without changing the selected video.
         func checkLoads(sdr: Int, low: Int, hlg: Int, line: UInt = #line) throws {
             let counts = try XCTUnwrap(requestCounts(), line: line)
-            XCTAssertEqual(counts["/media/sdr-tag.mp4", default: 0], sdr, line: line)
-            XCTAssertEqual(counts["/media/low-tag.mp4", default: 0], low, line: line)
-            XCTAssertEqual(counts["/media/hlg-tag.mp4", default: 0], hlg, line: line)
+            XCTAssertEqual(counts["/media/sdr-tag.mp4#open", default: 0], sdr, line: line)
+            XCTAssertEqual(counts["/media/low-tag.mp4#open", default: 0], low, line: line)
+            XCTAssertEqual(counts["/media/hlg-tag.mp4#open", default: 0], hlg, line: line)
         }
         post("/debug/playback", body: ["profile": "hdr"])
         // UserDefaults parses a plist Boolean here. The string "NO" isn't a saved Bool.

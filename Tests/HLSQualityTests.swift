@@ -66,17 +66,19 @@ final class HLSQualityTests: XCTestCase {
         nonisolated let supportsDeliveryRecovery = true
         private let original: ResolvedStream
         private let renewed: ResolvedStream?
+        private let failFirstRefresh: Bool
         private(set) var renewals = 0
 
-        init(_ original: ResolvedStream, _ renewed: ResolvedStream?) {
+        init(_ original: ResolvedStream, _ renewed: ResolvedStream?, failFirstRefresh: Bool = false) {
             self.original = original
             self.renewed = renewed
+            self.failFirstRefresh = failFirstRefresh
         }
 
         func invalidateCache(videoID: String?) async { renewals += 1 }
         func resolve(videoID: String, preferredMaxHeight: Int) async throws -> ResolvedStream {
             if renewals == 0 { return original }
-            guard let renewed else { throw URLError(.timedOut) }
+            guard let renewed, !failFirstRefresh || renewals > 1 else { throw URLError(.timedOut) }
             return renewed
         }
     }
@@ -375,10 +377,18 @@ final class HLSQualityTests: XCTestCase {
     }
 
     func testRetryStartsOnTheChosenLowerQualityWithoutFetchingTheHigherOne() async throws {
+        try await checkFixedRetry(failFirstRefresh: false)
+    }
+
+    func testRetryAfterResolverTimeoutStillStartsOnTheChosenLowerQuality() async throws {
+        try await checkFixedRetry(failFirstRefresh: true)
+    }
+
+    private func checkFixedRetry(failFirstRefresh: Bool) async throws {
         try await requireFixture()
         let original = base.appendingPathComponent("media/hls/quality.m3u8")
         let renewed = original.appending(queryItems: [.init(name: "retry", value: UUID().uuidString)])
-        let resolver = RenewingResolver(stream(original), stream(renewed))
+        let resolver = RenewingResolver(stream(original), stream(renewed), failFirstRefresh: failFirstRefresh)
         let (app, engine, player) = try makeApp(resolver)
         defer { app.exitPlayback() }
         app.startPlayback(video: video, explicitStartPosition: 6)
@@ -390,7 +400,16 @@ final class HLSQualityTests: XCTestCase {
         }
         app.pausePlayback()
         let position = app.playerSnapshot.positionSeconds
+        try await waitFor("alternate language available") { engine.snapshot.audioTracks.contains { $0.languageCode == "es" } }
+        let alternate = try XCTUnwrap(engine.snapshot.audioTracks.first { $0.languageCode == "es" })
+        engine.selectAudioTrack(id: alternate.id)
+        try await waitFor("selected language") { app.playerSnapshot.selectedAudioTrackID == alternate.id }
         let before = try await videoRequests(1080)
+        if failFirstRefresh {
+            app.retryPlayback(explicitStartPosition: position)
+            try await waitFor("first resolver timed out") { app.playerError != nil && !app.isResolvingPlayback }
+            XCTAssertEqual(app.playerSnapshot.selectedQualityLabel, "720p")
+        }
         app.retryPlayback(explicitStartPosition: position)
         try await waitFor("paused 720p retry") {
             app.activeStream?.primaryFormat.url == renewed && engine.snapshot.videoHeight == 720 &&
@@ -401,6 +420,9 @@ final class HLSQualityTests: XCTestCase {
         XCTAssertEqual(engine.snapshot.selectedQualityLabel, "720p")
         XCTAssertEqual(engine.snapshot.phase, .paused)
         XCTAssertEqual(player.rate, 0)
+        try await waitFor("preserved language") {
+            engine.snapshot.audioTracks.first { $0.id == engine.snapshot.selectedAudioTrackID }?.languageCode == "es"
+        }
         let asset = try XCTUnwrap(player.currentItem?.asset as? AVURLAsset)
         let variants = try await asset.load(.variants)
         XCTAssertEqual(variants.map { $0.videoAttributes?.presentationSize.height }, [720])

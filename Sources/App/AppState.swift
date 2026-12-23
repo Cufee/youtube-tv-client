@@ -1960,9 +1960,9 @@ public final class AppState {
                        retry: PlaybackRetry? = nil) {
         guard !isChangingAccount, isAvailable(video.id, access: video.access) else { return }
         let retryQuality = retry == nil ? nil : chosenQualityLabel ?? playerSnapshot.selectedQualityLabel
-        let retryLanguage = retryQuality == nil ? nil : playerSnapshot.audioTracks.first {
+        let retryAudio = retryQuality == nil ? nil : playerSnapshot.audioTracks.first {
             $0.id == playerSnapshot.selectedAudioTrackID
-        }?.languageCode
+        }
         let retryPaused = retryQuality != nil && (recheckPauseRequested() || playerSnapshot.phase == .paused)
         awaitingSessionFrame = true
         playStartedAt = CACurrentMediaTime()
@@ -1988,6 +1988,13 @@ public final class AppState {
         playbackStage = .resolve
         debugLog.record(.resolve, .started, attempt: playbackAttempt)
         playerSnapshot = PlaybackSnapshot()
+        // Until a new item publishes its own snapshot, another Retry must retain the
+        // viewer's choice even if this attempt never gets a response.
+        playerSnapshot.selectedQualityLabel = retryQuality
+        if let retryAudio {
+            playerSnapshot.audioTracks = [retryAudio]
+            playerSnapshot.selectedAudioTrackID = retryAudio.id
+        }
         linkedVideoID = nil
         refreshDisplayOutput()
         playbackOptions = nil
@@ -2184,10 +2191,10 @@ public final class AppState {
                         native.audioFallbackLanguages = streamToPlay.audioFallbackLanguages
                         native.nextPreparedPlayer = matched ? prepared?.native : nil
                         native.nextQualityLabel = streamToPlay.primaryFormat.isHLS ? retryQuality : nil
-                        native.nextAudioLanguage = retryLanguage
+                        native.nextAudioLanguage = retryAudio?.languageCode
                     }
                     (playbackEngine as? MPVPlaybackEngine)?.setSeparateAudio(
-                        streamToPlay.separateAudio, preferredLanguage: retryLanguage, primedFiles: streamToPlay.selectedPrimedFiles
+                        streamToPlay.separateAudio, preferredLanguage: retryAudio?.languageCode, primedFiles: streamToPlay.selectedPrimedFiles
                     )
                     playbackEngine.load(
                         url: streamToPlay.primaryFormat.url,

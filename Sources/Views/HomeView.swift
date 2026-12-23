@@ -157,8 +157,9 @@ struct HomeView: View {
 
     var body: some View {
         let videos = appState.recommendedVideos
-        let showTopics = videos.isEmpty && !appState.homeRecommendations.isPending && (!appState.hasMoreRecommendations || showsRecommendationAction)
-        let showsContinueWatching = showTopics ? appState.selectedHomeCategory == nil : isHomeTab
+        let emptyGrid = videos.isEmpty && !appState.homeRecommendations.isPending
+        let showTopics = emptyGrid && (!appState.hasMoreRecommendations || showsRecommendationAction)
+        let showsContinueWatching = (emptyGrid && appState.selectedHomeCategory == nil) || (isHomeTab && !showTopics)
         let cards = videos.map { RowGroupedVideoGrid.itemID(gridID: Self.recommendationsGridID, videoID: $0.id) }
         let controls = cards + (showsRecommendationAction ? [Self.recommendationsPageRetryID] : [])
         let fallback = showTopics ? "home_chip_all" : "home_recommendations_loading"
@@ -178,23 +179,32 @@ struct HomeView: View {
                 )
                 if showsRecommendationAction {
                     PageSection(title: "Recommended") { recommendationAction }
+                } else if case .failed = appState.homeRecommendations, appState.activeAccount != nil, appState.selectedHomeCategory == nil {
+                    PageSection(title: "Recommended") {
+                        SectionMessage(
+                            text: LoadFailure.message("your recommendations"),
+                            actionIdentifier: "retry_recommendations"
+                        ) {
+                            Task { await appState.retryHomeRecommendations() }
+                        }
+                    }
                 }
+            }
+            if showsContinueWatching { continueWatchingShelf(appState.continueWatchingVideos) }
+            if showTopics {
                 if let selectedCategory = appState.selectedHomeCategory {
                     selectedCategoryFeed(selectedCategory)
                 } else {
                     allHomeFeed
                 }
-            } else {
-                if showsContinueWatching { continueWatchingShelf(appState.continueWatchingVideos) }
-                if videos.isEmpty {
-                    PageSection(title: "Recommended") {
-                        ShelfSkeleton()
-                            .holdsPageFocus("home_recommendations_loading")
-                            .accessibilityLabel("Loading recommendations")
-                    }
-                } else {
-                    recommendationFeed(videos)
+            } else if videos.isEmpty {
+                PageSection(title: "Recommended") {
+                    ShelfSkeleton()
+                        .holdsPageFocus("home_recommendations_loading")
+                        .accessibilityLabel("Loading recommendations")
                 }
+            } else {
+                recommendationFeed(videos)
             }
         }
         .navigationDestination(item: $details) { selection in
@@ -232,7 +242,9 @@ struct HomeView: View {
         .onChange(of: showTopics) { _, showing in
             // An empty response reveals the fallback after Home appeared. Its topic bar must make
             // the same initial focus claim it would have made if it had been visible at launch.
-            if showing && !railHasFocus { allChipFocused = true }
+            guard showing, !railHasFocus else { return }
+            if showsContinueWatching, focusModel?.focused?.hasPrefix("card_continue_watching_") == true { return }
+            allChipFocused = true
         }
         .onChange(of: cards.first ?? fallback) { _, entry in
             guard railHasFocus, details == nil, selectedChannel == nil,
@@ -261,20 +273,6 @@ struct HomeView: View {
 
     @ViewBuilder
     private var allHomeFeed: some View {
-        if case .failed = appState.homeRecommendations, appState.activeAccount != nil {
-            PageSection(title: "Recommended") {
-                SectionMessage(
-                    text: LoadFailure.message("your recommendations"),
-                    actionIdentifier: "retry_recommendations"
-                ) {
-                    Task { await appState.retryHomeRecommendations() }
-                }
-            }
-        }
-
-        let continueWatching = appState.continueWatchingVideos
-        continueWatchingShelf(continueWatching)
-
         let subs = subscriptionsOnHome
         let showsSubscriptions = !subs.items.isEmpty || (appState.activeAccount != nil && subs.isPending)
         if showsSubscriptions {
@@ -390,7 +388,7 @@ struct HomeView: View {
                     // 0.1 s after the player closes. The shelf pushes the feed down, and a card in a low row
                     // then leaves the screen, where focus cannot reach it: put its row back where it
                     // was on the page, and focus it.
-                    .onChange(of: continueWatching.isEmpty) { _, isEmpty in
+                    .onChange(of: appState.continueWatchingVideos.isEmpty) { _, isEmpty in
                         guard let card = closedOverFeedCard else { return }
                         closedOverFeedCard = nil
                         guard !isEmpty, Date().timeIntervalSince(card.at) < 1,

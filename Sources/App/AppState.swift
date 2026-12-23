@@ -2040,6 +2040,8 @@ public final class AppState {
         playbackEngine.stop()
         playerSnapshot = PlaybackSnapshot()
         activeVideo = nil
+        activeQueue = []
+        queuedRecommendationIDs = []
         activeStream = nil
         playbackOptions = nil
         activeSponsorSegments = []

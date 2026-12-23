@@ -699,6 +699,22 @@ final class YouTubeTVTests: XCTestCase {
 
     // MARK: 5. YouTube Lounge Protocol & Bidirectional Player Control
 
+    @MainActor func testNextAfterPhoneStopUsesOnlyTheNewQueue() throws {
+        let name = "YouTubeTVTests.PhoneStop.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        defaults.set(false, forKey: "sponsorblock_enabled")
+        let state = AppState(defaults: defaults, streamResolver: BlockedStreamResolver(error: CancellationError()))
+        defer { state.exitPlayback() }
+        state.handleLoungeCommand(.setPlaylist(videoID: "stopped", currentTime: 0, listID: nil))
+        state.handleLoungeCommand(.stopVideo)
+        state.handleLoungeCommand(.setPlaylist(videoID: "current", currentTime: 0, listID: nil))
+        state.handleLoungeCommand(.addVideo(videoID: "next"))
+        XCTAssertEqual(state.activeQueue.map(\.id), ["current", "next"])
+        state.handleLoungeCommand(.next)
+        XCTAssertEqual(state.activeVideo?.id, "next")
+    }
+
     func testLoungeWireFramingAndFormatting() async {
         XCTAssertEqual(LoungeWire.formatPairingCode("123456789012"), "123 456 789 012")
         for time in ["nan", "inf", "1e40", "-1"] {

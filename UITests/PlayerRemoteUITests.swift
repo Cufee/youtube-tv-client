@@ -325,6 +325,7 @@ final class PlayerRemoteUITests: XCTestCase {
         press(.up)
         XCTAssertTrue(waitFor(timeout: 2) { hudVisible(app) })
         let position = shownPosition(app) ?? 0
+        let measuredAt = Date()
         print("PLAYER_TIMING chapterJumpPosition=\(position)")
         XCTAssertEqual(position, 192, accuracy: 3, "Select must play from the chapter's start")
         let selectedChapter = openPanel(app, from: "Chapters").buttons["chapter_190"]
@@ -342,12 +343,10 @@ final class PlayerRemoteUITests: XCTestCase {
         press(.up)
         XCTAssertTrue(waitFor(timeout: 2) { hudVisible(app) })
         let afterTaps = shownPosition(app, showingBar: true) ?? 0
-        print("PLAYER_TIMING tapsFrom=\(position) to=\(afterTaps)")
-        // Two 10 s skips plus the playback between the two readings, the bar's own hiding
-        // included. The first reading is the one taken as the bar appeared: a second one, taken
-        // later, can meet the bar on its way out and read the video's length instead.
-        XCTAssertGreaterThanOrEqual(afterTaps - position, 20, "Two taps must skip 20 s")
-        XCTAssertLessThanOrEqual(afterTaps - position, 40, "Taps must not scan")
+        // Playback continues while the remote opens Chapters and waits for the bar to hide.
+        let elapsed = Date().timeIntervalSince(measuredAt)
+        print("PLAYER_TIMING tapsFrom=\(position) to=\(afterTaps) elapsed=\(elapsed)")
+        XCTAssertEqual(afterTaps - position - elapsed, 20, accuracy: 2, "Two taps must skip 20 s without scanning")
         letBarHide(app)
 
         XCUIRemote.shared.press(.left, forDuration: 2.0)

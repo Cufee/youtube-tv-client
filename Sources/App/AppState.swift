@@ -1501,6 +1501,11 @@ public final class AppState {
         return items
     }
 
+    /// A nil key cancels the page load until the client and the visible account agree again.
+    func detailKey(for id: String) -> String? {
+        isChangingAccount ? nil : "\(accountGeneration):\(id)"
+    }
+
     /// Metadata can be incomplete or refused independently of the related feed and rating.
     func videoContext(for video: YouTubeVideo) async throws -> VideoContext {
         guard !isChangingAccount else { throw CancellationError() }
@@ -1546,10 +1551,13 @@ public final class AppState {
 
     /// Signed-in cards often name the channel without its ID. Share one lookup per missing owner.
     func channel(for video: YouTubeVideo) async -> YouTubeChannel? {
-        if let channel = video.channel { return channel }
         guard !isChangingAccount else { return nil }
+        if let channel = video.channel { return channel }
         if let known = resolvedChannels[video.id] { return known }
-        if let running = channelLookups[video.id] { return await running.value }
+        if let running = channelLookups[video.id] {
+            let result = await running.value
+            return running.isCancelled || isChangingAccount ? nil : result
+        }
         let client = youTubeTV
         let lookup = Task { () -> YouTubeChannel? in
             let metadata = try? await client.videoMetadata(id: video.id, parts: [.player])
@@ -1564,6 +1572,7 @@ public final class AppState {
         let channel = await lookup.value
         guard !lookup.isCancelled else { return nil }
         channelLookups[video.id] = nil
+        guard !isChangingAccount else { return nil }
         if let channel { resolvedChannels[video.id] = channel }
         return channel
     }
@@ -1574,11 +1583,12 @@ public final class AppState {
     func videoRating(id: String) async -> YouTubeTVRating {
         guard activeAccount != nil, !isChangingAccount else { return .none }
         let generation = accountGeneration
-        guard let details = try? await youTubeTV.video(id: id), generation == accountGeneration else { return .none }
+        guard let details = try? await youTubeTV.video(id: id), generation == accountGeneration, !isChangingAccount else { return .none }
         return details.rating ?? .none
     }
 
     func rateVideo(id: String, rating: YouTubeTVRating) async throws {
+        guard !isChangingAccount else { throw CancellationError() }
         try await youTubeTV.setRating(rating, forVideo: id)
     }
 

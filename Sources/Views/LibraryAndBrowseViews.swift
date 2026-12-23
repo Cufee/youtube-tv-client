@@ -739,7 +739,17 @@ struct SearchView: View {
 // MARK: - Channel Detail Screen
 
 struct ChannelDetailView: View {
-    @Bindable var appState: AppState
+    let appState: AppState
+    let channel: YouTubeChannel
+
+    var body: some View {
+        ChannelDetailPage(appState: appState, channel: channel)
+            .id(appState.detailKey(for: channel.id))
+    }
+}
+
+private struct ChannelDetailPage: View {
+    let appState: AppState
     let channel: YouTubeChannel
     @State private var pageState: ShelfLoadState<YouTubeVideo> = .pending
     @State private var loadedChannel: YouTubeChannel?
@@ -842,9 +852,9 @@ struct ChannelDetailView: View {
             VideoDetailView(appState: appState, video: video, queue: pageState.items)
         }
         .reportsPushedPage()
-        .task(id: channel.id) {
+        .task {
             // Popping back keeps the uploads, including those loaded with Load More.
-            if !pageState.hasResult { await loadChannel() }
+            if !appState.isChangingAccount, !pageState.hasResult { await loadChannel() }
         }
     }
 
@@ -957,7 +967,18 @@ private struct WrappingRow: Layout {
 // MARK: - Video Detail Screen (with Channel link, Chapters, and Up Next / Related shelf)
 
 struct VideoDetailView: View {
-    @Bindable var appState: AppState
+    let appState: AppState
+    let video: YouTubeVideo
+    let queue: [YouTubeVideo]
+
+    var body: some View {
+        VideoDetailPage(appState: appState, video: video, queue: queue)
+            .id(appState.detailKey(for: video.id))
+    }
+}
+
+private struct VideoDetailPage: View {
+    let appState: AppState
     let video: YouTubeVideo
     let queue: [YouTubeVideo]
     /// The header action with focus, by page item name.
@@ -1049,8 +1070,11 @@ struct VideoDetailView: View {
             if let chapter { lastChapter = chapter }
         }
         .reportsPushedPage()
-        .task(id: video.id) { await appState.streamResolver.prepare(videoID: video.id) }
-        .task(id: video.id) {
+        .task {
+            if !appState.isChangingAccount { await appState.streamResolver.prepare(videoID: video.id) }
+        }
+        .task {
+            guard !appState.isChangingAccount else { return }
             // Popping back keeps the related videos, so Back lands on the one it left from. The
             // rating may have changed on a page pushed from this one.
             if relatedState.hasResult {
@@ -1139,8 +1163,8 @@ struct VideoDetailView: View {
 
                 // The card's channel name shows at once; a signed-in feed may leave its ID to the
                 // video's page, which the button waits for only when pressed before it arrives.
-                if !resolvedVideo.channelTitle.isEmpty {
-                    let channelTitle = resolvedVideo.channelTitle
+                if resolvedChannel != nil || !resolvedVideo.channelTitle.isEmpty {
+                    let channelTitle = resolvedVideo.channelTitle.isEmpty ? "Channel" : resolvedVideo.channelTitle
                     Button {
                         if let channel = resolvedChannel {
                             selectedChannel = channel

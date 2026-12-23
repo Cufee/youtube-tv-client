@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+import YouTubeTVKit
 @testable import YouTubeTV
 
 /// LIVE badge detection and continuation pagination for `PublicYouTubeBrowseClient`.
@@ -123,6 +124,45 @@ final class BrowsePaginationTests: XCTestCase {
         XCTAssertEqual(found.map(\.avatarURL), [avatar])
     }
 
+    func testPartialCardsKeepSectionVideosAndReconcileOwners() async throws {
+        let client = FixtureYouTubeTVClient(baseURL: URL(string: "https://stub.invalid")!)
+        let owner = YouTubeChannel(id: "UC1234567890123456789012", title: "Page", avatarURL: "https://yt3.ggpht.com/page")
+        let other = "UC1234567890123456789013"
+        func item(_ id: String, _ name: String, link: String? = nil, avatar: String? = nil) -> [String: Any] {
+            var byline: [String: Any] = ["text": name]
+            if let link { byline["navigationEndpoint"] = ["browseEndpoint": ["browseId": link]] }
+            var video: [String: Any] = ["videoId": id, "title": ["simpleText": id], "ownerText": ["runs": [byline]]]
+            if let avatar {
+                video["channelThumbnailSupportedRenderers"] = ["channelThumbnailWithLinkRenderer": [
+                    "thumbnail": ["thumbnails": [["url": avatar, "width": 68, "height": 68]]],
+                ]]
+            }
+            return ["videoRenderer": video]
+        }
+        let contents: [[String: Any]] = [
+            item("twice", "Foreign"), item("unlinked", "Foreign"), item("own", "Page"),
+            item("credited", "Artist", link: owner.id), item("twice", "Foreign", link: other, avatar: "https://yt3.ggpht.com/other"),
+            ["playlistVideoRenderer": ["videoId": "hidden", "title": ["simpleText": "Hidden"], "isPlayable": false]],
+        ]
+        let cards = try await client.parseCards(json: JSONSerialization.data(withJSONObject: ["contents": contents]))
+        let page = YouTubeTVPage(sections: [YouTubeTVSection(title: nil, items: [
+            .video(YouTubeTVVideo(id: "twice", title: "Copy", durationSeconds: 62)),
+            .video(YouTubeTVVideo(id: "missing", title: "Available only in the listing")),
+            .video(YouTubeTVVideo(id: "hidden", title: "Hidden")),
+        ])])
+        let related = YouTubeTVMapping.videos(cards, page: page)
+        XCTAssertEqual(related.map(\.id), ["twice", "missing", "unlinked", "own", "credited"])
+        XCTAssertEqual(related.first?.channelID, other)
+        XCTAssertEqual(related.first?.durationSeconds, 62)
+        XCTAssertEqual(related.first?.channelAvatarURL, "https://yt3.ggpht.com/other")
+        XCTAssertNil(try XCTUnwrap(related.first { $0.id == "missing" }).channel)
+        let uploads = YouTubeTVMapping.videos(cards, page: page, owner: owner)
+        XCTAssertEqual(uploads.map(\.id), related.map(\.id))
+        XCTAssertEqual(uploads.map(\.channelID), [other, owner.id, owner.id, owner.id, owner.id])
+        XCTAssertEqual(uploads.map(\.channelAvatarURL), ["https://yt3.ggpht.com/other", owner.avatarURL, nil, owner.avatarURL, owner.avatarURL])
+        XCTAssertEqual(uploads.first { $0.id == "missing" }?.channelTitle, owner.title)
+    }
+
     /// A video listed under two topics is shown once, as the first copy. Where only the later
     /// copy carried the channel's avatar, Featured Channels dropped it with that copy.
     func testFeaturedChannelsTakeAnAvatarFromAnyTopicsCopyOfAVideo() {
@@ -241,7 +281,7 @@ final class BrowsePaginationTests: XCTestCase {
 
     @MainActor func testChannelHeaderAndUploadsFailIndependently() async throws {
         let app = stubbedApp()
-        let known = YouTubeChannel(id: "UC1234567890123456789012", title: "Card Name", handle: "@card",
+        let known = YouTubeChannel(id: "UC1234567890123456789012", title: "Chánnel", handle: "@card",
                                    subscriberLabel: "5 subscribers", avatarURL: "https://yt3.ggpht.com/known=s88")
         StubYouTubeProtocol.respond { [self] _, body in
             if body["continuation"] as? String == "CHANNEL_P2" {

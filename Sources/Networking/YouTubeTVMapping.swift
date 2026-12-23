@@ -11,50 +11,43 @@ enum YouTubeTVMapping {
         thumbnails.filter { $0.sprite == nil }.max { ($0.width ?? 0) < ($1.width ?? 0) }?.url.absoluteString
     }
 
-    /// Continuations and scripted clients may only have section videos.
+    /// Sections set the order. Either source may have videos or owner links the other lacks.
     static func videos(_ cards: [YouTubeTVCard], page: YouTubeTVPage? = nil, owner: YouTubeChannel? = nil) -> [YouTubeVideo] {
         let listed = page?.videos ?? []
-        if cards.isEmpty {
-            var seen = Set<String>()
-            return listed.filter { seen.insert($0.id).inserted }.map { item in
-                var result = video(item)
-                if let owner, result.channelID.isEmpty || result.channelID == owner.id {
-                    result.channelID = owner.id
-                    result.channelAvatarURL = owner.avatarURL
-                }
-                return result
-            }
-        }
         let byID = Dictionary(listed.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        var positions: [String: Int] = [:]
+        let grouped = Dictionary(grouping: cards, by: \.id)
+        var seen = Set<String>()
         var videos: [YouTubeVideo] = []
-        for card in cards {
-            guard !card.id.isEmpty, card.isPlayable != false else { continue }
-            let item = byID[card.id]
-            let channelID = text(card.channelID, item?.channelID, owner?.id) ?? ""
+        for id in listed.map(\.id) + cards.map(\.id) where !id.isEmpty && seen.insert(id).inserted {
+            let copies = grouped[id] ?? []
+            guard !copies.contains(where: { $0.isPlayable == false }) else { continue }
+            let item = byID[id]
+            let card = copies.first { text($0.title) != nil } ?? copies.first
+            guard let title = text(card?.title, item?.title) else { continue }
+            let linked = copies.first { text($0.channelID) != nil }
+            let listedID = text(item?.channelID)
+            let link = text(linked?.channelID, listedID)
+            let channelID = link ?? owner?.id ?? ""
             let channel = owner?.id == channelID ? owner : nil
-            if let index = positions[card.id] {
-                if videos[index].channelID == channelID, videos[index].channelAvatarURL == nil {
-                    videos[index].channelAvatarURL = card.ownerAvatar?.url.absoluteString
-                }
-                continue
-            }
-            guard let title = text(card.title, item?.title) else { continue }
+            let byline = text(linked?.channelTitle, card?.channelTitle, listedID == nil || listedID == link ? item?.channelTitle : nil)
+            let avatar = copies.first { $0.ownerAvatar != nil && text($0.channelID) == link }?.ownerAvatar
+            // A byline can credit a different channel without linking it. An explicit ID wins.
+            let usePageAvatar = link != nil || byline == nil
+                || byline?.compare(channel?.title ?? "", options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
             var result = YouTubeVideo(
-                id: card.id, title: title, channelID: channelID,
-                channelTitle: text(card.channelTitle, item?.channelID == channelID ? item?.channelTitle : nil, channel?.title) ?? "",
-                channelAvatarURL: card.ownerAvatar?.url.absoluteString ?? channel?.avatarURL,
-                thumbnailURL: image(card.thumbnails) ?? item?.thumbnailURL?.absoluteString
-                    ?? PublicYouTubeBrowseClient.standardYouTubeThumbnail(videoID: card.id, hd: false),
-                durationSeconds: card.durationSeconds ?? item?.durationSeconds ?? 0,
-                publishedLabel: text(card.publishedLabel, item?.publishedLabel) ?? "",
-                viewCountLabel: text(card.viewCountLabel, item?.viewCountLabel) ?? "",
-                isLive: card.contentKind.kind == "stream" || item?.isLive == true,
-                isShort: card.contentKind.kind == "short" || item?.isShort == true
+                id: id, title: title, channelID: channelID,
+                channelTitle: byline ?? channel?.title ?? "",
+                channelAvatarURL: avatar?.url.absoluteString ?? (usePageAvatar ? channel?.avatarURL : nil),
+                thumbnailURL: card.flatMap { image($0.thumbnails) } ?? item?.thumbnailURL?.absoluteString
+                    ?? PublicYouTubeBrowseClient.standardYouTubeThumbnail(videoID: id, hd: false),
+                durationSeconds: card?.durationSeconds ?? item?.durationSeconds ?? 0,
+                publishedLabel: text(card?.publishedLabel, item?.publishedLabel) ?? "",
+                viewCountLabel: text(card?.viewCountLabel, item?.viewCountLabel) ?? "",
+                isLive: card?.contentKind.kind == "stream" || item?.isLive == true,
+                isShort: card?.contentKind.kind == "short" || item?.isShort == true
             )
-            result.contentKind = card.contentKind.kind
-            result.contentKindSource = card.contentKind.source
-            positions[card.id] = videos.count
+            result.contentKind = card?.contentKind.kind
+            result.contentKindSource = card?.contentKind.source
             videos.append(result)
         }
         return videos

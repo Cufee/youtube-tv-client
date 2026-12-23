@@ -4,7 +4,7 @@ import XCTest
 
 final class AccountSwitchTests: XCTestCase {
     @MainActor
-    func testLatePlaylistCannotFollowTheViewerAcrossAccounts() async throws {
+    func testLatePagesCannotFollowTheViewerAcrossAccounts() async throws {
         let name = "AccountSwitchTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer {
@@ -48,9 +48,27 @@ final class AccountSwitchTests: XCTestCase {
         XCTAssertEqual(StubYouTubeProtocol.requestCount, 4)
         XCTAssertEqual(try savedHome(), app.homeDestination)
 
+        let video = YouTubeVideo(id: "fixture_001", title: "Card", channelTitle: "Owner")
+        let channel = YouTubeChannel(id: "UC1234567890123456789012", title: "Owner")
+        let previousKey = try XCTUnwrap(app.detailKey(for: video.id))
+        StubYouTubeProtocol.respond { path, _ in
+            switch path {
+            case "/youtubei/v1/player": return ["_delay": 0.5, "videoDetails": ["videoId": video.id, "title": "A's title"]]
+            case "/youtubei/v1/browse": return ["_delay": 0.5, "contents": []]
+            default: return [:]
+            }
+        }
+        let oldVideo = Task { try await app.videoContext(for: video) }
+        let oldChannel = Task { try await app.channelPage(for: channel) }
+        func pendingRequests() -> Int {
+            StubYouTubeProtocol.bodies.filter { $0["videoId"] != nil || $0["browseId"] != nil }.count
+        }
+        for _ in 0..<100 where pendingRequests() < 4 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(pendingRequests(), 4)
         servePlaylist(video: "private_b", delay: 0)
         await app.switchAccount(to: "acct_b")
         XCTAssertEqual(app.activeAccount?.id, "acct_b")
+        XCTAssertNotEqual(try XCTUnwrap(app.detailKey(for: video.id)), previousKey)
         XCTAssertEqual(app.homeDestination, .defaultHome)
         XCTAssertEqual(try savedHome(), .defaultHome)
         XCTAssertEqual(app.customHomePlaylistShelf, .pending)
@@ -62,6 +80,14 @@ final class AccountSwitchTests: XCTestCase {
         app.setHomeDestination(.playlist(id: "PL_home", title: "B's playlist"))
         await app.loadCustomHomePlaylist(id: "PL_home")
         XCTAssertEqual(app.customHomePlaylistShelf.items.map(\.id), ["private_b"])
+        do {
+            _ = try await oldVideo.value
+            XCTFail("A's details returned after the switch")
+        } catch is CancellationError {}
+        do {
+            _ = try await oldChannel.value
+            XCTFail("A's uploads returned after the switch")
+        } catch is CancellationError {}
         do {
             _ = try await oldPage.value
             XCTFail("A's playlist page returned after the switch")

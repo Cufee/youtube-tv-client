@@ -2,6 +2,7 @@ import Foundation
 import AVFoundation
 import SwiftUI
 import Synchronization
+import class TVPlayerKit.HeadphonePlayback
 import class TVPlayerKit.PlayerUIModel
 import YouTubeTVKit
 #if os(tvOS)
@@ -371,6 +372,7 @@ public final class AppState {
     private var lastPublishedLoungePhase: LoungePlaybackState?
     private var lastLoungeTickBroadcastAt: Date = .distantPast
     private var pendingLoungeSeekSeconds: Double?
+    private let resolvingHeadphones = HeadphonePlayback()
     private var pauseAfterResolution = false
     private var loungeCallbacksConfigured = false
     private var pairingGeneration = 0
@@ -1566,6 +1568,8 @@ public final class AppState {
         lastLoungeTickBroadcastAt = .distantPast
         pendingLoungeSeekSeconds = nil
         pauseAfterResolution = false
+        // Neither engine owns the audio route while we wait for a stream, including auto-next.
+        resolvingHeadphones.startPauseOnly { [weak self] in self?.pauseAfterResolution = true }
 
         if sponsorBlockEnabled {
             let targetID = video.id
@@ -1683,6 +1687,7 @@ public final class AppState {
                     qualityLabel: streamToPlay.primaryFormat.isHLS ? "Auto" : (streamToPlay.primaryFormat.menuLabel ?? streamToPlay.primaryFormat.qualityLabel),
                     asset: streamToPlay.playbackAsset
                 )
+                resolvingHeadphones.stop()
                 if pauseAfterResolution { playbackEngine.pause() }
                 isResolvingPlayback = false
                 playbackEngine.setSidecarCaptionTracks(resolved.captions)
@@ -1692,6 +1697,7 @@ public final class AppState {
                     exitPlayback()
                     return
                 }
+                resolvingHeadphones.stop()
                 isResolvingPlayback = false
                 let reason = playbackStage == .selectFormat ? .noSDR : LocalDebugLog.resolutionResult(error)
                 debugLog.playbackFailed(playbackStage, reason, attempt: playbackAttempt, videoID: video.id,
@@ -1828,6 +1834,7 @@ public final class AppState {
         let pos = playerSnapshot.positionSeconds
         let dur = max(playerSnapshot.durationSeconds, activeStream?.durationSeconds ?? activeVideo?.durationSeconds ?? 0)
         activePlaybackCPN = LoungeWire.makeCPN()
+        resolvingHeadphones.stop()
         playbackEngine.stop()
         playerSnapshot = PlaybackSnapshot()
         activeVideo = nil

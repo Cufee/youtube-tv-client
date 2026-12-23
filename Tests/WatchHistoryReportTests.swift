@@ -734,6 +734,32 @@ final class WatchHistoryReportTests: XCTestCase {
         XCTAssertEqual(sink.events.last?.segmentEndSeconds, 37)
     }
 
+    @MainActor
+    func testDisconnectBeforeTheReplacementStreamLoadsPausesOnlyThatStart() async throws {
+        let suite = "route-handoff-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(false, forKey: "sponsorblock_enabled")
+        let player = HandoffPlayer()
+        let state = AppState(defaults: defaults, playbackEngine: player, streamResolver: FoundAtOnce())
+        defer { state.exitPlayback() }
+        let queue = ["first", "second"].map { YouTubeVideo(id: $0, title: $0, channelTitle: "Channel") }
+        state.startPlayback(video: queue[0], queue: queue)
+        await eventually { player.starts.count == 1 }
+        XCTAssertFalse(player.paused)
+
+        state.playNextInQueue()
+        XCTAssertTrue(state.isResolvingPlayback)
+        NotificationCenter.default.post(name: AVAudioSession.routeChangeNotification, object: AVAudioSession.sharedInstance(),
+            userInfo: [AVAudioSessionRouteChangeReasonKey: AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue])
+        await eventually { player.starts.count == 2 }
+        XCTAssertTrue(player.paused, "Auto-next must not start on the TV speakers after a disconnect")
+
+        state.retryPlayback()
+        await eventually { player.starts.count == 3 }
+        XCTAssertFalse(player.paused, "An explicit retry starts a fresh attempt")
+    }
+
     /// A phone's seek that comes while the previous session is closing is where the new video
     /// starts, and where its watching starts: begun at 0:00 and started at 0:48, the first report
     /// said 0:00 to 0:48 had been watched.

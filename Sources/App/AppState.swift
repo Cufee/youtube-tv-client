@@ -388,6 +388,8 @@ public final class AppState {
     public var activeStream: ResolvedStream?
     /// The Quality menu's choice for a video played one file at a time; nil is Auto.
     public var chosenQualityLabel: String?
+    /// Keep the language through replacement items that fail before discovering their tracks.
+    @ObservationIgnored private var lastSelectedAudio: PlaybackAudioTrack?
     public var activeSponsorSegments: [SponsorBlockSegment] = []
     public var playerSnapshot = PlaybackSnapshot()
     public var playerError: String?
@@ -813,7 +815,7 @@ public final class AppState {
         let oldEngine = playbackEngine
         activeStream = stream
         selectPlaybackBackend(for: stream)
-        let language = snapshot.audioTracks.first { $0.id == snapshot.selectedAudioTrackID }?.languageCode
+        let language = lastSelectedAudio?.languageCode
         let fixed = chosenQualityLabel ?? snapshot.selectedQualityLabel
         if oldEngine !== playbackEngine {
             (playbackEngine as? MPVPlaybackEngine)?.setSeparateAudio(stream.separateAudio, preferredLanguage: language)
@@ -826,7 +828,8 @@ public final class AppState {
         let choices = qualityChoices
         let retained = fixed.flatMap { PlaybackQualityOption.retainedLabel($0, in: choices.compactMap(\.qualityID)) }
         let twin = choices.first { $0.qualityID == retained }
-        chosenQualityLabel = choices.count > 1 ? twin?.qualityID : nil
+        // Even a single file can carry a manual choice back to a multi-quality master.
+        chosenQualityLabel = twin?.qualityID
         reload(twin ?? stream.primaryFormat, video: video, previous: snapshot, asset: stream.playbackAsset)
         if oldEngine !== playbackEngine { playbackEngine.setRate(snapshot.rate) }
     }
@@ -1961,9 +1964,7 @@ public final class AppState {
                        retry: PlaybackRetry? = nil) {
         guard !isChangingAccount, isAvailable(video.id, access: video.access) else { return }
         let retryQuality = retry == nil ? nil : chosenQualityLabel ?? playerSnapshot.selectedQualityLabel
-        let retryAudio = retryQuality == nil ? nil : playerSnapshot.audioTracks.first {
-            $0.id == playerSnapshot.selectedAudioTrackID
-        }
+        let retryAudio = retryQuality == nil ? nil : lastSelectedAudio
         let retryPaused = retryQuality != nil && (recheckPauseRequested() || playerSnapshot.phase == .paused)
         awaitingSessionFrame = true
         playStartedAt = CACurrentMediaTime()
@@ -1993,10 +1994,7 @@ public final class AppState {
         // viewer's choice even if this attempt never gets a response.
         playerSnapshot.selectedQualityLabel = retryQuality
         if retryQuality != nil { playerSnapshot.positionSeconds = explicitStartPosition ?? 0 }
-        if let retryAudio {
-            playerSnapshot.audioTracks = [retryAudio]
-            playerSnapshot.selectedAudioTrackID = retryAudio.id
-        }
+        lastSelectedAudio = retryAudio
         linkedVideoID = nil
         refreshDisplayOutput()
         playbackOptions = nil
@@ -2295,7 +2293,7 @@ public final class AppState {
                 stream = selected
             }
             let previous = playerSnapshot
-            let language = previous.audioTracks.first { $0.id == previous.selectedAudioTrackID }?.languageCode
+            let language = lastSelectedAudio?.languageCode
             playbackOptions = options
             activeStream = stream
             chosenQualityLabel = label == nil ? nil : stream.primaryFormat.qualityID
@@ -2324,12 +2322,12 @@ public final class AppState {
     /// Plays the menu entry `label` from where the video is, or the best one for Auto (nil).
     public func switchQuality(label: String?) {
         let choices = qualityChoices
-        guard choices.count > 1, label != chosenQualityLabel, let video = activeVideo,
+        guard !choices.isEmpty, label != chosenQualityLabel, let video = activeVideo,
               let format = label.map({ label in choices.first { $0.qualityID == label } }) ?? choices.first
         else { return }
         let previous = playerSnapshot
         chosenQualityLabel = label
-        guard format.menuLabel != previous.activeQualityLabel else { return }
+        guard choices.count > 1, format.menuLabel != previous.activeQualityLabel else { return }
         reload(format, video: video, previous: previous, asset: nil)
     }
 
@@ -2423,6 +2421,7 @@ public final class AppState {
         handoffHeadphones.stop()
         playbackEngine.stop()
         playerSnapshot = PlaybackSnapshot()
+        lastSelectedAudio = nil
         activeVideo = nil
         activeQueue = []
         isRecommendationQueue = false
@@ -2498,6 +2497,9 @@ public final class AppState {
         }
         playerSnapshot = snap
         guard let video = activeVideo else { return }
+        if !snap.audioTracks.isEmpty {
+            lastSelectedAudio = snap.audioTracks.first { $0.id == snap.selectedAudioTrackID }
+        }
 
         // While the player seeks, its place is the one it was asked for. The first place it
         // gives after that is where it landed, and what is watched next counts from there.

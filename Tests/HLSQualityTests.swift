@@ -384,6 +384,102 @@ final class HLSQualityTests: XCTestCase {
         try await checkFixedRetry(failFirstRefresh: true)
     }
 
+    func testSingleHDRFileKeepsFixedQualityAcrossBackendChangesUntilAuto() async throws {
+        try await requireFixture()
+        // Generate the fixture's VP9 file, then restore normal resolution for other tests.
+        for profile in ["hdr", "normal"] {
+            var request = URLRequest(url: base.appendingPathComponent("debug/playback"))
+            request.httpMethod = "POST"
+            request.httpBody = try JSONSerialization.data(withJSONObject: ["profile": profile])
+            let (_, response) = try await URLSession.shared.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        }
+        let master = base.appendingPathComponent("media/hls/quality.m3u8")
+        let source = ResolvedStream(
+            videoID: video.id, title: video.title, durationSeconds: 20,
+            primaryFormat: stream(master).primaryFormat,
+            alternateFormats: [.init(id: "hlg", url: base.appendingPathComponent("media/hlg-tag.mp4"),
+                                     mimeType: "video/mp4", height: 720, fps: 5, videoCodec: "vp9.2")],
+            resolverEngine: "fixture"
+        )
+        let (app, engine, player) = try makeApp(RenewingResolver(source, nil))
+        defer { app.exitPlayback() }
+        let controls = YouTubePlayerSession(app: app, video: video)
+        app.startPlayback(video: video, explicitStartPosition: 4)
+        try await waitFor("SDR quality choices") { engine.snapshot.qualityOptions.count == 2 && player.currentTime().seconds >= 4 }
+        controls.selectQuality(id: "720p")
+        try await waitFor("fixed SDR 720p") {
+            (player.currentItem?.asset as? AVURLAsset)?.url.scheme == "yttv-variants" &&
+                player.timeControlStatus == .playing && engine.snapshot.videoHeight == 720
+        }
+        let before = try await videoRequests(1080)
+        app.setHDRPreference(.on)
+        let mpv = try XCTUnwrap(app.playbackEngine as? MPVPlaybackEngine)
+        let window = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.windows.first }.first)
+        let surface = mpv.makePlayerView()
+        surface.frame = window.bounds
+        window.addSubview(surface)
+        defer { surface.removeFromSuperview() }
+        try await waitFor("the only HDR file") { mpv.snapshot.videoHeight == 720 && mpv.snapshot.phase == .playing }
+        XCTAssertEqual(app.qualityChoices.count, 1)
+        XCTAssertEqual(controls.quality?.selectedID, "720p")
+        XCTAssertTrue(controls.quality?.choices.contains { $0.id == "720p" } == true)
+        app.setHDRPreference(.off)
+        try await waitFor("return to SDR") { player.timeControlStatus == .playing && engine.snapshot.videoHeight > 0 }
+        XCTAssertEqual(controls.quality?.selectedID, "720p")
+        XCTAssertEqual(engine.snapshot.videoHeight, 720)
+        let after = try await videoRequests(1080)
+        XCTAssertEqual(after, before)
+        app.setHDRPreference(.on)
+        try await waitFor("HDR again") { mpv.snapshot.videoHeight == 720 && mpv.snapshot.phase == .playing }
+        controls.selectQuality(id: nil)
+        XCTAssertNil(app.chosenQualityLabel)
+        app.setHDRPreference(.off)
+        try await waitFor("Auto restored") { engine.snapshot.qualityOptions.count == 2 && player.timeControlStatus == .playing }
+        XCTAssertNil(controls.quality?.selectedID)
+        let asset = try XCTUnwrap(player.currentItem?.asset as? AVURLAsset)
+        let variants = try await asset.load(.variants)
+        XCTAssertEqual(variants.count, 2)
+    }
+
+    func testFailedItemBeforeTrackDiscoveryKeepsAudioForNextFixedRetry() async throws {
+        try await requireFixture()
+        let original = base.appendingPathComponent("media/hls/quality.m3u8")
+        let isolated = URLQueryItem(name: "isolated", value: "1")
+        let renewed = original.appending(queryItems: [isolated])
+        let rendition = base.appendingPathComponent("media/hls/quality_1080.m3u8").appending(queryItems: [isolated])
+        let (app, engine, player) = try makeApp(RenewingResolver(stream(original), stream(renewed)))
+        defer { app.exitPlayback() }
+        app.startPlayback(video: video, explicitStartPosition: 5)
+        try await waitFor("menu") { engine.snapshot.qualityOptions.count == 2 && player.currentTime().seconds >= 5 }
+        engine.selectQuality(label: "1080p", shouldStartPaused: app.recheckPauseRequested)
+        try await waitFor("fixed 1080p with Spanish audio available") {
+            (player.currentItem?.asset as? AVURLAsset)?.url.scheme == "yttv-variants" &&
+                engine.snapshot.videoHeight == 1080 && engine.snapshot.audioTracks.contains { $0.languageCode == "es" }
+        }
+        let spanish = try XCTUnwrap(engine.snapshot.audioTracks.first { $0.languageCode == "es" })
+        engine.selectAudioTrack(id: spanish.id)
+        try await waitFor("Spanish selected") { app.playerSnapshot.selectedAudioTrackID == spanish.id }
+        app.pausePlayback()
+        let position = app.playerSnapshot.positionSeconds
+        try await fault(rendition, status: 410)
+        app.retryPlayback(explicitStartPosition: position)
+        try await waitFor("the renewed video playlist also expired") {
+            if case .failed = app.playerSnapshot.phase { return true }
+            return false
+        }
+        try await fault(rendition)
+        XCTAssertEqual(app.playerSnapshot.selectedQualityLabel, "1080p")
+        app.retryPlayback(explicitStartPosition: app.playerSnapshot.positionSeconds)
+        try await waitFor("fixed Retry with audio") {
+            player.currentItem?.status == .readyToPlay && engine.snapshot.videoHeight == 1080 &&
+                engine.snapshot.selectedAudioTrackID != nil
+        }
+        XCTAssertEqual(engine.snapshot.selectedQualityLabel, "1080p")
+        XCTAssertEqual(engine.snapshot.phase, .paused)
+        XCTAssertEqual(engine.snapshot.audioTracks.first { $0.id == engine.snapshot.selectedAudioTrackID }?.languageCode, "es")
+    }
+
     func testChangedLadderPrefersExactChoiceThenSameResolutionThenNextLowerStep() {
         let labels = ["2160p", "1080p60", "1080p", "720p", "480p"]
         XCTAssertEqual(PlaybackQualityOption.retainedLabel("1080p", in: labels), "1080p")

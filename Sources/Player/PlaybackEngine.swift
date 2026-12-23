@@ -667,8 +667,6 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         qualitySource = item.asset as? AVURLAsset
         playbackUserAgent = headers.first { $0.key.caseInsensitiveCompare("User-Agent") == .orderedSame }?.value
         resetItemCaptions()
-        snapshot.audioTracks = []
-        snapshot.selectedAudioTrackID = nil
         snapshot.captionTracks = sidecarTracks.map(PlaybackCaptionTrack.sidecar)
 
         // A Retry or HDR change can carry a fixed choice into a new delivery. Installing
@@ -867,6 +865,9 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         embeddedOptions = [:]
         audibleGroup = nil
         audibleOptions = [:]
+        // The previous item's audio IDs cannot be selected on the replacement.
+        snapshot.audioTracks = []
+        snapshot.selectedAudioTrackID = nil
         embeddedCaptionTracks = []
         embeddedCue = []
     }

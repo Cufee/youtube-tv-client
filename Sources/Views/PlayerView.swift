@@ -171,7 +171,7 @@ final class YouTubePlayerSession: PlayerSession, PlayerEngine {
             )
         }
         let formats = app.qualityChoices
-        if formats.count > 1 {
+        if formats.count > 1 || app.chosenQualityLabel != nil || app.offersHDR {
             choices += formats.compactMap { format in
                 guard let id = format.qualityID, let title = format.menuLabel else { return nil }
                 return PlayerQuality.Choice(id: id, title: title)

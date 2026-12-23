@@ -27,7 +27,7 @@ public struct WatchHistoryYouTube: Sendable {
         self.send = send
     }
 
-    public init(_ client: any YouTubeTVClient) {
+    public init(_ client: any YouTubeTVWatchReporting) {
         self.init(
             tracking: { try await client.watchTracking(videoID: $0, accountID: $1) },
             send: { try await client.report($0, accountID: $1) }

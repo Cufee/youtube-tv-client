@@ -26,13 +26,13 @@ public actor PublicYouTubeBrowseClient {
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
     private var baseURL: URL
     private let session: URLSession
-    private let client: any YouTubeTVClient
+    private let client: any YouTubeTVMetadataClient
     private var categoryCache: [YouTubeBrowseCategory: (fetchedAt: Date, page: PublicBrowsePage)] = [:]
     private static let continuationEndpoints: Set<String> = ["browse", "search"]
     private let cacheTTL: TimeInterval = 300
 
     public init(baseURL: URL = PublicYouTubeBrowseClient.defaultBaseURL, session: URLSession? = nil,
-                client: any YouTubeTVClient = YouTubeTV.client()) {
+                client: any YouTubeTVMetadataClient = YouTubeTV.client()) {
         self.baseURL = baseURL
         self.session = session ?? Self.makeSession()
         self.client = client

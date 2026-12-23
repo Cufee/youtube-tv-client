@@ -575,7 +575,7 @@ UNSHAPED_PREFIXES = ("/debug/", "/healthz", "/api/lounge/bc/bind")
 # Logs and request counters may contain route labels, never arbitrary paths or query values.
 FIXED_ROUTES = {
     "/media/hlg-tag.mp4", "/media/sdr-tag.mp4", "/media/low-tag.mp4",
-    "/healthz", "/fixture/history", "/fixture/recommendations", "/fixture/player",
+    "/healthz", "/fixture/history", "/fixture/recommendations", "/fixture/player", "/fixture/not-interested",
     "/api/stats/playback", "/api/stats/watchtime", "/complete/search", "/v1/test-progress",
     "/youtube/v3/channels", "/youtube/v3/subscriptions", "/youtube/v3/playlists", "/youtube/v3/playlistItems",
     "/youtube/v3/videos", "/youtube/v3/videos/getRating", "/youtube/v3/videos/rate", "/youtube/v3/search",
@@ -1788,6 +1788,13 @@ def make_handler(state: FixtureState):
 
             if state.replay and parsed.path in ("/youtubei/v1/browse", "/youtubei/v1/search", "/youtubei/v1/next", "/youtubei/v1/player"):
                 self._replay_youtubei(parsed.path.rsplit("/", 1)[1], body)
+                return
+
+            if parsed.path == "/fixture/not-interested":
+                if not self._account():
+                    self._json(401, {"error": "unauthorized"})
+                elif not self._maybe_fault(parsed.path):
+                    self._json(200, {"processed": bool(parse_qs(parsed.query).get("id"))})
                 return
 
             if parsed.path == "/debug/network":

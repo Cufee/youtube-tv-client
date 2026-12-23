@@ -247,6 +247,18 @@ public actor FixtureYouTubeTVClient: YouTubeTVClient {
 
     // MARK: - Actions
 
+    public nonisolated func supportsRecommendationFeedback(for video: YouTubeTVVideo) -> Bool {
+        !video.id.isEmpty
+    }
+
+    public func markNotInterested(in video: YouTubeTVVideo, accountID: String) async throws -> Bool {
+        let turn = accountTurn
+        let response = try await get("fixture/not-interested", query: [URLQueryItem(name: "id", value: video.id)],
+                                     method: "POST", as: accountID)
+        guard accountTurn == turn else { throw YouTubeTVError.notSignedIn }
+        return response["processed"] as? Bool == true
+    }
+
     public func setRating(_ rating: YouTubeTVRating, forVideo videoID: String) async throws {
         _ = try await get(
             "youtube/v3/videos/rate",

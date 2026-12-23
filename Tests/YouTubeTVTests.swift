@@ -539,6 +539,150 @@ final class YouTubeTVTests: XCTestCase {
         return (AppState(defaults: defaults, publicBrowseClient: browse, youTubeTV: client), defaults)
     }
 
+    @MainActor func testMarkWatchedBelongsToOneViewerAndNeverReportsPlayback() async throws {
+        let (state, _) = try await recommendationState()
+        let id = UUID().uuidString
+        let card: [String: Any] = [
+            "id": id, "snippet": ["title": "Partial"], "contentDetails": ["duration": "PT10M"],
+            "fixtureWatch": ["percent": 50, "resumeSeconds": 300],
+        ]
+        await injectFault(path: "/fixture/recommendations?page=0", status: 200, body: ["items": [card]])
+        await injectFault(path: "/fixture/history?page=0", status: 200, body: ["items": [card]])
+        let guest = YouTubeVideo(id: id, title: "Guest", channelTitle: "Channel")
+        let guestMenu = state.videoActions(for: guest)
+        XCTAssertTrue(guestMenu.canMarkWatched)
+        XCTAssertFalse(guestMenu.canMarkNotInterested)
+        await state.markWatched(guestMenu)
+        XCTAssertTrue(state.completedVideoIDs.contains(id))
+
+        await state.switchAccount(to: "acct_a")
+        let video = try XCTUnwrap(state.recommendedVideos.first)
+        XCTAssertTrue(state.continueWatching.contains { $0.videoID == id })
+        XCTAssertFalse(state.completedVideoIDs.contains(id))
+        XCTAssertFalse(state.videoActions(for: video).canMarkNotInterested, "The same video on another shelf")
+        let menu = state.videoActions(for: video, recommended: true)
+        XCTAssertTrue(menu.canMarkWatched)
+        await state.markWatched(menu)
+        XCTAssertTrue(state.completedVideoIDs.contains(id))
+        XCTAssertFalse(state.videoActions(for: video).canMarkWatched)
+        XCTAssertTrue(state.recommendedVideos.contains { $0.id == id })
+        XCTAssertFalse(state.continueWatching.contains { $0.videoID == id })
+        XCTAssertNil(state.progressByVideoID[id])
+        await state.refreshAllShelves()
+        XCTAssertTrue(state.completedVideoIDs.contains(id))
+        XCTAssertEqual(state.watchHistory.items.first?.id, id)
+        let point = await state.progressEngine.resumeRecord(accountID: "acct_a", videoID: id)
+        XCTAssertEqual(point?.origin, .localDeviceOnly)
+        XCTAssertEqual(ResumePoint.seconds(local: point, account: nil, duration: 600), 0)
+        for path in ["/api/stats/playback", "/api/stats/watchtime", "POST /fixture/not-interested"] {
+            let count = await requestCount(path)
+            XCTAssertEqual(count, 0)
+        }
+        let live = YouTubeVideo(id: "live", title: "Live", channelTitle: "Channel", isLive: true)
+        XCTAssertFalse(state.videoActions(for: live).canMarkWatched)
+        let upcoming = YouTubeTVMapping.video(.init(id: "upcoming", title: "Soon", isUpcoming: true))
+        XCTAssertFalse(state.videoActions(for: upcoming).canMarkWatched)
+        let restored = try JSONDecoder().decode(YouTubeVideo.self, from: JSONEncoder().encode(upcoming))
+        XCTAssertFalse(state.videoActions(for: restored).canMarkWatched)
+        await state.progressEngine.clearAccountProgress(accountID: "guest")
+        _ = await state.signOutActiveAccount()
+        await state.markWatched(menu)
+        let cleared = await state.progressEngine.resumeRecord(accountID: "acct_a", videoID: id)
+        XCTAssertNil(cleared, "A stale menu cannot recreate signed-out data")
+        await resetFixture()
+    }
+
+    @MainActor func testNotInterestedRequiresConfirmationStaysOffHomeAndPreservesExplicitQueues() async throws {
+        let (state, _) = try await recommendationState()
+        let endpoint = "/fixture/not-interested"
+        let ids = ["current", "unwanted", "phone", "next"]
+        await injectFault(path: "/fixture/recommendations?page=0", status: 200,
+                          body: ["items": ids.map { ["id": $0] }, "nextPage": 1])
+        await injectFault(path: "/fixture/recommendations?page=1", status: 200,
+                          body: ["items": [["id": "unwanted"], ["id": "other"]]])
+        await state.switchAccount(to: "acct_a")
+        let cards = state.recommendedVideos
+        let unwanted = try XCTUnwrap(cards.first { $0.id == "unwanted" })
+        let menu = state.videoActions(for: unwanted, recommended: true)
+        XCTAssertTrue(menu.canMarkNotInterested)
+        await state.markNotInterested(state.videoActions(for: unwanted))
+        let before = await requestCount("POST " + endpoint)
+        XCTAssertEqual(before, 0)
+        await injectFault(path: endpoint, status: 200, body: ["processed": false])
+        await state.markNotInterested(menu)
+        XCTAssertEqual(state.videoActionError, .unavailable)
+        XCTAssertEqual(state.recommendedVideos.map(\.id), ids)
+        state.videoActionError = nil
+        await injectFault(path: endpoint, status: 503)
+        await state.markNotInterested(menu)
+        XCTAssertEqual(state.videoActionError, .feedback)
+        XCTAssertEqual(state.recommendedVideos.map(\.id), ids)
+        state.videoActionError = nil
+        await injectFault(path: endpoint, delayMs: 200)
+        let submission = Task { await state.markNotInterested(menu) }
+        for _ in 0..<100 where state.videoActions(for: unwanted, recommended: true).canMarkNotInterested {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        await state.markNotInterested(menu)
+        await state.loadMoreRecommendations()
+        await submission.value
+        let after = await requestCount("POST " + endpoint)
+        XCTAssertEqual(after, 3, "Exactly one submission while an action is in flight")
+        XCTAssertNil(state.videoActionError)
+        XCTAssertEqual(state.recommendedVideos.map(\.id), ["current", "phone", "next", "other"])
+        XCTAssertFalse(state.videoActions(for: unwanted, recommended: true).canMarkNotInterested)
+        await state.refreshAllShelves()
+        XCTAssertFalse(state.recommendedVideos.contains { $0.id == unwanted.id })
+
+        state.setSponsorBlockEnabled(false)
+        let current = try XCTUnwrap(cards.first)
+        state.startPlayback(video: current, queue: .recommended(cards))
+        defer { state.exitPlayback() }
+        state.handleLoungeCommand(.addVideo(videoID: "phone"))
+        for video in cards where ["phone", "current", "next"].contains(video.id) {
+            await state.markNotInterested(state.videoActions(for: video, recommended: true))
+        }
+        XCTAssertEqual(state.activeQueue.map(\.id), ["current", "phone"])
+        state.startPlayback(video: current, queue: cards)
+        XCTAssertEqual(state.activeQueue.map(\.id), ids)
+        await resetFixture()
+    }
+
+    func testFeedbackUsesTheVisibleOccurrenceAfterFilteringDuplicateListings() throws {
+        let short = YouTubeTVVideo(id: "same", title: "Short", isShort: true)
+        let regular = YouTubeTVVideo(id: "same", title: "Video")
+        let feed = RecommendationFeed(page: .init(sections: [
+            .init(title: nil, items: [.video(short), .video(regular)]),
+        ]))
+        let shown = try XCTUnwrap(feed.videos(hidingMovies: false) { !$0.isShort }.first)
+        XCTAssertEqual(feed.card(for: shown), regular)
+        XCTAssertNil(feed.card(for: .init(id: "same", title: "Stale", channelTitle: "")))
+    }
+
+    @MainActor func testNotInterestedCannotCrossAnAccountSwitchAndBack() async throws {
+        let (state, _) = try await recommendationState()
+        let client = try XCTUnwrap(state.youTubeTV as? FixtureYouTubeTVClient)
+        _ = try await client.signInAs("acct_b")
+        await state.switchAccount(to: "acct_a")
+        let item = try XCTUnwrap(state.recommendedVideos.first)
+        let menu = state.videoActions(for: item, recommended: true)
+        await injectFault(path: "/fixture/not-interested", delayMs: 700)
+        let sending = Task { await state.markNotInterested(menu) }
+        for _ in 0..<100 {
+            if await requestCount("POST /fixture/not-interested") > 0 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await state.switchAccount(to: "acct_b")
+        await state.switchAccount(to: "acct_a")
+        await sending.value
+        await state.markNotInterested(menu)
+        let count = await requestCount("POST /fixture/not-interested")
+        XCTAssertEqual(count, 1)
+        XCTAssertNil(state.videoActionError)
+        XCTAssertTrue(state.recommendedVideos.contains { $0.id == item.id })
+        await resetFixture()
+    }
+
     @MainActor func testOffersAndUnconfirmedMembershipNeverSurfaceWithMoviesEnabled() async throws {
         let (state, _) = try await recommendationState()
         state.setHideMovies(false)

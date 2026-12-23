@@ -461,6 +461,7 @@ struct HomeView: View {
                 onPlayImmediate: { appState.startPlayback(video: $0, queue: .recommended(videos)) },
                 onOpenDetails: { details = DetailSelection(video: $0, queue: .recommended(videos)) },
                 onOpenChannel: { selectedChannel = $0 },
+                isRecommendation: true,
                 onFocus: { video in
                     guard appState.hasMoreRecommendations, nearEnd.contains(video.id) else { return }
                     Task { await appState.loadMoreRecommendations() }

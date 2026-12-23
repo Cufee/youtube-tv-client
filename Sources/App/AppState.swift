@@ -207,9 +207,21 @@ public final class SearchCatalog {
 public struct RecommendationFeed: Equatable, Sendable {
     public private(set) var page: YouTubeTVPage
     private var followed: Set<YouTubeTVContinuation> = []
+    private var cards: [String: [YouTubeTVVideo]]
 
     public init(page: YouTubeTVPage) {
         self.page = page
+        cards = Dictionary(grouping: page.videos, by: \.id)
+    }
+
+    // Filtering happens before deduplication, so the first listing for an ID
+    // might have been hidden. Only access restrictions are shared across copies.
+    func card(for video: YouTubeVideo) -> YouTubeTVVideo? {
+        cards[video.id]?.first {
+            var candidate = YouTubeTVMapping.video($0)
+            candidate.access = video.access
+            return candidate == video
+        }
     }
 
     var continuation: YouTubeTVContinuation? {
@@ -230,6 +242,7 @@ public struct RecommendationFeed: Equatable, Sendable {
     mutating func append(_ more: YouTubeTVPage, after continuation: YouTubeTVContinuation) {
         followed.insert(continuation)
         page = page.appendingUniqueVideos(more)
+        cards = Dictionary(grouping: page.videos, by: \.id)
     }
 }
 
@@ -291,6 +304,10 @@ public final class AppState {
     /// The signed-in account's recommendation feed, in the rows YouTube gives it.
     public private(set) var homeRecommendations: ShelfLoadState<RecommendationFeed> =
         .empty(reason: "Sign in to see videos recommended for you.")
+    private var dismissedRecommendations = Set<String>()
+    private var pendingFeedback = Set<String>()
+    private(set) var completedVideoIDs = Set<String>()
+    var videoActionError: VideoActionError?
     public private(set) var isLoadingMoreRecommendations = false
     enum RecommendationPageStop { case failed, noNewVideos }
     private(set) var recommendationPageStop: RecommendationPageStop?
@@ -406,6 +423,7 @@ public final class AppState {
     @ObservationIgnored private var playbackAttempt = UUID()
     @ObservationIgnored private var playbackStage: LocalDebugLog.Operation = .resolve
     @ObservationIgnored private var playStartedAt: CFTimeInterval?
+    @ObservationIgnored private var awaitingSessionFrame = false
     @ObservationIgnored private(set) var preparation: PlaybackPreparation?
     @ObservationIgnored private weak var claimedPreparation: PlaybackPreparation?
     @ObservationIgnored private var pendingBrowseFocus: UUID?
@@ -413,7 +431,8 @@ public final class AppState {
     @ObservationIgnored private var queueExpiry: Task<Void, Never>?
     @ObservationIgnored private var renewQueueNearEnd = false
     @ObservationIgnored private var notedPlayerFailure = false
-    @ObservationIgnored private var startupRecovery: (attempt: UUID, generation: Int, position: Double)?
+    enum PlaybackRetry { case refreshPair, last }
+    @ObservationIgnored private var startupRecovery: (attempt: UUID, generation: Int, position: Double, next: PlaybackRetry)?
     private var activePlaybackCPN: String = LoungeWire.makeCPN()
     private var loungeListID: String?
     private var lastPublishedLoungeVideoID: String?
@@ -882,7 +901,9 @@ public final class AppState {
     }
 
     private func recommendations(hidingMovies: Bool) -> [YouTubeVideo] {
-        homeRecommendations.items.first?.videos(hidingMovies: hidingMovies, matching: isVisible) ?? []
+        homeRecommendations.items.first?.videos(hidingMovies: hidingMovies) {
+            !dismissedRecommendations.contains($0.id) && isVisible($0)
+        } ?? []
     }
 
     public var hasMoreRecommendations: Bool {
@@ -1027,6 +1048,10 @@ public final class AppState {
         TopShelfPublisher.shared?.clearAccount()
         #endif
         progressByVideoID = [:]
+        completedVideoIDs = []
+        dismissedRecommendations = []
+        pendingFeedback = []
+        videoActionError = nil
         savedPlaces = []
         accountPlaces = AccountPlaces()
         watchHistoryReportStatus = .nothingPlayedYet
@@ -1743,6 +1768,71 @@ public final class AppState {
         try await youTubeTV.setRating(rating, forVideo: id)
     }
 
+    enum VideoActionError: String, Identifiable {
+        case save = "Couldn’t mark this video as watched on this device."
+        case unavailable = "YouTube doesn’t offer Not interested for this video."
+        case feedback = "YouTube didn’t confirm your feedback. Try again later."
+        var id: Self { self }
+    }
+
+    /// Capture the viewer and the exact card when the menu opens. The account may
+    /// have switched away and back before a command runs or its response arrives.
+    struct VideoActions {
+        fileprivate let video: YouTubeVideo
+        fileprivate let accountID: String?
+        fileprivate let generation: Int
+        fileprivate let recommendation: YouTubeTVVideo?
+        let canMarkWatched: Bool
+        var canMarkNotInterested: Bool { recommendation != nil }
+    }
+
+    func videoActions(for video: YouTubeVideo, recommended: Bool = false) -> VideoActions {
+        let available = !isChangingAccount && !isCompletingSignIn && isAvailable(video.id, access: video.access)
+        var card: YouTubeTVVideo?
+        if recommended, available, activeAccount != nil, !pendingFeedback.contains(video.id),
+           !dismissedRecommendations.contains(video.id), let item = homeRecommendations.items.first?.card(for: video),
+           youTubeTV.supportsRecommendationFeedback(for: item) {
+            card = item
+        }
+        return VideoActions(video: video, accountID: activeAccount?.id, generation: accountGeneration,
+                            recommendation: card, canMarkWatched: available && !video.isLive && !video.isUpcoming
+                                && activeVideo?.id != video.id && !completedVideoIDs.contains(video.id))
+    }
+
+    private func isCurrentViewer(_ actions: VideoActions) -> Bool {
+        !isChangingAccount && !isCompletingSignIn && actions.generation == accountGeneration
+            && actions.accountID == activeAccount?.id
+    }
+
+    func markWatched(_ actions: VideoActions) async {
+        let video = actions.video
+        guard isCurrentViewer(actions), actions.canMarkWatched, videoActions(for: video).canMarkWatched else { return }
+        let saved = await progressEngine.markWatchedLocally(accountID: actions.accountID ?? "guest", video: video)
+        guard isCurrentViewer(actions) else { return }
+        guard saved else { videoActionError = .save; return }
+        if preparation?.videoID == video.id { discardPlaybackPreparation() }
+        await refreshSavedPlaces()
+    }
+
+    func markNotInterested(_ actions: VideoActions) async {
+        guard isCurrentViewer(actions), let accountID = actions.accountID, let card = actions.recommendation,
+              !dismissedRecommendations.contains(card.id), homeRecommendations.items.first?.card(for: actions.video) == card,
+              isAvailable(card.id, access: actions.video.access),
+              pendingFeedback.insert(card.id).inserted else { return }
+        defer { if accountGeneration == actions.generation { pendingFeedback.remove(card.id) } }
+        do {
+            let processed = try await youTubeTV.markNotInterested(in: card, accountID: accountID)
+            guard isCurrentViewer(actions) else { return }
+            guard processed else { videoActionError = .unavailable; return }
+            dismissedRecommendations.insert(card.id)
+            if preparation?.videoID == card.id, activeVideo == nil { discardPlaybackPreparation() }
+            removeUnavailableFromQueue()
+            recommendationFiltersChanged()
+        } catch {
+            if isCurrentViewer(actions) { videoActionError = .feedback }
+        }
+    }
+
     public func prefetchThumbnails(for videos: [YouTubeVideo]) {
         // Do not request artwork or trigger eligibility checks for hidden listings.
         let urls = videos.lazy.filter { $0.access == nil && self.listingAccess[$0.id] == nil }
@@ -1843,10 +1933,11 @@ public final class AppState {
     // A phone request can override Hide Movies, but cannot grant membership.
     private func removeUnavailableFromQueue(prepareReplacement: Bool = true) {
         guard !activeQueue.isEmpty else { return }
-        let movies = isRecommendationQueue && hideMovies ? homeRecommendations.items.first?.movieIDs ?? [] : []
+        var excluded = isRecommendationQueue ? dismissedRecommendations : []
+        if isRecommendationQueue && hideMovies { excluded.formUnion(homeRecommendations.items.first?.movieIDs ?? []) }
         let remaining = activeQueue.filter { video in
             video.id == activeVideo?.id || (isAvailable(video.id, access: video.access)
-                && (!movies.contains(video.id) || phoneQueueIDs.contains(video.id)))
+                && (!excluded.contains(video.id) || phoneQueueIDs.contains(video.id)))
         }
         guard remaining.count != activeQueue.count else { return }
         activeQueue = remaining
@@ -1858,12 +1949,14 @@ public final class AppState {
     }
 
     func startPlayback(video: YouTubeVideo, queue: PlaybackQueue, explicitStartPosition: Double? = nil,
-                       retrying: Bool = false) {
+                       retry: PlaybackRetry? = nil) {
         guard !isChangingAccount, isAvailable(video.id, access: video.access) else { return }
+        let replacingUnopened = awaitingSessionFrame
+        awaitingSessionFrame = false
         playStartedAt = CACurrentMediaTime()
         ProfileTrace.event("play")
         startupRecovery = nil
-        if retrying { discardPlaybackPreparation() }
+        if retry != nil { discardPlaybackPreparation() }
         let prepared = takePreparation(for: video)
         installingPreparedPlayer = activeVideo == nil && prepared?.readyToPlay == true
         pauseRequested = false
@@ -1942,13 +2035,14 @@ public final class AppState {
             }
             // Read before anything is waited for: after that the places may be another account's.
             let accountPlace = activeAccount == nil ? nil : accountPlaces[video.id]
-            if retrying {
+            if retry != nil {
                 guard isStillThisStart() else { return }
                 await streamResolver.invalidateCache(videoID: video.id)
                 guard isStillThisStart() else { return }
             }
             if let (position, duration) = previous {
-                await progressEngine.endSession(position: position, duration: duration, reason: "transition")
+                await progressEngine.endSession(position: position, duration: duration, reason: "transition",
+                                                discardIfUnplayed: replacingUnopened)
                 guard isStillThisStart() else { return }
             }
             let savedPlace = explicitStartPosition == nil
@@ -2042,10 +2136,13 @@ public final class AppState {
                 Task { [allowHDR] in
                     await DiagnosticsTrace.shared.recordBackend(mpv: mpv, format: streamToPlay.primaryFormat, allowHDR: allowHDR)
                 }
+                awaitingSessionFrame = true
                 notePlayerLoad()
-                if !retrying, !video.isLive, streamResolver.supportsDeliveryRecovery,
-                   streamToPlay.primaryFormat.url.host == "127.0.0.1" {
-                    startupRecovery = (playbackAttempt, generation, startPosition)
+                let signedPair = streamToPlay.selectedPrimedFiles?.signedIn == true
+                if !video.isLive, streamResolver.supportsDeliveryRecovery, streamToPlay.primaryFormat.url.host == "127.0.0.1",
+                   retry == nil || (retry == .refreshPair && signedPair) {
+                    let next: PlaybackRetry = retry == nil && signedPair ? .refreshPair : .last
+                    startupRecovery = (playbackAttempt, generation, startPosition, next)
                 }
                 if let warmedMPV {
                     ProfileTrace.event("adopt")
@@ -2056,7 +2153,9 @@ public final class AppState {
                         native.audioFallbackLanguages = streamToPlay.audioFallbackLanguages
                         native.nextPreparedPlayer = matched ? prepared?.native : nil
                     }
-                    (playbackEngine as? MPVPlaybackEngine)?.setSeparateAudio(streamToPlay.separateAudio)
+                    (playbackEngine as? MPVPlaybackEngine)?.setSeparateAudio(
+                        streamToPlay.separateAudio, primedFiles: streamToPlay.selectedPrimedFiles
+                    )
                     playbackEngine.load(
                         url: streamToPlay.primaryFormat.url,
                         headers: streamToPlay.primaryFormat.headers,
@@ -2185,8 +2284,13 @@ public final class AppState {
         let clamped = max(0, dur > 0 ? min(dur, targetSeconds) : targetSeconds)
         startupRecovery?.position = clamped
         ProfileTrace.event("seek", ["from": from, "to": clamped])
+        let beforeFirstFrame = awaitingSessionFrame
         playbackEngine.seek(to: clamped)
         Task {
+            if beforeFirstFrame {
+                await progressEngine.moveSessionStart(to: clamped)
+                return
+            }
             await progressEngine.recordSeek(from: from, to: clamped, duration: dur)
             await refreshContinueWatchingOnly()
         }
@@ -2202,6 +2306,7 @@ public final class AppState {
         let pos = playerSnapshot.positionSeconds
         let dur = max(playerSnapshot.durationSeconds, activeStream?.durationSeconds ?? activeVideo?.durationSeconds ?? 0)
         playbackEngine.pause()
+        guard !awaitingSessionFrame else { return }
         Task {
             await progressEngine.recordPause(position: pos, duration: dur)
             await refreshContinueWatchingOnly()
@@ -2220,6 +2325,8 @@ public final class AppState {
     }
 
     public func exitPlayback() {
+        let leavingUnopened = awaitingSessionFrame
+        awaitingSessionFrame = false
         claimedPreparation?.source.cancel()
         discardPlaybackPreparation()
         startupRecovery = nil
@@ -2250,15 +2357,20 @@ public final class AppState {
 
         Task { await loungeReceiver.postNowPlaying(.idle) }
         Task {
-            await progressEngine.endSession(position: pos, duration: dur, reason: "exit")
+            await progressEngine.endSession(position: pos, duration: dur, reason: "exit",
+                                            discardIfUnplayed: leavingUnopened)
             await refreshContinueWatchingOnly()
         }
     }
 
     /// Starts again after a failed stream, with a fresh resolution and AVFoundation loader.
     public func retryPlayback(explicitStartPosition: Double? = nil) {
+        retryPlayback(explicitStartPosition: explicitStartPosition, retry: .last)
+    }
+
+    private func retryPlayback(explicitStartPosition: Double?, retry: PlaybackRetry) {
         guard !isChangingAccount, let video = activeVideo else { return }
-        startPlayback(video: video, queue: .current, explicitStartPosition: explicitStartPosition, retrying: true)
+        startPlayback(video: video, queue: .current, explicitStartPosition: explicitStartPosition, retry: retry)
         debugLog.record(.playback, .retry, attempt: playbackAttempt)
     }
 
@@ -2324,8 +2436,8 @@ public final class AppState {
                 notedPlayerFailure = true
                 debugLog.playbackFailed(playbackStage, failure, attempt: playbackAttempt, videoID: video.id)
                 Task { await DiagnosticsTrace.shared.addNote("player failed") }
-                // A player can reject the selected rendition after the media probe
-                // succeeds. Retry the same position once, only before the first frame.
+                // A primed signed-in pair can be refreshed once, then fall back.
+                // All other deliveries get at most one retry, before the first frame.
                 if playbackStage == .load, let recovery = startupRecovery,
                    recovery.attempt == playbackAttempt, recovery.generation == accountGeneration {
                     Task { [weak self] in
@@ -2334,7 +2446,7 @@ public final class AppState {
                               !isChangingAccount, let position = startupRecovery?.position else { return }
                         let pressedAt = playStartedAt
                         let keepPaused = pauseRequested
-                        retryPlayback(explicitStartPosition: position)
+                        retryPlayback(explicitStartPosition: position, retry: recovery.next)
                         pauseRequested = keepPaused
                         playStartedAt = pressedAt
                     }
@@ -2496,6 +2608,7 @@ public final class AppState {
     }
 
     private func handleFirstFrame(ms engineMs: Int) {
+        awaitingSessionFrame = false
         startupRecovery = nil
         let ms = playStartedAt.map { max(1, Int((CACurrentMediaTime() - $0) * 1000)) } ?? engineMs
         playStartedAt = nil
@@ -2592,6 +2705,7 @@ public final class AppState {
         let merged = MergedWatchHistory(accountID: activeAccount?.id, saved: savedPlaces,
                                         history: accountHistory, places: accountPlaces)
         if merged.progress != progressByVideoID { progressByVideoID = merged.progress }
+        if merged.completedVideoIDs != completedVideoIDs { completedVideoIDs = merged.completedVideoIDs }
         if merged.continuing != continueWatching { continueWatching = merged.continuing }
         if !merged.videos.isEmpty {
             if watchHistory.items != merged.videos { watchHistory = .loaded(merged.videos) }
@@ -2656,7 +2770,7 @@ public final class AppState {
     /// The place the video now playing has reached, once it has one.
     private var playbackPlace: (position: Double, duration: Double)? {
         let duration = max(playerSnapshot.durationSeconds, activeStream?.durationSeconds ?? 0)
-        guard activeVideo != nil, duration > 0, playerSnapshot.positionSeconds > 0 else { return nil }
+        guard !awaitingSessionFrame, activeVideo != nil, duration > 0, playerSnapshot.positionSeconds > 0 else { return nil }
         return (playerSnapshot.positionSeconds, duration)
     }
 

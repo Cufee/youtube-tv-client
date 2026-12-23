@@ -54,6 +54,7 @@ enum YouTubeTVMapping {
                 isLive: kinds.contains { $0.kind == "stream" } || listings.contains(where: \.isLive),
                 isShort: kinds.contains { $0.kind == "short" } || listings.contains(where: \.isShort)
             )
+            result.isUpcoming = listings.contains(where: \.isUpcoming)
             result.contentKind = kind?.kind
             result.contentKindSource = kind?.source
             let gates = copies.compactMap(\.access) + listings.compactMap(\.access)
@@ -103,6 +104,7 @@ enum YouTubeTVMapping {
             isShort: metadata?.contentKind.kind == "short" || known.isShort
         )
         result.access = known.access
+        result.isUpcoming = known.isUpcoming
         if let kind = metadata?.contentKind, kind.kind != "unknown" || known.contentKind == nil {
             result.contentKind = kind.kind
             result.contentKindSource = kind.source
@@ -145,6 +147,7 @@ enum YouTubeTVMapping {
             isShort: video.isShort
         )
         result.contentKind = video.contentKind.kind
+        result.isUpcoming = video.isUpcoming
         result.contentKindSource = video.contentKind.source
         result.access = video.access
         return result

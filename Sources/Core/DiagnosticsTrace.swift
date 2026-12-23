@@ -8,10 +8,12 @@ final class ResolutionTiming: Sendable {
 
     struct Checkpoint: Codable, Sendable {
         enum Stage: String, Codable, Sendable { case player, source, probe }
+        enum Delivery: String, Codable, Sendable { case sabr, direct }
         let stage: Stage
         let elapsedMs: Int
         var attempts: Int?
         var served: Bool?
+        var delivery: Delivery?
     }
 
     struct Sample: Codable, Sendable {
@@ -20,10 +22,12 @@ final class ResolutionTiming: Sendable {
         let signedIn: Bool?
         let localManifest: Bool?
         let checkpoints: [Checkpoint]
+        var listenerRestarts: Int?
     }
 
     private let start = ContinuousClock.now
     private let checkpoints = Mutex<[Checkpoint]>([])
+    private let listenerRestarts = Mutex<Int?>(nil)
 
     private var elapsedMs: Int {
         let duration = start.duration(to: .now).components
@@ -34,10 +38,22 @@ final class ResolutionTiming: Sendable {
     static func observe(_ message: String) {
         guard let timer = current else { return }
         let point: Checkpoint
-        if message.hasPrefix("player URLs: ") {
+        if message.hasPrefix("listener restarts: ") {
+            guard let count = Int(message.dropFirst("listener restarts: ".count)),
+                  (0...1_000_000).contains(count) else { return }
+            timer.listenerRestarts.withLock { $0 = count }
+            return
+        } else if message.hasPrefix("player URLs: ") {
             point = Checkpoint(stage: .player, elapsedMs: timer.elapsedMs)
         } else if message.hasPrefix("playback source: core ") {
             point = Checkpoint(stage: .source, elapsedMs: timer.elapsedMs)
+        } else if message.hasPrefix("delivery: ") {
+            guard let delivery = Checkpoint.Delivery(rawValue: String(message.dropFirst("delivery: ".count))) else { return }
+            timer.checkpoints.withLock { points in
+                guard points.last?.stage == .source else { return }
+                points[points.count - 1].delivery = delivery
+            }
+            return
         } else if message.hasPrefix("media probe: served=") {
             let fields = message.split(separator: " ")
             guard fields.count == 4, let served = Bool(String(fields[2].dropFirst("served=".count))),
@@ -50,7 +66,7 @@ final class ResolutionTiming: Sendable {
 
     func sample(signedIn: Bool? = nil, localManifest: Bool? = nil) -> Sample {
         Sample(timestamp: Date(), libraryMs: elapsedMs, signedIn: signedIn, localManifest: localManifest,
-               checkpoints: checkpoints.withLock { $0 })
+               checkpoints: checkpoints.withLock { $0 }, listenerRestarts: listenerRestarts.withLock { $0 })
     }
 }
 
@@ -73,6 +89,16 @@ public actor DiagnosticsTrace {
         public internal(set) var firstRestartMs: Int?
         public internal(set) var claimMs: Int?
         public internal(set) var visibleMs: Int?
+    }
+
+    struct OpenFailure: Codable, Sendable {
+        enum Reason: String, Codable, Sendable { case deadline, reconnect, audio, player }
+        let timestamp: Date
+        let reason: Reason
+        let elapsedMs: Int
+        let fileLoaded: Bool
+        let preparing: Bool
+        let code: Int32?
     }
 
     public struct PlaybackSample: Codable, Sendable {
@@ -107,6 +133,7 @@ public actor DiagnosticsTrace {
         public var shelves: [String: ShelfSnapshot]
         public var recentPlayback: [PlaybackSample]
         var recentResolutions: [ResolutionTiming.Sample] = []
+        var recentOpenFailures: [OpenFailure] = []
         public var notes: [String]
     }
 
@@ -166,6 +193,12 @@ public actor DiagnosticsTrace {
         if doc.recentResolutions.count > 20 {
             doc.recentResolutions.removeFirst(doc.recentResolutions.count - 20)
         }
+        flush()
+    }
+
+    func recordOpenFailure(_ failure: OpenFailure) {
+        doc.recentOpenFailures.append(failure)
+        if doc.recentOpenFailures.count > 10 { doc.recentOpenFailures.removeFirst() }
         flush()
     }
 

@@ -79,6 +79,8 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     private var desiredRate: Float = 1
     private var loadedEntryID: Int64 = 0
     private var startedEntryID: Int64?
+    private var openDeadline: Task<Void, Never>?
+    private var nextPrimedFiles: ResolvedStream.PrimedFiles?
     private var loadedHeaders: [String: String] = [:]
     private var loadedStartPosition: Double = 0
     private var loadedQualityLabel = "Auto"
@@ -146,6 +148,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     }
 
     isolated deinit {
+        openDeadline?.cancel()
         firstFrameDisplay.cancel()
         headphones.stop()
         if let mpv {
@@ -157,6 +160,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
 
     /// Destroys the mpv instance early when a diagnostic or host wants it gone before deinit.
     public func shutdown() {
+        openDeadline?.cancel()
         firstFrameDisplay.cancel()
         headphones.stop()
         guard let mpv else { return }
@@ -169,7 +173,9 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     }
 
     /// The resolver puts the preferred track first. Quality reloads keep the last one heard.
-    func setSeparateAudio(_ options: [MPVSeparateAudio], preferredLanguage: String? = nil) {
+    func setSeparateAudio(_ options: [MPVSeparateAudio], preferredLanguage: String? = nil,
+                          primedFiles: ResolvedStream.PrimedFiles? = nil) {
+        nextPrimedFiles = primedFiles
         separateAudioOptions = options
         let matching = preferredLanguage.flatMap { language in
             options.first { $0.languageCode == language } ?? options.first { PlaybackAudioTrack.matches($0.languageCode, language) }
@@ -207,7 +213,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         guard mpv_set_property_string(mpv, "options/aid", "no") >= 0,
               mpv_set_property_string(mpv, "pause", "yes") >= 0,
               configureCache(preparing: true) else { return }
-        setSeparateAudio(stream.separateAudio)
+        setSeparateAudio(stream.separateAudio, primedFiles: stream.selectedPrimedFiles)
         let format = stream.primaryFormat
         load(url: format.url, headers: format.headers, startPosition: startPosition, title: "", channel: "",
              qualityLabel: format.isHLS ? "Auto" : (format.menuLabel ?? format.qualityLabel),
@@ -330,6 +336,15 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         if isPaused { snapshot.phase = .paused }
         mpv_set_property_string(mpv, "pause", isPaused ? "yes" : "no")
 
+        // Only the first open of the exact primed pair qualifies. A quality or
+        // language change can need new media from upstream.
+        let localPair = nextPrimedFiles.map { pair in
+            pair.video == url && pair.audio == separateAudioChoice?.url &&
+                pair.video.host == "127.0.0.1" && pair.audio.host == "127.0.0.1"
+        } ?? false
+        nextPrimedFiles = nil
+        openDeadline?.cancel()
+        openDeadline = nil
         // Open both tracks as one file. A synchronous audio-add after FILE_LOADED
         // blocks the UI while the video-only clock runs ahead. Length-quote signed URLs.
         var command = ["loadfile", url.absoluteString, "replace"]
@@ -344,6 +359,16 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         }
         // loadfile replaces the playlist. A queued FILE_LOADED can still belong to the old entry.
         loadedEntryID = getInt64("playlist/0/id")
+        if localPair {
+            // A silent socket never triggers FFmpeg's reconnect policy. Only time the
+            // open, not decoding, seeking, or subsequent range reads.
+            openDeadline = Task { [weak self, loadedEntryID] in
+                do { try await Task.sleep(for: .milliseconds(1_200)) } catch { return }
+                guard let self, !Task.isCancelled, self.loadedEntryID == loadedEntryID,
+                      isActivePlayback, !fileLoaded else { return }
+                stopPrimedOpen(.deadline)
+            }
+        }
         emitSnapshot(force: true)
         updateNowPlaying()
     }
@@ -412,6 +437,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     }
 
     public func stop() {
+        openDeadline?.cancel()
         firstFrameDisplay.cancel()
         if isPreparing {
             shutdown()
@@ -623,6 +649,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
             if choice == nil { return true }
         }
         guard let choice, isPreparing || choice.selected || mpv_set_property_string(mpv, "aid", choice.id) >= 0 else {
+            logOpenFailure(.audio)
             runCommand(["stop"])
             fail("The audio stream couldn’t load. Try again.")
             return false
@@ -641,8 +668,22 @@ public final class MPVPlaybackEngine: PlaybackEngine {
             case MPV_EVENT_START_FILE:
                 startedEntryID = event.data?.assumingMemoryBound(to: mpv_event_start_file.self).pointee.playlist_entry_id
 
+            case MPV_EVENT_LOG_MESSAGE:
+                // FFmpeg retries immediately, then sleeps 1 + 3 + 7 seconds. Only
+                // interrupt the first sleep at byte zero on a primed local open.
+                // The deadline also covers silent sockets and other FFmpeg versions.
+                guard isActivePlayback, !fileLoaded, startedEntryID == loadedEntryID,
+                      openDeadline?.isCancelled == false,
+                      let message = event.data?.assumingMemoryBound(to: mpv_event_log_message.self).pointee,
+                      message.log_level == MPV_LOG_LEVEL_WARN, strcmp(message.prefix, "ffmpeg") == 0 else { break }
+                let prefix = "http: Will reconnect at 0 in 1 second(s)"
+                if strncmp(message.text, prefix, prefix.utf8.count) == 0 {
+                    stopPrimedOpen(.reconnect)
+                }
+
             case MPV_EVENT_FILE_LOADED:
                 guard isActivePlayback, startedEntryID == loadedEntryID else { break }
+                openDeadline?.cancel()
                 if startupTiming.fileLoadedMs == nil { startupTiming.fileLoadedMs = loadfileElapsedMs() }
                 if !isPreparing { Task { await DiagnosticsTrace.shared.addNote("mpv file loaded") } }
                 fileLoaded = true
@@ -683,6 +724,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
                 guard end.playlist_entry_id == loadedEntryID else { break }
                 if end.reason == MPV_END_FILE_REASON_ERROR {
                     let code = end.error
+                    logOpenFailure(.player, code: code)
                     let message = code < 0
                         ? String(cString: mpv_error_string(code))
                         : "The stream failed to open."
@@ -1149,7 +1191,21 @@ public final class MPVPlaybackEngine: PlaybackEngine {
 
     // MARK: - Errors, audio focus and Now Playing
 
+    private func stopPrimedOpen(_ reason: DiagnosticsTrace.OpenFailure.Reason) {
+        logOpenFailure(reason)
+        runCommand(["stop"])
+        fail("The local stream couldn’t open.")
+    }
+
+    private func logOpenFailure(_ reason: DiagnosticsTrace.OpenFailure.Reason, code: Int32? = nil) {
+        guard !hasDecodedFrame else { return }
+        let failure = DiagnosticsTrace.OpenFailure(timestamp: Date(), reason: reason, elapsedMs: loadfileElapsedMs(),
+                                                   fileLoaded: fileLoaded, preparing: isPreparing, code: code)
+        Task { await DiagnosticsTrace.shared.recordOpenFailure(failure) }
+    }
+
     private func fail(_ message: String) {
+        openDeadline?.cancel()
         firstFrameDisplay.cancel()
         if isActivePlayback && !isPreparing { PlaybackPlatform.releaseAudio() }
         headphones.stop()

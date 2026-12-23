@@ -152,6 +152,7 @@ struct VideoCardLabel: View {
     let video: YouTubeVideo
     var progress: WatchProgressRecord? = nil
     var nowPlaying = false
+    var watched = false
     /// False on a channel's own page, where every card would repeat the channel's name.
     var showsChannel: Bool = true
 
@@ -192,7 +193,11 @@ struct VideoCardLabel: View {
             }
         }
         .overlay(alignment: .topLeading) {
-            if nowPlaying { ArtworkBadge(text: "Now Playing").padding(10) }
+            if nowPlaying {
+                ArtworkBadge(text: "Now Playing").padding(10)
+            } else if watched {
+                ArtworkBadge(text: "Watched").padding(10)
+            }
         }
         .overlay(alignment: .topTrailing) {
             Group {
@@ -827,7 +832,7 @@ private struct ChannelResolverKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
-    @Entry var playbackPreparer: AppState? = nil
+    @Entry var videoCardState: AppState? = nil
 
     var channelResolver: (@MainActor (YouTubeVideo) async -> YouTubeChannel?)? {
         get { self[ChannelResolverKey.self] }
@@ -1325,32 +1330,41 @@ struct VideoCardButton: View {
     /// Nil on surfaces that already show this video's channel.
     var onOpenChannel: ((YouTubeChannel) -> Void)? = nil
     var showsChannel: Bool = true
+    var isRecommendation = false
     var onFocus: ((YouTubeVideo) -> Void)? = nil
 
     @Environment(\.channelResolver) private var resolveChannel
-    @Environment(\.playbackPreparer) private var playbackPreparer
+    @Environment(\.videoCardState) private var state
     @FocusState private var isFocused: Bool
-    /// A page chosen from the long-press menu opens once the menu has closed and focus is back on
-    /// this card, so Back from that page returns focus here instead of to the page's first control.
-    @State private var pendingPage: (() -> Void)?
-    /// When `pendingPage` was chosen. Focus comes back from the menu within a moment; a page left
-    /// waiting longer (focus went elsewhere first) is dropped rather than opened on a later visit.
+    /// Restore focus before navigating or removing a card. Otherwise the closing
+    /// menu can return focus to a card which no longer exists.
+    @State private var pendingAction: (() -> Void)?
     @State private var pendingSince = Date.distantPast
     /// Counts focus leaving the card, so a channel lookup that ends after the viewer moved on
     /// opens nothing.
     @State private var focusLeaves = 0
 
+    private func afterMenu(_ action: @escaping () -> Void) {
+        if isFocused {
+            action()
+        } else {
+            pendingSince = Date()
+            pendingAction = action
+        }
+    }
+
     var body: some View {
         Button {
             onSelect(video)
         } label: {
-            VideoCardLabel(video: video, progress: progress, showsChannel: showsChannel)
+            VideoCardLabel(video: video, progress: progress, watched: state?.completedVideoIDs.contains(video.id) == true,
+                           showsChannel: showsChannel)
         }
         .tvButtonStyle(.borderless)
         .remoteFocused($isFocused)
         .task(id: isFocused ? video.id : nil) {
             guard isFocused else { return }
-            await playbackPreparer?.prepareAfterDwell(video)
+            await state?.prepareAfterDwell(video)
         }
         .remotePlayPauseCommand {
             onPlayImmediate(video)
@@ -1363,22 +1377,20 @@ struct VideoCardButton: View {
             }
             if let onOpenDetails {
                 Button {
-                    pendingSince = Date()
-                    pendingPage = { onOpenDetails(video) }
+                    afterMenu { onOpenDetails(video) }
                 } label: {
                     Label("Details", systemImage: "info.circle")
                 }
             }
             if let onOpenChannel, video.channel != nil || (resolveChannel != nil && !video.channelTitle.isEmpty) {
                 Button {
-                    pendingSince = Date()
                     if let channel = video.channel {
-                        pendingPage = { onOpenChannel(channel) }
+                        afterMenu { onOpenChannel(channel) }
                     } else {
                         // The lookup starts while the menu closes and the page opens once it ends,
                         // if focus is still on this card.
                         let lookup = Task { await resolveChannel?(video) }
-                        pendingPage = {
+                        afterMenu {
                             let leaves = focusLeaves
                             Task {
                                 if let channel = await lookup.value, focusLeaves == leaves { onOpenChannel(channel) }
@@ -1389,6 +1401,24 @@ struct VideoCardButton: View {
                     Label("Open Channel", systemImage: "person.crop.circle")
                 }
             }
+            if let state {
+                let actions = state.videoActions(for: video, recommended: isRecommendation)
+                if actions.canMarkWatched {
+                    Button {
+                        afterMenu { Task { await state.markWatched(actions) } }
+                    } label: {
+                        Label("Mark watched", systemImage: "checkmark.circle")
+                    }
+                    .accessibilityHint("Marks this video as watched on this device only.")
+                }
+                if actions.canMarkNotInterested {
+                    Button {
+                        afterMenu { Task { await state.markNotInterested(actions) } }
+                    } label: {
+                        Label("Not interested", systemImage: "minus.circle")
+                    }
+                }
+            }
         }
         .onChange(of: isFocused) { _, focused in
             guard focused else {
@@ -1396,9 +1426,9 @@ struct VideoCardButton: View {
                 return
             }
             onFocus?(video)
-            if let open = pendingPage {
-                pendingPage = nil
-                if Date().timeIntervalSince(pendingSince) < 2 { open() }
+            if let action = pendingAction {
+                pendingAction = nil
+                if Date().timeIntervalSince(pendingSince) < 2 { action() }
             }
         }
     }
@@ -1459,6 +1489,7 @@ struct RowGroupedVideoGrid: View {
     var onOpenDetails: ((YouTubeVideo) -> Void)? = nil
     var onOpenChannel: ((YouTubeChannel) -> Void)? = nil
     var showsChannel: Bool = true
+    var isRecommendation = false
     var onFocus: ((YouTubeVideo) -> Void)? = nil
 
     /// The name of a video's card as a page item, for moving focus to it.
@@ -1482,6 +1513,7 @@ struct RowGroupedVideoGrid: View {
                 onOpenDetails: onOpenDetails,
                 onOpenChannel: onOpenChannel,
                 showsChannel: showsChannel,
+                isRecommendation: isRecommendation,
                 onFocus: onFocus
             )
             .pageItem(Self.itemID(gridID: gridID, videoID: entry.video.id))

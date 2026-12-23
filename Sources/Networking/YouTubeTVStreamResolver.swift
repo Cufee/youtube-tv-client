@@ -4,9 +4,9 @@ import YouTubeTVKit
 /// Maps the client's playback result for both signed-in and anonymous viewers.
 public actor YouTubeTVStreamResolver: StreamResolver {
     public nonisolated let supportsDeliveryRecovery = true
-    private let client: any YouTubeTVClient
+    private let client: any YouTubeTVPlaybackClient
 
-    public init(client: any YouTubeTVClient) {
+    public init(client: any YouTubeTVPlaybackClient) {
         self.client = client
     }
 
@@ -147,6 +147,9 @@ public actor YouTubeTVStreamResolver: StreamResolver {
             resolveLatencyMs: resolveLatencyMs
         )
         stream.metadata = playback.metadata
+        stream.primedFiles = playback.primedFiles.map {
+            .init(video: $0.video, audio: $0.audio, signedIn: playback.authorizedAccountID != nil)
+        }
         stream.playbackAsset = try? playback.makeAVAsset()
         stream.playableAsset = playback.playableAsset
         let audio = playback.formats.filter { $0.content == .audioOnly }

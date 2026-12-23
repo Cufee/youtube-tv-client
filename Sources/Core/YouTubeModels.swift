@@ -22,6 +22,7 @@ public struct YouTubeVideo: Identifiable, Hashable, Codable, Sendable {
     public let accentHex: String?
     /// True while the video is an ongoing live stream (shows a LIVE badge instead of a duration).
     public let isLive: Bool
+    var isUpcoming = false
     /// True when the item is a YouTube Short (reel/shorts lockup, `/shorts/` URL, or `#shorts` short-form item).
     public let isShort: Bool
     /// Preserve unknown or newer core classifications separately from the two display filters.
@@ -68,11 +69,11 @@ public struct YouTubeVideo: Identifiable, Hashable, Codable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id, title, channelID, channelTitle, channelAvatarURL, descriptionText, thumbnailURL, bannerURL
-        case durationSeconds, publishedYear, publishedLabel, viewCountLabel, chapters, accentHex, isLive, isShort
+        case durationSeconds, publishedYear, publishedLabel, viewCountLabel, chapters, accentHex, isLive, isUpcoming, isShort
         case contentKind, contentKindSource
     }
 
-    /// Decodes payloads persisted before `isLive`, `isShort` or `channelAvatarURL` existed.
+    /// Older saved cards may omit the broadcast flags, Shorts flag, or channel avatar.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
@@ -90,6 +91,7 @@ public struct YouTubeVideo: Identifiable, Hashable, Codable, Sendable {
         chapters = try c.decode([VideoChapter].self, forKey: .chapters)
         accentHex = try c.decodeIfPresent(String.self, forKey: .accentHex)
         isLive = try c.decodeIfPresent(Bool.self, forKey: .isLive) ?? false
+        isUpcoming = try c.decodeIfPresent(Bool.self, forKey: .isUpcoming) ?? false
         isShort = try c.decodeIfPresent(Bool.self, forKey: .isShort) ?? false
         contentKind = try c.decodeIfPresent(String.self, forKey: .contentKind)
         contentKindSource = try c.decodeIfPresent(String.self, forKey: .contentKindSource)
@@ -556,6 +558,18 @@ public struct ResolvedStream: Equatable, Codable, Sendable {
     /// Original, then provider default, when the app's language is unavailable.
     public var audioFallbackLanguages: [String] = []
     public var separateAudio: [MPVSeparateAudio] = []
+    struct PrimedFiles: Equatable, Sendable {
+        let video: URL
+        let audio: URL
+        let signedIn: Bool
+    }
+    /// A quality change can select a different pair from the one Core primed.
+    var primedFiles: PrimedFiles?
+    var selectedPrimedFiles: PrimedFiles? {
+        guard let primedFiles, primaryFormat.url == primedFiles.video,
+              separateAudio.first?.url == primedFiles.audio else { return nil }
+        return primedFiles
+    }
     /// Retains the library's resource loader for as long as this stream is in use.
     public var playableAsset: YouTubeTVPlayableAsset? = nil
 
@@ -694,6 +708,8 @@ public struct WatchProgressRecord: Identifiable, Hashable, Codable, Sendable {
     /// When the account's YouTube watch history took this place. Nil when YouTube has not been
     /// told it.
     public let reportedAt: Date?
+    /// A local completion chosen by the viewer. Ordinary playback replaces this mark.
+    public let markedWatchedAt: Date?
 
     public init(
         accountID: String,
@@ -707,7 +723,8 @@ public struct WatchProgressRecord: Identifiable, Hashable, Codable, Sendable {
         isCompleted: Bool,
         updatedAt: Date = Date(),
         origin: ProgressOrigin,
-        reportedAt: Date? = nil
+        reportedAt: Date? = nil,
+        markedWatchedAt: Date? = nil
     ) {
         self.accountID = accountID
         self.videoID = videoID
@@ -721,6 +738,7 @@ public struct WatchProgressRecord: Identifiable, Hashable, Codable, Sendable {
         self.updatedAt = updatedAt
         self.origin = origin
         self.reportedAt = reportedAt
+        self.markedWatchedAt = markedWatchedAt
     }
 
     public var fraction: Double {

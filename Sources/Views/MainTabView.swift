@@ -141,7 +141,7 @@ struct MainTabView: View {
             .environment(\.railHasFocus, isRailExpanded)
             .environment(\.railEntersPageAtTop, isRailExpanded && focusModel.returnFocus == nil && !returningToFallback)
             .environment(\.channelResolver, { [appState] in await appState.channel(for: $0) })
-            .environment(\.playbackPreparer, appState)
+            .environment(\.videoCardState, appState)
             .environment(\.pushedPageRegistrar, PushedPageRegistrar(
                 show: { id, dismiss, isSettings in pushedPage = (id, dismiss, isSettings) },
                 hide: { id in if pushedPage?.id == id { pushedPage = nil } }
@@ -164,6 +164,9 @@ struct MainTabView: View {
             rail
         }
         .background(Theme.canvas.ignoresSafeArea())
+        .alert(item: $appState.videoActionError) { error in
+            Alert(title: Text(error.rawValue), dismissButton: .default(Text("OK")))
+        }
         .focusScope(mainNamespace)
         .animation(.easeOut(duration: 0.18), value: railDrawnOpen)
         .onChange(of: pageFocus) { old, new in

@@ -180,6 +180,27 @@ public actor LocalDeviceProgressStore {
         persist()
     }
 
+    /// Keep the last actual position. Reading and replacing it in one store operation
+    /// prevents a delayed read from restoring a place cleared on sign-out.
+    fileprivate func markWatched(accountID: String, video: YouTubeVideo, now: Date) -> Bool {
+        let previous = recordsByAccount[accountID]?[video.id]
+        if let previous, previous.updatedAt > now { return false }
+        let marked = WatchProgressRecord(
+            accountID: accountID, videoID: video.id, title: video.title, channelTitle: video.channelTitle,
+            channelID: video.channelID.isEmpty ? previous?.channelID : video.channelID,
+            thumbnailURL: video.thumbnailURL ?? previous?.thumbnailURL,
+            positionSeconds: previous?.positionSeconds ?? 0,
+            durationSeconds: video.durationSeconds > 0 ? video.durationSeconds : previous?.durationSeconds ?? 0,
+            isCompleted: true, updatedAt: now, origin: .localDeviceOnly, markedWatchedAt: now
+        )
+        recordsByAccount[accountID, default: [:]][video.id] = marked
+        guard persist() else {
+            recordsByAccount[accountID]?[video.id] = previous
+            return false
+        }
+        return true
+    }
+
     public func progress(accountID: String, videoID: String) -> WatchProgressRecord? {
         recordsByAccount[accountID]?[videoID]
     }
@@ -194,7 +215,7 @@ public actor LocalDeviceProgressStore {
     /// told, is left as it is, also when it is the same second of the video.
     public func markReported(accountID: String, videoID: String, savedAt: Date, reportedAt: Date) {
         guard let saved = recordsByAccount[accountID]?[videoID],
-              saved.updatedAt == savedAt, saved.reportedAt == nil else { return }
+              saved.updatedAt == savedAt, saved.reportedAt == nil, saved.markedWatchedAt == nil else { return }
         save(WatchProgressRecord(
             accountID: saved.accountID,
             videoID: saved.videoID,
@@ -224,13 +245,15 @@ public actor LocalDeviceProgressStore {
         persistAccountPlaces()
     }
 
-    private func persist() {
-        guard let fileURL else { return }
+    @discardableResult
+    private func persist() -> Bool {
+        guard let fileURL else { return true }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        if let data = try? encoder.encode(recordsByAccount) {
-            try? data.write(to: fileURL, options: .atomic)
-        }
+        do {
+            try encoder.encode(recordsByAccount).write(to: fileURL, options: .atomic)
+            return true
+        } catch { return false }
     }
 }
 
@@ -280,6 +303,15 @@ public actor WatchProgressEngine {
 
     public func syncStatus() -> WatchProgressSyncStatus {
         remoteSink.syncStatus
+    }
+
+    /// Explicit completion on this device never starts a session or sends a watch report.
+    @discardableResult
+    public func markWatchedLocally(accountID: String, video: YouTubeVideo, now: Date = Date()) async -> Bool {
+        guard !accountID.isEmpty, !video.id.isEmpty, !video.isLive, !video.isUpcoming,
+              video.durationSeconds.isFinite, video.durationSeconds >= 0,
+              active?.accountID != accountID || active?.video.id != video.id else { return false }
+        return await localStore.markWatched(accountID: accountID, video: video, now: now)
     }
 
     /// YouTube took the report of this place at `reportedAt`, so the saved place is the
@@ -431,9 +463,13 @@ public actor WatchProgressEngine {
     }
 
     /// Flush on clean playback end or user exit, clearing active session.
-    public func endSession(position: Double, duration: Double, reason: String, now: Date = Date()) async {
+    public func endSession(position: Double, duration: Double, reason: String, now: Date = Date(),
+                           discardIfUnplayed: Bool = false) async {
         guard let session = active else { return }
         active = nil
+        // A failed open never played the requested starting position. Preserve the
+        // saved place and any manual completion, and don't start a watch report.
+        if discardIfUnplayed, session.lastCheckpointAt == nil, session.seekGeneration == 0 { return }
         let effectiveDuration = max(duration, session.duration)
         await flushSession(session, at: position, overrideDuration: effectiveDuration, reason: reason, now: now)
     }

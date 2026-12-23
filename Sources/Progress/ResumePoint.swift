@@ -110,8 +110,11 @@ public enum ResumePoint {
     public static func accountIsNewer(local: WatchProgressRecord?, account: AccountPlace?) -> Bool {
         guard let account else { return false }
         guard let local else { return true }
-        guard let reportedAt = local.reportedAt, let changedAt = account.changedAt else { return false }
-        return changedAt > reportedAt && abs(account.seconds - local.positionSeconds) >= 1
+        // Manual marks never get reported. A later change can still be a rewatch, unless
+        // YouTube has just caught up with the last place played on this device.
+        guard let baseline = local.markedWatchedAt ?? local.reportedAt,
+              let changedAt = account.changedAt else { return false }
+        return changedAt > baseline && abs(account.seconds - local.positionSeconds) >= 1
     }
 
     /// Where a video starts when the viewer has not asked for a place. A place in the first or
@@ -158,6 +161,7 @@ public enum ResumePoint {
 struct MergedWatchHistory {
     let videos: [YouTubeVideo]
     let progress: [String: WatchProgressRecord]
+    let completedVideoIDs: Set<String>
     let continuing: [WatchProgressRecord]
 
     init(accountID: String?, saved: [WatchProgressRecord], history: [YouTubeVideo], places: AccountPlaces) {
@@ -168,10 +172,14 @@ struct MergedWatchHistory {
         let local = Dictionary(saved.filter { $0.accountID == viewer }.map { ($0.videoID, $0) },
                                uniquingKeysWith: { $0.updatedAt >= $1.updatedAt ? $0 : $1 })
         var shown: [String: WatchProgressRecord] = [:]
+        var completed = Set<String>()
         for id in Set(local.keys).union(account.byVideoID.keys) {
             shown[id] = ResumePoint.shown(local: local[id], account: account[id], accountID: viewer, videoID: id)
+            // A completed local record hides its bar. A newer account bar takes precedence.
+            if (shown[id] ?? local[id])?.isCompleted == true { completed.insert(id) }
         }
         progress = shown
+        completedVideoIDs = completed
 
         var seen = Set<String>()
         var list = local.values.sorted {

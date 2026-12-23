@@ -11,9 +11,14 @@ final class PlaybackPreparationTests: XCTestCase {
             Task {
                 ResolutionTiming.observe("player URLs: direct=3 ciphered=0 private-marker")
                 ResolutionTiming.observe("playback source: core hls=true height=720 formats=3")
+                ResolutionTiming.observe("delivery: sabr")
+                ResolutionTiming.observe("listener restarts: 2")
+                ResolutionTiming.observe("listener restarts: 3 private-marker")
                 ResolutionTiming.observe("media probe: served=false attempts=1")
                 ResolutionTiming.observe("player URLs: direct=5 ciphered=0")
                 ResolutionTiming.observe("playback source: core hls=false height=2160 formats=5")
+                ResolutionTiming.observe("delivery: direct")
+                ResolutionTiming.observe("delivery: private-marker")
                 ResolutionTiming.observe("media probe: served=true attempts=7")
             }
         }
@@ -28,14 +33,23 @@ final class PlaybackPreparationTests: XCTestCase {
         XCTAssertEqual(result.checkpoints.map(\.stage), [.player, .source, .probe, .player, .source, .probe])
         XCTAssertEqual(result.checkpoints.compactMap(\.served), [false, true])
         XCTAssertEqual(result.checkpoints.compactMap(\.attempts), [1, 7])
+        XCTAssertEqual(result.checkpoints.compactMap(\.delivery), [.sabr, .direct])
+        XCTAssertEqual(result.listenerRestarts, 2)
+        XCTAssertNil(second.sample().listenerRestarts)
         XCTAssertEqual(second.sample().checkpoints.map(\.stage), [.player])
         XCTAssertNil(ResolutionTiming.current)
         let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: path) }
         let trace = DiagnosticsTrace(fileURL: path)
         for _ in 0..<21 { await trace.recordResolution(result) }
+        for code: Int32 in -11 ... -1 {
+            await trace.recordOpenFailure(.init(timestamp: Date(), reason: .player, elapsedMs: 12,
+                                                 fileLoaded: false, preparing: false, code: code))
+        }
         let saved = await trace.snapshot()
         XCTAssertEqual(saved.recentResolutions.count, 20)
+        XCTAssertEqual(saved.recentOpenFailures.count, 10)
+        XCTAssertEqual(saved.recentOpenFailures.first?.code, -10)
         let data = try String(contentsOf: path, encoding: .utf8)
         XCTAssertTrue(data.contains("libraryMs"))
         XCTAssertFalse(data.contains("private-marker"))
@@ -72,6 +86,7 @@ final class PlaybackPreparationTests: XCTestCase {
         private(set) var hdrByVideo: [String: Bool] = [:]
         private var blocked: Bool
         private var firstExpiry: Date?
+        private var failingPairs: [ResolvedStream.PrimedFiles] = []
 
         init(url: URL, blocked: Bool = false, firstExpiry: Date? = nil) {
             self.url = url
@@ -80,6 +95,9 @@ final class PlaybackPreparationTests: XCTestCase {
         }
 
         func unblock() { blocked = false }
+        func failOpens(video: URL, audio: URL, count: Int = 1, signedIn: Bool = true) {
+            failingPairs = Array(repeating: .init(video: video, audio: audio, signedIn: signedIn), count: count)
+        }
         func invalidateCache(videoID: String?) async {}
 
         func resolve(videoID: String, preferredMaxHeight: Int) async throws -> ResolvedStream {
@@ -88,6 +106,18 @@ final class PlaybackPreparationTests: XCTestCase {
             let expiry = firstExpiry ?? Date().addingTimeInterval(3600)
             firstExpiry = nil
             while blocked { try await Task.sleep(for: .milliseconds(5)) }
+            if !failingPairs.isEmpty {
+                let pair = failingPairs.removeFirst()
+                var stream = ResolvedStream(
+                    videoID: videoID, title: "Test", durationSeconds: 20,
+                    primaryFormat: PlaybackFormat(id: "split", url: pair.video, mimeType: "video/webm",
+                                                  height: 2160, videoCodec: "vp9"),
+                    expiresAt: expiry, resolverEngine: "fixture"
+                )
+                stream.primedFiles = pair
+                stream.separateAudio = [.init(id: "en", url: pair.audio, label: "English", languageCode: "en")]
+                return stream
+            }
             return ResolvedStream(
                 videoID: videoID, title: "Test", durationSeconds: 20,
                 primaryFormat: PlaybackFormat(id: "file", url: url, mimeType: "video/mp4", height: 720, videoCodec: "avc1"),
@@ -142,6 +172,105 @@ final class PlaybackPreparationTests: XCTestCase {
         let selections = await resolver.hdrByVideo
         XCTAssertEqual(selections, ["hdr": true, "sdr": false])
         XCTAssertFalse(YouTubeTVStreamResolver.startupAllowsHDR)
+    }
+
+    private func failingFile(delayMs: Int) async throws -> URL {
+        let file = base.appendingPathComponent("d/\(UUID().uuidString)/files/0")
+        var request = URLRequest(url: base.appendingPathComponent("debug/fault"))
+        request.httpMethod = "POST"
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "path": file.path, "status": 503, "delayMs": delayMs,
+        ])
+        let (_, response) = try await URLSession.shared.data(for: request)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        return file
+    }
+
+    func testPrimedFileOpenRecoversFromVideoAudioAndSilentSocketOnce() async throws {
+        try await requireFixture()
+        for (audioFails, delay) in [(false, 0), (true, 0), (false, 4_000)] {
+            let bad = try await failingFile(delayMs: delay)
+            let resolver = Resolver(url: base.appendingPathComponent("media/sample.mp4"))
+            await resolver.failOpens(
+                video: audioFails ? base.appendingPathComponent("media/split-video.mp4") : bad,
+                audio: audioFails ? bad : base.appendingPathComponent("media/split-audio.mp4")
+            )
+            let app = try makeApp(resolver)
+            let view = try mount(app.playbackEngine)
+            defer { app.exitPlayback(); view.removeFromSuperview() }
+            let picked = video()
+            app.startPlayback(video: picked, explicitStartPosition: 7)
+            app.handleLoungeCommand(.pause)
+            try await waitFor { app.lastFirstFrameMs != nil }
+            let requests = await resolver.requests
+            XCTAssertEqual(requests, [picked.id, picked.id])
+            XCTAssertEqual(app.playerSnapshot.phase, .paused)
+            XCTAssertEqual(app.playerSnapshot.positionSeconds, 7, accuracy: 0.2)
+            let elapsed = try XCTUnwrap(app.lastFirstFrameMs)
+            XCTAssertLessThan(elapsed, 2_500)
+            if delay > 0 { XCTAssertGreaterThanOrEqual(elapsed, 1_100) }
+            let failure = await DiagnosticsTrace.shared.snapshot().recentOpenFailures.last
+            XCTAssertEqual(failure?.reason, delay > 0 ? .deadline : .reconnect)
+            XCTAssertEqual(failure?.fileLoaded, false)
+        }
+    }
+
+    func testFreshSignedPairCanFallBackOnceAndOnlyOnce() async throws {
+        try await requireFixture()
+        for (signedIn, failures, expected) in [(true, 2, 3), (true, 3, 3), (false, 2, 2)] {
+            let bad = try await failingFile(delayMs: 0)
+            let resolver = Resolver(url: base.appendingPathComponent("media/sample.mp4"))
+            await resolver.failOpens(video: bad, audio: base.appendingPathComponent("media/split-audio.mp4"),
+                                     count: failures, signedIn: signedIn)
+            let app = try makeApp(resolver)
+            let view = try mount(app.playbackEngine)
+            defer { app.exitPlayback(); view.removeFromSuperview() }
+            let picked = video()
+            let history = GatedSink()
+            await app.progressEngine.setRemoteSink(history)
+            await app.markWatched(app.videoActions(for: picked))
+            app.startPlayback(video: picked, explicitStartPosition: 7)
+            app.handleLoungeCommand(.pause)
+            if expected > failures {
+                try await waitFor { app.lastFirstFrameMs != nil }
+                XCTAssertEqual(app.playerSnapshot.phase, .paused)
+                XCTAssertEqual(app.playerSnapshot.positionSeconds, 7, accuracy: 0.2)
+            } else {
+                try await waitFor {
+                    guard await resolver.requests.count >= expected else { return false }
+                    if case .failed = app.playerSnapshot.phase { return true }
+                    return false
+                }
+                try await Task.sleep(for: .milliseconds(100))
+                XCTAssertNil(app.lastFirstFrameMs)
+            }
+            let requests = await resolver.requests
+            XCTAssertEqual(requests, Array(repeating: picked.id, count: expected))
+            XCTAssertTrue(history.events.isEmpty, "Failed opens must not start watch reporting")
+            let saved = await app.progressEngine.resumeRecord(accountID: "guest", videoID: picked.id)
+            XCTAssertNotNil(saved?.markedWatchedAt)
+            if expected > failures {
+                app.resumePlayback()
+                try await waitFor { !history.events.isEmpty }
+                let played = await app.progressEngine.resumeRecord(accountID: "guest", videoID: picked.id)
+                XCTAssertNil(played?.markedWatchedAt)
+            }
+        }
+    }
+
+    func testReplacingPrimedOpenDoesNotTimeOutAColdQualityChange() async throws {
+        try await requireFixture()
+        let engine = MPVPlaybackEngine()
+        defer { engine.stop(); engine.shutdown() }
+        let video = try await failingFile(delayMs: 4_000)
+        let audio = base.appendingPathComponent("media/split-audio.mp4")
+        engine.setSeparateAudio([.init(id: "en", url: audio, label: "English", languageCode: "en")],
+                                primedFiles: .init(video: video, audio: audio, signedIn: true))
+        engine.load(url: video, title: "Test", channel: "Test", qualityLabel: "Auto")
+        try await Task.sleep(for: .milliseconds(50))
+        engine.load(url: video, title: "Test", channel: "Test", qualityLabel: "2160p")
+        try await Task.sleep(for: .milliseconds(1_450))
+        XCTAssertEqual(engine.snapshot.phase, .loading)
     }
 
     func testInaccessibleCardsNeverStartPlaybackPreparation() async throws {

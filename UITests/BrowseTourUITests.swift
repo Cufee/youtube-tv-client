@@ -219,6 +219,41 @@ final class BrowseTourUITests: XCTestCase {
         expectFocus(app, "grid_chan_\(cinemaID)_", "The card's ID opens the right uploads")
     }
 
+    func testLongPressMarksWatchedAndDismissesOnlyConfirmedRecommendations() {
+        let app = launch(signedIn: true)
+        let first = "grid_home_recommendations_vid_alpine_4k"
+        let second = "grid_home_recommendations_vid_synth_lab"
+        let feedback = "POST /fixture/not-interested"
+        expectFocus(app, first, "Home opens on the first recommendation")
+        openCardMenu(app, item: "Mark watched")
+        capture("card_actions")
+        press(.select)
+        expectFocus(app, first, "Marking watched keeps the card in place")
+        XCTAssertTrue(app.buttons[first].label.contains("Watched"))
+        XCTAssertEqual(requestCounts()?[feedback] ?? 0, 0)
+        XCTAssertEqual(requestCounts()?["/api/stats/playback"] ?? 0, 0)
+        XCTAssertEqual(requestCounts()?["/api/stats/watchtime"] ?? 0, 0)
+
+        post("/debug/fault", #"{"path":"/fixture/not-interested","status":503}"#)
+        openCardMenu(app, item: "Not interested")
+        XCTAssertEqual(requestCounts()?[feedback] ?? 0, 0, "Opening the menu sends nothing")
+        press(.select)
+        XCTAssertTrue(app.alerts.firstMatch.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons[first].exists)
+        press(.select)
+        expectFocus(app, first, "A failed request keeps the video available")
+
+        post("/debug/fault", #"{"clear":true}"#)
+        openCardMenu(app, item: "Not interested")
+        press(.select)
+        XCTAssertTrue(app.buttons[first].waitForNonExistence(timeout: 4))
+        expectFocus(app, second, "The next recommendation takes the dismissed card’s place")
+        XCTAssertEqual(requestCounts()?[feedback], 2)
+        openTab(app, "history")
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier ENDSWITH %@", "vid_alpine_4k"))
+            .firstMatch.waitForExistence(timeout: 5))
+    }
+
     func testSignedInBrowsing() {
         let app = launch(signedIn: true)
         let firstRecommendation = "grid_home_recommendations_vid_alpine_4k"

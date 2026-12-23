@@ -467,6 +467,86 @@ final class WatchHistoryReportTests: XCTestCase {
         AccountPlace(seconds: seconds, durationSeconds: 600, changedAt: then.addingTimeInterval(askedAfter))
     }
 
+    func testLocalMarkPreservesPositionAndDoesNotReportPlayback() async throws {
+        let spy = YouTubeSpy(signedInAs: "acct_a")
+        let sink = YouTubeWatchHistorySink(youTube: spy.youTube, accountID: spy.accountID)
+        let store = LocalDeviceProgressStore()
+        let engine = WatchProgressEngine(localStore: store, remoteSink: sink)
+        let video = YouTubeVideo(id: "vid_1", title: "A", channelTitle: "B", durationSeconds: 600)
+        await store.save(saved(at: 81, reportedAfter: nil))
+        let marked = await engine.markWatchedLocally(accountID: "acct_a", video: video, now: then)
+        XCTAssertTrue(marked)
+        // Even a late playback acknowledgement with an identical save time belongs to the old place.
+        await store.markReported(accountID: "acct_a", videoID: video.id, savedAt: then, reportedAt: then.addingTimeInterval(1))
+        await sink.settle()
+        XCTAssertEqual(spy.trackingRequests, [])
+        XCTAssertEqual(spy.reports, [])
+        let saved = await engine.savedPlaces(accountID: "acct_a")
+        let local = try XCTUnwrap(saved.first)
+        XCTAssertEqual(local.origin, .localDeviceOnly)
+        XCTAssertNil(local.reportedAt)
+        XCTAssertEqual(local.positionSeconds, 81)
+        XCTAssertEqual(ResumePoint.seconds(local: local, account: nil, duration: 600), 0)
+        XCTAssertFalse(ResumePoint.accountIsNewer(local: local, account: account(81, askedAfter: 5)))
+
+        var places = AccountPlaces()
+        func merge(_ percent: Int, after seconds: Double) -> MergedWatchHistory {
+            _ = places.note([YouTubeTVVideo(id: video.id, title: "", durationSeconds: 600, watchPercent: percent)],
+                            requestedAt: then.addingTimeInterval(seconds))
+            return MergedWatchHistory(accountID: "acct_a", saved: saved, history: [video], places: places)
+        }
+        let first = merge(20, after: 2)
+        XCTAssertEqual(first.completedVideoIDs, [video.id])
+        XCTAssertTrue(first.continuing.isEmpty)
+        XCTAssertNil(first.progress[video.id])
+        XCTAssertEqual(merge(20, after: 3).completedVideoIDs, [video.id])
+        let rewatched = merge(50, after: 4)
+        XCTAssertTrue(rewatched.completedVideoIDs.isEmpty)
+        XCTAssertEqual(rewatched.continuing.first?.positionSeconds, 300)
+    }
+
+    func testFailedLocalMarkLeavesTheSavedPositionIntact() async {
+        let missingDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = LocalDeviceProgressStore(fileURL: missingDirectory.appendingPathComponent("places.json"))
+        let engine = WatchProgressEngine(localStore: store)
+        let video = YouTubeVideo(id: "vid_1", title: "A", channelTitle: "B")
+        let original = saved(at: 81, reportedAfter: 1)
+        await store.save(original)
+        let marked = await engine.markWatchedLocally(accountID: "acct_a", video: video, now: then.addingTimeInterval(2))
+        XCTAssertFalse(marked)
+        let records = await engine.savedPlaces(accountID: "acct_a")
+        XCTAssertEqual(records, [original])
+    }
+
+    func testLocalMarksSurviveRelaunchUntilSignOutOrRewatch() async {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let engine = WatchProgressEngine(localStore: LocalDeviceProgressStore(fileURL: file))
+        let video = YouTubeVideo(id: "vid_1", title: "A", channelTitle: "B")
+        await engine.markWatchedLocally(accountID: "acct_a", video: video, now: then)
+        await engine.markWatchedLocally(accountID: "guest", video: video, now: then)
+        let next = WatchProgressEngine(localStore: LocalDeviceProgressStore(fileURL: file))
+        let records = await next.savedPlaces(accountID: "acct_a")
+        XCTAssertEqual(records.first?.markedWatchedAt, then)
+        XCTAssertEqual(records.first?.positionSeconds, 0)
+        let other = await next.savedPlaces(accountID: "acct_b")
+        XCTAssertTrue(other.isEmpty)
+        await next.clearAccountProgress(accountID: "acct_a")
+        let cleared = await LocalDeviceProgressStore(fileURL: file).list(accountID: "acct_a")
+        XCTAssertTrue(cleared.isEmpty)
+        let guest = await next.savedPlaces(accountID: "guest")
+        XCTAssertEqual(guest.first?.isCompleted, true)
+
+        await next.beginSession(accountID: "guest", video: video, startPosition: 0, duration: 600, now: then)
+        await next.tick(position: 42, duration: 600, now: then.addingTimeInterval(42))
+        let duringPlayback = await next.markWatchedLocally(accountID: "guest", video: video, now: then.addingTimeInterval(43))
+        XCTAssertFalse(duringPlayback)
+        let current = await next.savedPlaces(accountID: "guest")
+        XCTAssertNil(current.first?.markedWatchedAt)
+        XCTAssertEqual(current.first?.isCompleted, false)
+        XCTAssertEqual(current.first?.positionSeconds, 42)
+    }
+
     func testHistoryMergesPagesWithoutRepeatingLocalPlaysOrResumingFinishedVideos() {
         func card(_ id: String) -> YouTubeVideo {
             YouTubeVideo(id: id, title: "Title \(id)", channelTitle: "Channel", durationSeconds: 600)
@@ -483,6 +563,7 @@ final class WatchHistoryReportTests: XCTestCase {
             history: ["finished", "vid_1", "unknown", "finished", "later"].map(card), places: places
         )
         XCTAssertEqual(merged.videos.map(\.id), ["vid_1", "finished", "unknown", "later"])
+        XCTAssertEqual(merged.completedVideoIDs, ["vid_1", "finished"])
         XCTAssertEqual(merged.continuing.map(\.videoID), ["later"])
         XCTAssertEqual(merged.continuing.first?.title, "Title later")
         XCTAssertEqual(merged.continuing.first?.positionSeconds, 150)
@@ -858,7 +939,7 @@ final class WatchHistoryReportTests: XCTestCase {
 }
 
 /// Takes the progress engine's reports, and can hold them as a slow network does.
-private final class GatedSink: AccountWatchProgressSink, @unchecked Sendable {
+final class GatedSink: AccountWatchProgressSink, @unchecked Sendable {
     let syncStatus: WatchProgressSyncStatus = .unsupportedByOfficialYouTubeAPI
     private let lock = NSLock()
     private var isHolding = false

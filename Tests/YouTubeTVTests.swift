@@ -902,16 +902,34 @@ final class YouTubeTVTests: XCTestCase {
         }
     }
 
-    @MainActor func testDetailsOnlyUseDatesAndChaptersForTheRequestedVideo() async throws {
-        guard await isFixtureReachable() else { throw XCTSkip("Fixture server not running") }
-        let name = "YouTubeTVTests.WatchPage.\(UUID())"
+    @MainActor private func loopbackApp() throws -> AppState {
+        let name = "YouTubeTVTests.Loopback.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
-        defer { defaults.removePersistentDomain(forName: name) }
+        addTeardownBlock { UserDefaults(suiteName: name)?.removePersistentDomain(forName: name) }
         let client = YouTubeTV.client(.init(
             keychainServiceName: name, authBaseURL: fixtureBaseURL.appendingPathComponent("oauth"),
             apiBaseURL: fixtureBaseURL.appendingPathComponent("youtubei/v1")
         ))
-        let app = AppState(defaults: defaults, youTubeTV: client)
+        return AppState(defaults: defaults, publicBrowseClient: PublicYouTubeBrowseClient(baseURL: fixtureBaseURL, client: client),
+                        youTubeTV: client)
+    }
+
+    @MainActor func testChannelListsUploadsInsteadOfHomeAndPagesThroughThem() async throws {
+        guard await isFixtureReachable() else { throw XCTSkip("Fixture server not running") }
+        let app = try loopbackApp()
+        let channel = YouTubeChannel(id: "UC_rec_fixture_000000000", title: "")
+        let first = try await app.channelPage(for: channel)
+        XCTAssertEqual(first.channel.title, "Field Notes")
+        XCTAssertEqual(first.videos?.map(\.id), ["vid_rec_00", "vid_rec_08"])
+        let next = try await app.moreUploads(XCTUnwrap(first.continuation), for: first.channel)
+        XCTAssertEqual(next.videos.map(\.id), ["vid_rec_16"])
+        XCTAssertEqual(next.videos.first?.channelID, channel.id)
+        XCTAssertNil(next.continuation)
+    }
+
+    @MainActor func testDetailsOnlyUseDatesAndChaptersForTheRequestedVideo() async throws {
+        guard await isFixtureReachable() else { throw XCTSkip("Fixture server not running") }
+        let app = try loopbackApp()
         let card = YouTubeVideo(id: "short_clip1", title: "Excerpt", channelTitle: "Studio")
         await resetFixture()
         defer { await resetFixture() }

@@ -60,11 +60,12 @@ final class AccountSwitchTests: XCTestCase {
         }
         let oldVideo = Task { try await app.videoContext(for: video) }
         let oldChannel = Task { try await app.channelPage(for: channel) }
+        let oldUploads = Task { try await app.moreUploads("older", for: channel) }
         func pendingRequests() -> Int {
-            StubYouTubeProtocol.bodies.filter { $0["videoId"] != nil || $0["browseId"] != nil }.count
+            StubYouTubeProtocol.bodies.filter { $0["videoId"] != nil || $0["browseId"] != nil || $0["continuation"] != nil }.count
         }
-        for _ in 0..<100 where pendingRequests() < 4 { try await Task.sleep(for: .milliseconds(10)) }
-        XCTAssertEqual(pendingRequests(), 4)
+        for _ in 0..<100 where pendingRequests() < 5 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(pendingRequests(), 5)
         servePlaylist(video: "private_b", delay: 0)
         await app.switchAccount(to: "acct_b")
         XCTAssertEqual(app.activeAccount?.id, "acct_b")
@@ -87,6 +88,10 @@ final class AccountSwitchTests: XCTestCase {
         do {
             _ = try await oldChannel.value
             XCTFail("A's uploads returned after the switch")
+        } catch is CancellationError {}
+        do {
+            _ = try await oldUploads.value
+            XCTFail("A's next page of uploads returned after the switch")
         } catch is CancellationError {}
         do {
             _ = try await oldPage.value

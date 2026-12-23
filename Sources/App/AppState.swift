@@ -1527,26 +1527,24 @@ public final class AppState {
 
     func channelPage(for channel: YouTubeChannel) async throws -> ChannelPage {
         guard !isChangingAccount else { throw CancellationError() }
-        let asked = pageRequest()
+        let generation = accountGeneration
         let client = youTubeTV
         async let metadata = try? client.channelMetadata(id: channel.id)
-        async let listing = try? client.channel(id: channel.id)
+        async let listing = try? client.uploads(id: channel.id)
         let (header, uploads) = await (metadata, listing)
         try Task.checkCancellation()
-        guard !isChangingAccount, asked.accountGeneration == accountGeneration else { throw CancellationError() }
-        if let uploads { notePlaces(in: uploads.page.videos, from: asked) }
+        guard !isChangingAccount, generation == accountGeneration else { throw CancellationError() }
         return YouTubeTVMapping.channelPage(channel, header: header, uploads: uploads)
     }
 
-    func moreUploads(_ continuation: YouTubeTVContinuation, for channel: YouTubeChannel) async throws
-        -> (videos: [YouTubeVideo], continuation: YouTubeTVContinuation?) {
+    func moreUploads(_ continuation: String, for channel: YouTubeChannel) async throws
+        -> (videos: [YouTubeVideo], continuation: String?) {
         guard !isChangingAccount else { throw CancellationError() }
-        let asked = pageRequest()
-        let page = try await youTubeTV.loadMore(continuation)
+        let generation = accountGeneration
+        let page = try await youTubeTV.uploads(id: channel.id, continuation: continuation)
         try Task.checkCancellation()
-        guard !isChangingAccount, asked.accountGeneration == accountGeneration else { throw CancellationError() }
-        notePlaces(in: page.videos, from: asked)
-        return (YouTubeTVMapping.videos([], page: page, owner: channel), page.continuation)
+        guard !isChangingAccount, generation == accountGeneration else { throw CancellationError() }
+        return (YouTubeTVMapping.videos(page.cards, owner: channel), page.continuation)
     }
 
     /// Signed-in cards often name the channel without its ID. Share one lookup per missing owner.

@@ -110,21 +110,21 @@ enum YouTubeTVMapping {
         return result
     }
 
-    static func channelPage(_ known: YouTubeChannel, header: YouTubeTVChannelMetadata?, uploads: YouTubeTVChannelPage?) -> ChannelPage {
-        let listed = uploads?.channel
+    static func channelPage(_ known: YouTubeChannel, header: YouTubeTVChannelMetadata?, uploads: YouTubeTVUploadsPage?) -> ChannelPage {
+        let owner = uploads?.cards.first { $0.channelID == known.id && text($0.channelTitle) != nil }
         let channel = YouTubeChannel(
             id: known.id,
-            title: text(header?.title, listed?.title, known.title) ?? "Channel",
-            handle: text(header?.handle, listed?.handle, known.handle),
-            subscriberLabel: text(header?.subscriberLabel, listed?.subscriberCountLabel) ?? known.subscriberLabel,
-            avatarURL: header.flatMap { image($0.thumbnails) } ?? listed?.avatarURL?.absoluteString ?? known.avatarURL,
+            title: text(header?.title, known.title, owner?.channelTitle) ?? "Channel",
+            handle: text(header?.handle, known.handle),
+            subscriberLabel: text(header?.subscriberLabel) ?? known.subscriberLabel,
+            avatarURL: header.flatMap { image($0.thumbnails) } ?? known.avatarURL ?? owner?.ownerAvatar?.url.absoluteString,
             uploadsPlaylistID: known.uploadsPlaylistID, likesPlaylistID: known.likesPlaylistID
         )
         return ChannelPage(
-            channel: channel, bannerURL: header?.banner?.url.absoluteString ?? uploads?.bannerURL?.absoluteString,
-            descriptionText: text(header?.description, uploads?.description) ?? "",
-            videos: uploads.map { videos($0.uploadCards, page: $0.page, owner: channel) },
-            continuation: uploads?.page.continuation
+            channel: channel, bannerURL: header?.banner?.url.absoluteString,
+            descriptionText: text(header?.description) ?? "",
+            videos: uploads.map { videos($0.cards, owner: channel) },
+            continuation: uploads?.continuation
         )
     }
 

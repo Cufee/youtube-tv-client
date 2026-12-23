@@ -755,7 +755,7 @@ private struct ChannelDetailPage: View {
     @State private var loadedChannel: YouTubeChannel?
     @State private var bannerURL: String?
     @State private var descriptionText: String = ""
-    @State private var continuation: YouTubeTVContinuation?
+    @State private var continuation: String?
     @State private var isLoadingMore = false
     @State private var selectedVideo: YouTubeVideo?
 

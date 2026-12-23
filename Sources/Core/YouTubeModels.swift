@@ -274,7 +274,7 @@ struct ChannelPage {
     let bannerURL: String?
     let descriptionText: String
     let videos: [YouTubeVideo]?
-    let continuation: YouTubeTVContinuation?
+    let continuation: String?
 }
 
 public struct YouTubePlaylist: Identifiable, Hashable, Codable, Sendable {

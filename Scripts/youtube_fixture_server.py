@@ -2161,6 +2161,20 @@ def make_handler(state: FixtureState):
                     self._json(200, {"contents": {"items": items}})
                     return
 
+                # Field Notes features one older video on Home. Its Videos tab has two pages.
+                if req.get("continuation") == "field-notes-older":
+                    self._json(200, {"onResponseReceivedActions": [{"appendContinuationItemsAction": {
+                        "continuationItems": [video_renderer("vid_rec_16")]}}]})
+                    return
+                if bid == VIDEOS["vid_rec_00"]["channelId"]:
+                    items = [video_renderer("vid_rec_16")]
+                    if req.get("params") == "EgZ2aWRlb3PyBgQKAjoA":
+                        items = [video_renderer("vid_rec_00"), video_renderer("vid_rec_08"),
+                                 {"continuationItemRenderer": {"continuationEndpoint": {
+                                     "continuationCommand": {"token": "field-notes-older"}}}}]
+                    self._json(200, {"contents": {"items": items}})
+                    return
+
                 # Public Channel browse (UC_*)
                 channel_vids = [v for v in VIDEOS.values() if v["channelId"] == bid]
                 if not channel_vids:

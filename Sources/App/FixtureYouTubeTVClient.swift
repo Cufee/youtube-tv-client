@@ -16,12 +16,8 @@ public actor FixtureYouTubeTVClient: YouTubeTVClient {
     private let baseURL: URL
     private let session: URLSession
     private var accounts: [YouTubeTVAccount] = []
-    private var uploadTokens: [YouTubeTVContinuation: String] = [:]
     private var activeAccountID: String? {
-        didSet {
-            accountTurn += 1
-            uploadTokens.removeAll()
-        }
+        didSet { accountTurn += 1 }
     }
     /// Counts the changes of the account in use, as the library does: a watch report belongs to
     /// the turn its tracking was issued in.
@@ -174,13 +170,21 @@ public actor FixtureYouTubeTVClient: YouTubeTVClient {
     }
 
     public func channel(id: String) async throws -> YouTubeTVChannelPage {
-        let data = try await response("browse", ["browseId": id, "params": "EgZ2aWRlb3PyBgQKAjoA"])
+        let data = try await response("browse", ["browseId": id])
         let cards = try await parseCards(json: data)
         let header = try? await parseChannel(channelID: id, json: data)
         let channel = YouTubeTVChannel(id: id, title: header?.title ?? "", handle: header?.handle,
                                        avatarURL: header?.thumbnails.last?.url, subscriberCountLabel: header?.subscriberLabel)
-        return try YouTubeTVChannelPage(channel: channel, description: header?.description, bannerURL: header?.banner?.url,
-                                        page: uploadPage(data), uploadCards: cards)
+        return YouTubeTVChannelPage(channel: channel, description: header?.description, bannerURL: header?.banner?.url,
+                                    page: YouTubeTVPage(sections: []), uploadCards: cards)
+    }
+
+    public func uploads(id: String, continuation: String?) async throws -> YouTubeTVUploadsPage {
+        let body = continuation.map { ["continuation": $0] } ?? ["browseId": id, "params": "EgZ2aWRlb3PyBgQKAjoA"]
+        let data = try await response("browse", body)
+        let cards = try await parseCards(json: data)
+        let next = PublicYouTubeBrowseClient.extractContinuationToken(from: try JSONSerialization.jsonObject(with: data))
+        return YouTubeTVUploadsPage(channelID: id, cards: cards, continuation: next)
     }
 
     public func search(_ text: String) async throws -> YouTubeTVPage {
@@ -224,32 +228,7 @@ public actor FixtureYouTubeTVClient: YouTubeTVClient {
         return data
     }
 
-    private func uploadPage(_ data: Data, items: [YouTubeTVItem] = []) throws -> YouTubeTVPage {
-        var continuation: YouTubeTVContinuation?
-        if let token = PublicYouTubeBrowseClient.extractContinuationToken(from: try JSONSerialization.jsonObject(with: data)) {
-            let next = YouTubeTVContinuation.continuation(token: token)
-            uploadTokens[next] = token
-            continuation = next
-        }
-        return YouTubeTVPage(sections: [YouTubeTVSection(title: nil, items: items, continuation: continuation)])
-    }
-
     public func loadMore(_ continuation: YouTubeTVContinuation) async throws -> YouTubeTVPage {
-        if let token = uploadTokens[continuation] {
-            let data = try await response("browse", ["continuation": token])
-            // Only the initial listing carries cards. Continuations return section items.
-            let cards = try await parseCards(json: data)
-            let items = cards.compactMap { card -> YouTubeTVItem? in
-                guard card.isPlayable != false, let title = card.title else { return nil }
-                return .video(YouTubeTVVideo(
-                    id: card.id, title: title, channelID: card.channelID, channelTitle: card.channelTitle,
-                    thumbnailURL: card.thumbnails.last?.url, durationSeconds: card.durationSeconds,
-                    viewCountLabel: card.viewCountLabel, publishedLabel: card.publishedLabel,
-                    isLive: card.contentKind.kind == "stream", isShort: card.contentKind.kind == "short"
-                ))
-            }
-            return try uploadPage(data, items: items)
-        }
         for page in 1...100 where continuation == .continuation(token: "recommendations-\(page)") {
             return try await recommendationPage(page)
         }

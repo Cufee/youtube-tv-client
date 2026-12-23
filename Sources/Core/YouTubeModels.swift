@@ -577,9 +577,11 @@ public struct ResolvedStream: Equatable, Codable, Sendable {
         let unrestricted: ResolvedStream
         let sdr: ResolvedStream?
         let offersHDR: Bool
+        let needsSDRRefresh: Bool
 
         func stream(allowHDR: Bool) throws -> ResolvedStream {
             if allowHDR { return unrestricted }
+            if needsSDRRefresh { throw StreamResolverError.resolverUnavailable("Could not read the media playlist") }
             guard let sdr else {
                 throw StreamResolverError.playbackBlocked("Couldn’t find a playable SDR version. Set HDR to On in Settings to try HDR.")
             }
@@ -596,20 +598,53 @@ public struct ResolvedStream: Equatable, Codable, Sendable {
         let native = PlaybackFormat.menuChoices(sdrFiles, alternateBackend: false, hdrCapable: false).first
         let best = (native?.height ?? 0, native?.fps ?? 0) > (standard?.height ?? 0, standard?.fps ?? 0) ? native : standard
         var sdr = best.map { selecting($0, from: sdrFiles) }
+        var needsSDRRefresh = false
         var unrestricted = vp9.first.map { selecting($0, from: files) } ?? self
         var hasHDR = vp9.contains(where: \.isHDR) || (vp9.isEmpty && primaryFormat.isHDR)
         let limit = primaryFormat.height ?? Int.max
         if primaryFormat.isHLS, (standard?.height ?? 0) <= limit {
-            // A resolution cap alone cannot exclude an HDR twin of the same dimensions.
-            let asset = playbackAsset ?? AVURLAsset(url: primaryFormat.url, options: ["AVURLAssetHTTPHeaderFieldsKey": primaryFormat.headers])
-            let variants = (try? await asset.load(.variants)) ?? []
-            var playlist = self
-            playlist.playbackAsset = asset
-            playlist.alternateFormats = []
-            if !variants.isEmpty, variants.allSatisfy({ $0.videoAttributes?.videoRange == .sdr }) {
-                sdr = playlist
+            func freshAsset() -> AVURLAsset {
+                playableAsset?.makeAVAsset() ?? AVURLAsset(
+                    url: primaryFormat.url, options: ["AVURLAssetHTTPHeaderFieldsKey": primaryFormat.headers]
+                )
             }
-            let playlistHDR = variants.contains { variant in
+            var asset = playbackAsset ?? freshAsset()
+            var variants = try? await asset.load(.variants)
+            // AVFoundation remembers a failed manifest load on the asset. Give a transient
+            // failure a fresh read before deciding which dynamic ranges the stream offers.
+            if variants == nil, !Task.isCancelled {
+                asset = freshAsset()
+                variants = try? await asset.load(.variants)
+            }
+            var playlist = self
+            playlist.playbackAsset = variants == nil ? freshAsset() : asset
+            playlist.alternateFormats = []
+            let video = (variants ?? []).filter { $0.videoAttributes != nil }
+            let standardVideo = video.filter { $0.videoAttributes?.videoRange == .sdr }
+            if variants == nil {
+                // An unreadable master says nothing about the available dynamic ranges.
+                needsSDRRefresh = sdr == nil
+            } else if video.isEmpty {
+                // A media playlist can have no variant inventory.
+                if sdr == nil { sdr = playlist }
+            } else if standardVideo.count == video.count {
+                sdr = playlist
+            } else if !standardVideo.isEmpty,
+                      (standardVideo.compactMap { $0.videoAttributes?.presentationSize.height }.max() ?? 0) >= CGFloat(best?.height ?? 0) {
+                // Keep every SDR quality while excluding an HDR twin of the same size.
+                do {
+                    let handle = try await YouTubeTVPlayableAsset.selectingHLSVariants(
+                        Set(standardVideo.map(\.url)), in: asset, userAgent: primaryFormat.headers["User-Agent"]
+                    )
+                    var restricted = playlist
+                    restricted.playableAsset = handle
+                    restricted.playbackAsset = handle.makeAVAsset()
+                    sdr = restricted
+                } catch {
+                    needsSDRRefresh = sdr == nil
+                }
+            }
+            let playlistHDR = video.contains { variant in
                 let range = variant.videoAttributes?.videoRange
                 return range == .hlg || range == .pq
             }
@@ -619,7 +654,17 @@ public struct ResolvedStream: Equatable, Codable, Sendable {
                 hasHDR = playlistHDR
             }
         }
-        return PlaybackOptions(unrestricted: unrestricted, sdr: sdr, offersHDR: hasHDR && sdr != nil)
+        return PlaybackOptions(unrestricted: unrestricted, sdr: sdr, offersHDR: hasHDR && sdr != nil,
+                               needsSDRRefresh: needsSDRRefresh)
+    }
+
+    /// A renewed delivery can change URLs or switch from an HLS master to separate files.
+    func selectingQuality(_ label: String) -> Self? {
+        guard !primaryFormat.isHLS else { return nil }
+        let files = [primaryFormat] + alternateFormats
+        guard let match = PlaybackFormat.menuChoices(files, alternateBackend: needsAlternateBackend, hdrCapable: true)
+            .first(where: { $0.qualityID == label }) else { return nil }
+        return selecting(match, from: files)
     }
 
     private func selecting(_ best: PlaybackFormat, from files: [PlaybackFormat]) -> Self {

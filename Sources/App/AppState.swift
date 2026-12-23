@@ -530,6 +530,14 @@ public final class AppState {
 
     private func configurePlaybackCallbacks() {
         let cpn = activePlaybackCPN
+        (playbackEngine as? AVPlayerPlaybackEngine)?.recheckQualityPause = { [weak self] in
+            guard let self, activePlaybackCPN == cpn else { return true }
+            return recheckPauseRequested()
+        }
+        (playbackEngine as? AVPlayerPlaybackEngine)?.onQualityRefresh = { [weak self, accountGeneration] label in
+            guard let self else { return false }
+            return await renewQuality(label, cpn: cpn, generation: accountGeneration)
+        }
         playbackEngine.onSnapshotChange = { [weak self] snap in
             guard self?.activePlaybackCPN == cpn else { return }
             self?.handlePlaybackSnapshot(snap)
@@ -1951,6 +1959,11 @@ public final class AppState {
     func startPlayback(video: YouTubeVideo, queue: PlaybackQueue, explicitStartPosition: Double? = nil,
                        retry: PlaybackRetry? = nil) {
         guard !isChangingAccount, isAvailable(video.id, access: video.access) else { return }
+        let retryQuality = retry == nil ? nil : chosenQualityLabel ?? playerSnapshot.selectedQualityLabel
+        let retryLanguage = retryQuality == nil ? nil : playerSnapshot.audioTracks.first {
+            $0.id == playerSnapshot.selectedAudioTrackID
+        }?.languageCode
+        let retryPaused = retryQuality != nil && (recheckPauseRequested() || playerSnapshot.phase == .paused)
         awaitingSessionFrame = true
         playStartedAt = CACurrentMediaTime()
         ProfileTrace.event("play")
@@ -1958,7 +1971,7 @@ public final class AppState {
         if retry != nil { discardPlaybackPreparation() }
         let prepared = takePreparation(for: video)
         installingPreparedPlayer = activeVideo == nil && prepared?.readyToPlay == true
-        pauseRequested = false
+        pauseRequested = retryPaused
         if activeVideo == nil {
             handoffHeadphones.startPauseOnly { [weak self] in self?.routeInterrupted() }
         }
@@ -2054,21 +2067,41 @@ public final class AppState {
                 let resolving = CACurrentMediaTime()
                 let candidate = try await prepared?.source.value
                 guard isStillThisStart() else { return }
-                let source = candidate?.isCurrent() == true && prepared?.accountID == activeAccount?.id
+                var source = candidate?.isCurrent() == true && prepared?.accountID == activeAccount?.id
                     && !isChangingAccount && !isCompletingSignIn ? candidate : nil
-                let resolved: ResolvedStream
+                var resolved: ResolvedStream
+                var options: ResolvedStream.PlaybackOptions
                 if let source {
                     resolved = source.resolved
+                    options = source.options
                 } else {
                     installingPreparedPlayer = false
                     resolved = try await streamResolver.resolve(videoID: video.id, allowHDR: allowHDR) { report in
                         failure.withLock { $0 = report }
                     }
+                    guard isStillThisStart() else { return }
+                    options = await resolved.playbackOptions()
+                }
+                guard isStillThisStart() else { return }
+                // An expired playlist can still have valid SDR variants. Renew a failed read
+                // once, on Play only. A known HDR-only source never enters this recovery path.
+                if !allowHDR, options.needsSDRRefresh, retry == nil, streamResolver.supportsDeliveryRecovery {
+                    source = nil
+                    installingPreparedPlayer = false
+                    await streamResolver.invalidateCache(videoID: video.id)
+                    guard isStillThisStart() else { return }
+                    resolved = try await streamResolver.resolve(videoID: video.id, allowHDR: allowHDR) { report in
+                        failure.withLock { $0 = report }
+                    }
+                    guard isStillThisStart() else { return }
+                    options = await resolved.playbackOptions()
+                    guard isStillThisStart() else { return }
                 }
                 let resolveMs = Int((CACurrentMediaTime() - resolving) * 1000)
-                guard isStillThisStart() else { return }
-                playbackStage = .selectFormat
-                debugLog.record(.selectFormat, .started, attempt: playbackAttempt)
+                if allowHDR || !options.needsSDRRefresh {
+                    playbackStage = .selectFormat
+                    debugLog.record(.selectFormat, .started, attempt: playbackAttempt)
+                }
                 // The newer of the place saved here and the one YouTube has for the account,
                 // weighed against the stream's length now that it is known.
                 let resumePos = explicitStartPosition ?? ResumePoint.seconds(
@@ -2077,11 +2110,11 @@ public final class AppState {
                     duration: video.durationSeconds,
                     streamDuration: resolved.durationSeconds
                 )
-                let options: ResolvedStream.PlaybackOptions
-                if let source { options = source.options }
-                else { options = await resolved.playbackOptions() }
-                guard isStillThisStart() else { return }
-                let streamToPlay = try options.stream(allowHDR: allowHDR)
+                var streamToPlay = try options.stream(allowHDR: allowHDR)
+                if let retryQuality, let selected = streamToPlay.selectingQuality(retryQuality) {
+                    streamToPlay = selected
+                    chosenQualityLabel = retryQuality
+                }
                 playbackOptions = options
                 activeStream = streamToPlay
                 lastResolveMs = resolveMs
@@ -2150,9 +2183,11 @@ public final class AppState {
                     if let native = playbackEngine as? AVPlayerPlaybackEngine {
                         native.audioFallbackLanguages = streamToPlay.audioFallbackLanguages
                         native.nextPreparedPlayer = matched ? prepared?.native : nil
+                        native.nextQualityLabel = streamToPlay.primaryFormat.isHLS ? retryQuality : nil
+                        native.nextAudioLanguage = retryLanguage
                     }
                     (playbackEngine as? MPVPlaybackEngine)?.setSeparateAudio(
-                        streamToPlay.separateAudio, primedFiles: streamToPlay.selectedPrimedFiles
+                        streamToPlay.separateAudio, preferredLanguage: retryLanguage, primedFiles: streamToPlay.selectedPrimedFiles
                     )
                     playbackEngine.load(
                         url: streamToPlay.primaryFormat.url,
@@ -2221,6 +2256,48 @@ public final class AppState {
     }
 
     private static func makeAlternatePlaybackEngine() -> PlaybackEngine? { MPVPlaybackEngine() }
+
+    /// Keep the current player, watch session and controls alive while replacing an expired
+    /// delivery. The user can still pause, seek, change quality again or leave the video.
+    private func renewQuality(_ label: String?, cpn: String, generation: Int) async -> Bool {
+        guard let video = activeVideo, let native = playbackEngine as? AVPlayerPlaybackEngine,
+              streamResolver.supportsDeliveryRecovery else { return false }
+        let hdr = allowHDR
+        func current() -> Bool {
+            !Task.isCancelled && activePlaybackCPN == cpn && accountGeneration == generation &&
+                !isChangingAccount && !isResolvingPlayback && playbackEngine === native && allowHDR == hdr
+        }
+        guard current() else { return false }
+        await streamResolver.invalidateCache(videoID: video.id)
+        guard current(), let resolved = try? await streamResolver.resolve(videoID: video.id, allowHDR: hdr, onFailure: { _ in }),
+              current(), resolved.videoID == video.id else { return false }
+        let options = await resolved.playbackOptions()
+        guard current(), var stream = try? options.stream(allowHDR: hdr) else { return false }
+        if stream.primaryFormat.isHLS {
+            guard await native.installRenewedQuality(stream, label: label, stillCurrent: current) else { return false }
+            playbackOptions = options
+            activeStream = stream
+            native.setSidecarCaptionTracks(stream.captions)
+        } else {
+            // A fresh response can provide individual files in place of the expired master.
+            if let label {
+                guard let selected = stream.selectingQuality(label) else { return false }
+                stream = selected
+            }
+            let previous = playerSnapshot
+            let language = previous.audioTracks.first { $0.id == previous.selectedAudioTrackID }?.languageCode
+            playbackOptions = options
+            activeStream = stream
+            chosenQualityLabel = label
+            selectPlaybackBackend(for: stream)
+            if let mpv = playbackEngine as? MPVPlaybackEngine {
+                mpv.setSeparateAudio(stream.separateAudio, preferredLanguage: language, primedFiles: stream.selectedPrimedFiles)
+            }
+            reload(stream.primaryFormat, video: video, previous: previous, asset: stream.playbackAsset)
+            playbackEngine.setRate(previous.rate)
+        }
+        return true
+    }
 
     /// The Quality menu for a video played one file at a time, best first: one entry per
     /// picture, each the file the backend in use plays best. Empty for an adaptive stream,

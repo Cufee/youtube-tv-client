@@ -544,18 +544,13 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         if let label {
             let matches = qualityTracks.filter { $0.label == label }
             guard let track = matches.max(by: { $0.bitrate < $1.bitrate }) else { return }
-            mpv_set_property_string(mpv, "vid", track.id)
-            snapshot.selectedQualityLabel = label
-            snapshot.activeQualityLabel = label
-            snapshot.playingQualityLabel = label
+            guard mpv_set_property_string(mpv, "vid", track.id) >= 0 else { return }
         } else {
-            mpv_set_property_string(mpv, "vid", "auto")
-            snapshot.selectedQualityLabel = nil
-            snapshot.playingQualityLabel = nil
-            if snapshot.qualityOptions.isEmpty {
-                snapshot.activeQualityLabel = loadedQualityLabel
-            }
+            guard mpv_set_property_string(mpv, "vid", "auto") >= 0 else { return }
         }
+        snapshot.selectedQualityLabel = label
+        // A successful vid change precedes the decoder's first picture on that track.
+        // Keep reporting the last picture until video-params changes.
         emitSnapshot(force: true)
     }
 
@@ -857,6 +852,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         snapshot.videoWidth = width
         snapshot.videoHeight = height
         snapshot.videoFrameRate = fps
+        refreshPlayingQuality()
         snapshot.videoColorPrimaries = primaries.isEmpty ? nil : primaries
         snapshot.videoTransferFunction = gamma.isEmpty ? nil : gamma
         snapshot.videoDynamicRange = switch gamma {
@@ -962,7 +958,6 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         var captionIDs: [String: String] = [:]
         var variants: [PlaybackVariant] = []
         var tracks: [QualityTrack] = []
-        var selectedVideo: QualityTrack?
         var selectedSubtitleID: String?
 
         for index in 0..<count {
@@ -994,7 +989,6 @@ public final class MPVPlaybackEngine: PlaybackEngine {
                     peakBitRate: bitrate,
                     namesCodec: true
                 ))
-                if selected { selectedVideo = track }
 
             case "sub":
                 let label = trackLabel(title: title, language: language, codec: codec, fallback: "Subtitles \(embedded.count + 1)")
@@ -1054,11 +1048,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         snapshot.qualityOptions = tracks.count > 1 ? options : []
         qualityTracks = tracks.count > 1 ? tracks : []
         if tracks.count > 1 {
-            let playing = selectedVideo?.label
-            snapshot.playingQualityLabel = playing
-            if let playing {
-                snapshot.activeQualityLabel = playing
-            }
+            refreshPlayingQuality()
             if let selected = snapshot.selectedQualityLabel,
                !options.contains(where: { $0.label == selected }) {
                 snapshot.selectedQualityLabel = nil
@@ -1067,6 +1057,13 @@ public final class MPVPlaybackEngine: PlaybackEngine {
             snapshot.playingQualityLabel = nil
             snapshot.activeQualityLabel = loadedQualityLabel
         }
+    }
+
+    private func refreshPlayingQuality() {
+        guard !qualityTracks.isEmpty, snapshot.videoWidth > 0, snapshot.videoHeight > 0 else { return }
+        let playing = qualityLabel(width: snapshot.videoWidth, height: snapshot.videoHeight, frameRate: snapshot.videoFrameRate)
+        snapshot.playingQualityLabel = playing
+        snapshot.activeQualityLabel = playing
     }
 
     private struct MPVAudioTrack {

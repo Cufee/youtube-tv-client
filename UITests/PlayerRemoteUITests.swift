@@ -543,6 +543,47 @@ final class PlayerRemoteUITests: XCTestCase {
         XCTAssertLessThan(resumed, left + 5)
     }
 
+    func testManualHLSQualityOpensOnlyTheRequestedVideoAndKeepsFocus() throws {
+        post("/debug/playback", body: ["profile": "hls-quality"])
+        let app = launchAndPlayFirstVideo()
+        XCTAssertTrue(waitFor(timeout: 10, poll: 0.5) {
+            press(.up)
+            return hudVisible(app) && (shownPosition(app) ?? 0) >= 1
+        })
+        press(.playPause)
+        XCTAssertTrue(waitFor(timeout: 5) { isPaused(app) })
+        let pausedAt = try XCTUnwrap(shownPosition(app))
+        focusHUDButton(app, optionsButton)
+        press(.select, settle: 0.6)
+        let auto = app.buttons["player.option.quality-auto"]
+        XCTAssertTrue(auto.waitForExistence(timeout: 3))
+        for _ in 0..<2 where !auto.hasFocus { press(.right, settle: 0.4) }
+        XCTAssertTrue(auto.hasFocus)
+        press(.down, settle: 0.4)
+        for (height, other, direction) in [(720, 1080, XCUIRemote.Button.down), (1080, 720, .up)] {
+            press(direction, settle: 0.4)
+            let row = app.buttons["player.option.quality-\(height)p"]
+            XCTAssertTrue(row.hasFocus)
+            let expected = "/media/hls/quality_\(height).m3u8"
+            let excluded = "/media/hls/quality_\(other).m3u8"
+            let before = try XCTUnwrap(requestCounts())
+            press(.select, settle: 0.6)
+            XCTAssertTrue(waitFor(timeout: 4) {
+                row.isSelected && row.hasFocus && (requestCounts()?[expected] ?? 0) > before[expected, default: 0]
+            })
+            let after = try XCTUnwrap(requestCounts())
+            XCTAssertEqual(after[excluded, default: 0], before[excluded, default: 0])
+            XCTAssertFalse(auto.isSelected)
+            capture("quality_hls_\(height)")
+        }
+        press(.up, settle: 0.4)
+        press(.select, settle: 0.6)
+        XCTAssertTrue(waitFor(timeout: 3) { auto.isSelected && auto.hasFocus })
+        closeOptions(app, returningTo: optionsButton)
+        XCTAssertTrue(isPaused(app))
+        XCTAssertEqual(shownPosition(app) ?? -1, pausedAt, accuracy: 1)
+    }
+
     func testSharedQualityColumnSelectsFixedAndAutoInPlace() {
         let app = launchAndPlayFirstVideo()
         XCTAssertTrue(waitFor(timeout: 10, poll: 0.5) {

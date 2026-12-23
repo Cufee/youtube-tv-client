@@ -6,6 +6,7 @@ import MediaPlayer
 import SwiftUI
 import TVPlayerKit
 import VideoToolbox
+import YouTubeTVKit
 
 public enum PlaybackPhase: Equatable, Sendable {
     case idle
@@ -143,8 +144,8 @@ public struct PlaybackSnapshot: Equatable, Sendable {
     public var transitionImage: PlatformImage?
     /// The quality the viewer chose from `qualityOptions`; `nil` is Auto.
     public var selectedQualityLabel: String?
-    /// The quality on screen now, once the player reports it. It sits below the choice, or below
-    /// the best under Auto, while the network cannot carry more.
+    /// The quality on screen now, once the player reports it. During a switch this may still
+    /// describe the previous picture.
     public var playingQualityLabel: String?
     /// Audio renditions available for the current item, with the app language first.
     public var audioTracks: [PlaybackAudioTrack] = []
@@ -257,7 +258,7 @@ public struct PlaybackVariant: Equatable, Sendable {
 }
 
 /// An entry of the Quality menu: every variant that shares a label, such as the H.264 and VP9
-/// encodings of 1080p60, with the limits that keep the player at or below it.
+/// encodings of 1080p60.
 public struct PlaybackQualityOption: Identifiable, Equatable, Sendable {
     public let label: String
     public let maxResolution: CGSize
@@ -354,7 +355,7 @@ public protocol PlaybackEngine: AnyObject {
     func setSidecarCaptionTracks(_ tracks: [CaptionTrack])
     /// Selects a track from `snapshot.captionTracks`, or turns captions off with `nil`. Unknown IDs are ignored.
     func selectCaptionTrack(id: String?)
-    /// Holds the current video at or below an option from `snapshot.qualityOptions`, or returns
+    /// Plays the exact option from `snapshot.qualityOptions`, or returns
     /// to Auto with `nil`, from the moment it plays now. Unknown labels are ignored.
     func selectQuality(label: String?, shouldStartPaused: () -> Bool)
 }
@@ -387,8 +388,20 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     private var failObserver: NSObjectProtocol?
     private var accessLogObserver: NSObjectProtocol?
     private var presentationSizeObservation: NSKeyValueObservation?
-    /// Every variant of the loaded playlist that has a picture, playable or not, to name the one on screen.
-    private var reportedVariants: [PlaybackVariant] = []
+    /// Keep the original ladder for Auto and for later changes, even when the playing asset
+    /// only contains the viewer's chosen resolution.
+    private var qualitySource: AVURLAsset?
+    private var qualityMenu: QualityMenu?
+    private var playbackUserAgent: String?
+    private var fixedAsset: YouTubeTVPlayableAsset?
+    private var installedQuality: String?
+    private var qualityTask: Task<Void, Never>?
+    private var retriedQuality = false
+    private var canRenewQuality = false
+    private weak var recoveringItem: AVPlayerItem?
+    var onQualityRefresh: ((String?) async -> Bool)?
+    var recheckQualityPause: (() -> Bool)?
+    private var preferredAudio: AVMediaSelectionOption?
     /// After a quality change, the playhead stays here until the new item plays past it.
     private var heldPositionSeconds: Double?
 
@@ -463,6 +476,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     }
 
     isolated deinit {
+        qualityTask?.cancel()
         firstFrameDisplay.cancel()
         headphones.stop()
         stallWatchTask?.cancel()
@@ -473,7 +487,8 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
 
     /// AVPlayer may already have set its rate to zero before the route change arrives.
     private var playingIntent: Bool? {
-        guard let item = player.currentItem, item.status != .failed, !mediaServicesWereReset else { return nil }
+        guard let item = player.currentItem, !mediaServicesWereReset,
+              item.status != .failed || recoveringItem === item || qualityTask != nil else { return nil }
         switch snapshot.phase {
         case .loading, .playing, .buffering: return true
         case .paused: return false
@@ -636,7 +651,9 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         snapshot.activeQualityLabel = qualityLabel
         snapshot.selectedQualityLabel = nextQualityLabel
         nextQualityLabel = nil
-        reportedVariants = []
+        resetQuality()
+        qualitySource = item.asset as? AVURLAsset
+        playbackUserAgent = headers.first { $0.key.caseInsensitiveCompare("User-Agent") == .orderedSame }?.value
         resetItemCaptions()
         snapshot.audioTracks = []
         snapshot.selectedAudioTrackID = nil
@@ -798,7 +815,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         sidecarTracks = []
         snapshot.captionTracks = []
         snapshot.selectedCaptionTrackID = nil
-        reportedVariants = []
+        resetQuality()
         snapshot.qualityOptions = []
         snapshot.selectedQualityLabel = nil
         snapshot.playingQualityLabel = nil
@@ -821,19 +838,23 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         applyCaptionSelection(id)
     }
 
-    private func resetItemCaptions() {
+    private func resetMediaGroups() {
         legibleGroup = nil
         embeddedOptions = [:]
         audibleGroup = nil
         audibleOptions = [:]
         embeddedCaptionTracks = []
+        embeddedCue = []
+    }
+
+    private func resetItemCaptions() {
+        resetMediaGroups()
         activeSidecarID = nil
         sidecarCues = []
         captionLoadGeneration += 1
         snapshot.selectedCaptionTrackID = nil
         snapshot.captionText = nil
         snapshot.captionRuns = []
-        embeddedCue = []
     }
 
     private func discoverEmbeddedCaptions(for item: AVPlayerItem) {
@@ -855,7 +876,15 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
                 snapshot.audioTracks.sort {
                     PlaybackAudioTrack.matches($0.languageCode, language) && !PlaybackAudioTrack.matches($1.languageCode, language)
                 }
+                // A new master owns different selection groups. Playlist indexes can change
+                // when the selected variant references a different rendition group.
+                if let preferredAudio, let match = matchingAudio(preferredAudio, in: audible) {
+                    item.select(match, in: audible)
+                }
                 refreshAudioSelection()
+            } else {
+                snapshot.audioTracks = []
+                snapshot.selectedAudioTrackID = nil
             }
             if let group {
                 let options = AVMediaSelectionGroup.mediaSelectionOptions(
@@ -884,11 +913,20 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         guard let group = audibleGroup, let item = player.currentItem else { return }
         if let id {
             guard let option = audibleOptions[id] else { return }
+            preferredAudio = option
             item.select(option, in: group)
         } else {
+            preferredAudio = nil
+            PreparedAVPlayer.configureAudio(player, preferred: nil, fallback: audioFallbackLanguages)
             item.selectMediaOptionAutomatically(in: group)
         }
         refreshAudioSelection()
+    }
+
+    private func matchingAudio(_ option: AVMediaSelectionOption, in group: AVMediaSelectionGroup) -> AVMediaSelectionOption? {
+        if let match = group.mediaSelectionOption(withPropertyList: option.propertyList()) { return match }
+        let sameLanguage = group.options.filter { $0.extendedLanguageTag == option.extendedLanguageTag }
+        return sameLanguage.first { $0.displayName == option.displayName } ?? sameLanguage.first
     }
 
     private func refreshAudioSelection() {
@@ -1019,93 +1057,231 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
 
     // MARK: - Quality
 
-    public func selectQuality(label: String?, shouldStartPaused: () -> Bool) {
-        let option = label.flatMap { label in snapshot.qualityOptions.first { $0.label == label } }
-        if label != nil, option == nil { return }
-        guard option?.label != snapshot.selectedQualityLabel else { return }
-        snapshot.selectedQualityLabel = option?.label
-        emitSnapshot()
-        guard let current = player.currentItem else { return }
+    private func resetQuality() {
+        qualityTask?.cancel()
+        qualityTask = nil
+        retriedQuality = false
+        canRenewQuality = false
+        recoveringItem = nil
+        fixedAsset = nil
+        installedQuality = nil
+        qualitySource = nil
+        playbackUserAgent = nil
+        preferredAudio = nil
+        qualityMenu = nil
+    }
 
-        // A limit on the playing item shows only after the minute or more it has buffered plays
-        // out, so a new item of the same video takes over at the same moment with the limit set.
-        let item = AVPlayerItem(asset: current.asset)
-        // Quality replaces the item on the same asset. Never carry a playlist index to another video.
-        if let group = audibleGroup, let audio = current.currentMediaSelection.selectedMediaOption(in: group) {
-            item.select(audio, in: group)
-        }
-        item.preferredMaximumResolution = option?.maxResolution ?? .zero
-        item.preferredPeakBitRate = option?.maxPeakBitRate ?? 0
-        if isSeekInFlight {
-            // The new item finishes the seek once it is ready.
-            seekGeneration += 1
-            isSeekInFlight = false
-            pendingSeekSeconds = snapshot.positionSeconds
-        } else if pendingSeekSeconds == nil {
-            let now = current.currentTime()
-            item.seek(to: now, toleranceBefore: .zero, toleranceAfter: .zero, completionHandler: nil)
-            // For a moment the new item reports the keyframe before `now`; the playhead waits instead.
-            heldPositionSeconds = now.seconds
-        }
-        let wasPlaying = player.rate > 0
-        tearDownItemObservers()
-        // The subtitle the old item's output last gave goes with it. The track chosen stays, and
-        // the new item's output gives its own.
-        embeddedCue = []
-        refreshEmbeddedCaption()
+    public func selectQuality(label: String?, shouldStartPaused: () -> Bool) {
+        guard label != snapshot.selectedQualityLabel,
+              label.map({ qualityMenu?.urls[$0] != nil }) ?? true else { return }
+        if playingIntent == true, shouldStartPaused() { pause() }
+        retriedQuality = false
+        canRenewQuality = true
+        snapshot.selectedQualityLabel = label
+        applyQuality(label)
         emitSnapshot()
-        observeItem(item)
-        player.pause()
-        player.replaceCurrentItem(with: item)
-        if wasPlaying {
-            if shouldStartPaused() { pause() } else { player.rate = desiredRate }
+    }
+
+    private func applyQuality(_ label: String?) {
+        qualityTask?.cancel()
+        qualityTask = nil
+        guard let source = qualitySource else { return }
+        guard let label else {
+            if fixedAsset != nil || recoveringItem != nil { replaceQualityItem(asset: source, handle: nil) }
+            return
+        }
+        guard let urls = qualityMenu?.urls[label] else { return }
+        // Keep the playing item until the new master is available. A newer choice, Stop or
+        // another video cancels this task before it can replace the item.
+        qualityTask = Task { [weak self, playbackUserAgent] in
+            do {
+                let handle = try await YouTubeTVPlayableAsset.selectingHLSVariants(
+                    urls, in: source, userAgent: playbackUserAgent
+                )
+                guard !Task.isCancelled, let self, qualitySource === source else { return }
+                qualityTask = nil
+                replaceQualityItem(asset: handle.makeAVAsset(), handle: handle)
+            } catch {
+                guard !Task.isCancelled, let self, qualitySource === source else { return }
+                qualityTask = nil
+                if !recoverQuality() { finishFailedSelection() }
+            }
         }
     }
 
-    /// Reads an adaptive playlist's variants into the Quality menu. A single file has none.
-    private func discoverQualities(for item: AVPlayerItem) {
-        guard let asset = item.asset as? AVURLAsset else { return }
-        Task {
-            let variants = (try? await asset.load(.variants)) ?? []
-            guard player.currentItem === item else { return }
-            reportedVariants = variants.compactMap { variant in
-                guard let video = variant.videoAttributes, let peak = variant.peakBitRate else { return nil }
-                return PlaybackVariant(
+    /// Retry a transient read once, then request one fresh delivery for the viewer's choice.
+    /// A renewed asset inherits the choice without starting another renewal loop.
+    private func recoverQuality() -> Bool {
+        if let label = snapshot.selectedQualityLabel, !retriedQuality {
+            retriedQuality = true
+            applyQuality(label)
+            return true
+        }
+        guard canRenewQuality, let onQualityRefresh else { return false }
+        canRenewQuality = false
+        qualityTask = Task { [weak self, label = snapshot.selectedQualityLabel] in
+            guard !Task.isCancelled else { return }
+            let renewed = await onQualityRefresh(label)
+            guard !Task.isCancelled, let self else { return }
+            qualityTask = nil
+            if !renewed { finishFailedSelection() }
+        }
+        return true
+    }
+
+    private func finishFailedSelection() {
+        // A playlist read failure doesn't imply that the installed media also failed.
+        snapshot.selectedQualityLabel = installedQuality
+        if let failed = recoveringItem {
+            recoveringItem = nil
+            snapshot.phase = .failed(failed.error?.localizedDescription ?? "Playback interrupted")
+        }
+        emitSnapshot()
+    }
+
+    private func recoverQualityFailure(of item: AVPlayerItem) -> Bool {
+        guard fixedAsset != nil || canRenewQuality || qualityTask != nil else { return false }
+        // The status observer and end-of-playback notification can signal the same failure.
+        if recoveringItem === item { return true }
+        recoveringItem = item
+        if qualityTask != nil || recoverQuality() { return true }
+        recoveringItem = nil
+        return false
+    }
+
+    private func replaceQualityItem(asset: AVURLAsset, handle: YouTubeTVPlayableAsset?) {
+        guard let current = player.currentItem, !mediaServicesWereReset else { return }
+        let wasPlaying: Bool
+        switch snapshot.phase {
+        case .playing, .buffering, .loading: wasPlaying = true
+        case .paused: wasPlaying = false
+        default: return
+        }
+        let item = AVPlayerItem(asset: asset)
+        let time = current.currentTime().seconds
+        let position = pendingSeekSeconds ?? (isSeekInFlight ? snapshot.positionSeconds : nil)
+            ?? heldPositionSeconds ?? (time.isFinite ? time : snapshot.positionSeconds)
+        if isSeekInFlight || pendingSeekSeconds != nil {
+            seekGeneration += 1
+            isSeekInFlight = false
+            pendingSeekSeconds = position
+        } else {
+            item.seek(to: CMTime(seconds: position, preferredTimescale: 600),
+                      toleranceBefore: .zero, toleranceAfter: .zero, completionHandler: nil)
+            heldPositionSeconds = position
+        }
+        snapshot.positionSeconds = position
+        snapshot.bufferedSeconds = position
+        snapshot.playingQualityLabel = nil
+        snapshot.videoWidth = 0
+        snapshot.videoHeight = 0
+        tearDownItemObservers()
+        resetMediaGroups()
+        refreshEmbeddedCaption()
+        if let language = preferredAudio?.extendedLanguageTag {
+            PreparedAVPlayer.configureAudio(player, preferred: language, fallback: audioFallbackLanguages)
+        }
+        observeItem(item)
+        player.pause()
+        player.replaceCurrentItem(with: item)
+        fixedAsset = handle
+        recoveringItem = nil
+        installedQuality = snapshot.selectedQualityLabel
+        if wasPlaying {
+            if recheckQualityPause?() == true { snapshot.phase = .paused }
+            else { player.rate = desiredRate }
+        }
+        emitSnapshot()
+    }
+
+    private struct QualityMenu {
+        let variants: [PlaybackVariant]
+        let urls: [String: Set<URL>]
+        let options: [PlaybackQualityOption]
+
+        init(asset: AVURLAsset) async throws {
+            let inventory = try await asset.load(.variants)
+            let unnamedCodecAllowed = asset.url.scheme == "yttv-hls" || VTIsHardwareDecodeSupported(kCMVideoCodecType_VP9)
+            var urls: [String: Set<URL>] = [:]
+            variants = inventory.compactMap { variant in
+                guard let video = variant.videoAttributes else { return nil }
+                let rendition = PlaybackVariant(
                     width: Int(video.presentationSize.width.rounded()),
                     height: Int(video.presentationSize.height.rounded()),
                     frameRate: video.nominalFrameRate,
-                    peakBitRate: peak,
+                    peakBitRate: variant.peakBitRate ?? 0,
                     namesCodec: !video.codecTypes.isEmpty
                 )
+                if let label = rendition.qualityLabel, rendition.namesCodec || unnamedCodecAllowed {
+                    urls[label, default: []].insert(variant.url)
+                }
+                return rendition
             }
-            // The library's resource loader includes only codecs the device can decode. Its
-            // custom-scheme variants may not expose codecTypes to AVFoundation, so do not drop
-            // them for lacking that metadata.
-            let generatedHLS = asset.url.scheme == "yttv-hls"
-            snapshot.qualityOptions = PlaybackQualityOption.options(
-                from: reportedVariants,
-                hardwareDecodesVP9: generatedHLS || VTIsHardwareDecodeSupported(kCMVideoCodecType_VP9)
-            )
+            self.urls = urls
+            options = PlaybackQualityOption.options(from: variants, hardwareDecodesVP9: unnamedCodecAllowed)
+        }
+    }
+
+    /// Build the selected master before retiring the previous delivery. This also prevents a
+    /// renewed session from briefly playing Auto and fetching an unrequested video rendition.
+    func installRenewedQuality(_ stream: ResolvedStream, label: String?, stillCurrent: () -> Bool) async -> Bool {
+        guard let asset = stream.playbackAsset, let menu = try? await QualityMenu(asset: asset),
+              !Task.isCancelled, stillCurrent() else { return false }
+        let agent = stream.primaryFormat.headers.first { $0.key.caseInsensitiveCompare("User-Agent") == .orderedSame }?.value
+        var handle: YouTubeTVPlayableAsset?
+        if let label {
+            guard let urls = menu.urls[label],
+                  let selected = try? await YouTubeTVPlayableAsset.selectingHLSVariants(urls, in: asset, userAgent: agent)
+            else { return false }
+            handle = selected
+        }
+        guard !Task.isCancelled, stillCurrent(), playingIntent != nil, label == snapshot.selectedQualityLabel else { return false }
+        qualitySource = asset
+        qualityMenu = menu
+        playbackUserAgent = agent
+        audioFallbackLanguages = stream.audioFallbackLanguages
+        snapshot.qualityOptions = menu.options
+        replaceQualityItem(asset: handle?.makeAVAsset() ?? asset, handle: handle)
+        return true
+    }
+
+    /// Reads the original master once. A replacement's single quality never replaces the menu.
+    private func discoverQualities(for item: AVPlayerItem) {
+        guard let asset = qualitySource, item.asset === asset, qualityMenu == nil else {
+            refreshPlayingQuality()
+            return
+        }
+        Task {
+            guard let menu = try? await QualityMenu(asset: asset), player.currentItem === item else { return }
+            qualityMenu = menu
+            snapshot.qualityOptions = menu.options
             if let fixed = snapshot.selectedQualityLabel {
-                let option = snapshot.qualityOptions.first { $0.label == fixed }
-                snapshot.selectedQualityLabel = option?.label
-                item.preferredMaximumResolution = option?.maxResolution ?? .zero
-                item.preferredPeakBitRate = option?.maxPeakBitRate ?? 0
+                if menu.urls[fixed] != nil { applyQuality(fixed) } else { snapshot.selectedQualityLabel = nil }
             }
             refreshPlayingQuality()
             emitSnapshot()
         }
     }
 
-    /// Names the variant on screen: one of the picture's size, at the bit rate the access log reports.
+    /// Use the picture size first. Bitrate only distinguishes encodings of the same size.
     private func refreshPlayingQuality() {
-        guard let item = player.currentItem, !reportedVariants.isEmpty else { return }
+        guard let item = player.currentItem, let reportedVariants = qualityMenu?.variants, !reportedVariants.isEmpty else { return }
         let size = item.presentationSize
+        guard size.width > 0, size.height > 0 else { return }
+        let width = Int(size.width.rounded()), height = Int(size.height.rounded())
+        if snapshot.videoWidth != width || snapshot.videoHeight != height {
+            snapshot.videoWidth = width
+            snapshot.videoHeight = height
+            Task { await DiagnosticsTrace.shared.recordNativeDisplay(width: width, height: height) }
+        }
         let bitRate = item.accessLog()?.events.last?.indicatedBitrate ?? 0
-        let sameSize = reportedVariants.filter { CGFloat($0.width) == size.width && CGFloat($0.height) == size.height }
-        let candidates = sameSize.isEmpty && bitRate > 0 ? reportedVariants : sameSize
-        let playing = candidates.min { abs($0.peakBitRate - bitRate) < abs($1.peakBitRate - bitRate) }
-        snapshot.playingQualityLabel = playing?.qualityLabel
+        let sameSize = reportedVariants.filter {
+            $0.width == width && $0.height == height && (installedQuality == nil || $0.qualityLabel == installedQuality)
+        }
+        let playing = sameSize.min { abs($0.peakBitRate - bitRate) < abs($1.peakBitRate - bitRate) }
+        snapshot.playingQualityLabel = (playing ?? PlaybackVariant(
+            width: width, height: height, frameRate: nil, peakBitRate: bitRate
+        )).qualityLabel
     }
 
     // MARK: - Observers
@@ -1198,6 +1374,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
                         self.updateNowPlayingInfo()
                     }
                 case .failed:
+                    if self.recoverQualityFailure(of: observed) { return }
                     let msg = observed.error?.localizedDescription ?? "Playback failed"
                     self.snapshot.phase = .failed(msg)
                     self.emitSnapshot()
@@ -1241,16 +1418,16 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
             forName: AVPlayerItem.newAccessLogEntryNotification,
             object: item,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self, weak item] _ in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, let item, self.player.currentItem === item else { return }
                 self.refreshPlayingQuality()
                 self.emitSnapshot()
             }
         }
-        presentationSizeObservation = item.observe(\.presentationSize, options: [.new]) { [weak self] _, _ in
+        presentationSizeObservation = item.observe(\.presentationSize, options: [.new]) { [weak self] observed, _ in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.player.currentItem === observed else { return }
                 self.refreshPlayingQuality()
                 self.emitSnapshot()
             }
@@ -1263,6 +1440,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         ) { [weak self, weak item] _ in
             Task { @MainActor in
                 guard let self, let item, self.player.currentItem === item, !self.mediaServicesWereReset else { return }
+                if self.recoverQualityFailure(of: item) { return }
                 self.snapshot.phase = .ended(.networkInterruption)
                 self.emitSnapshot()
             }

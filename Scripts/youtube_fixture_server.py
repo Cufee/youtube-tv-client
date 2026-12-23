@@ -25,6 +25,7 @@ Provides:
 - Fault/delay/throttle injection (/debug/fault)
 - A 10-minute chaptered, timecoded video with storyboard sheets for every video (/debug/playback)
 - An HLS stream that carries its own subtitles, for every video (/debug/playback, profile "hls")
+- A 720p/1080p HLS stream with separate English and Spanish audio (/media/hls/quality.m3u8)
 - A mixed VP9 ladder for HDR switching (/debug/playback, profile "hdr", needs libvpx-vp9)
 - Caption tracks for every resolved video (/captions/{trackId}.vtt): English and Spanish from
   the uploader, and English from speech recognition, each with a cue every two seconds
@@ -495,6 +496,33 @@ def finish_hls_demo(hls: Path) -> None:
     )
 
 
+def ensure_hls_quality(hls: Path, source: Path) -> None:
+    """Two real video sizes on the same clock, with a distinct tone for each language."""
+    master = hls / "quality.m3u8"
+    if master.exists():
+        return
+    subprocess.run(FFMPEG + [
+        "-y", "-t", "24", "-i", str(source),
+        "-f", "lavfi", "-i", "sine=frequency=660:duration=24",
+        "-map", "0:v", "-map", "0:v", "-map", "0:a", "-map", "1:a",
+        "-c:v", "libx264", "-filter:v:1", "scale=1920:1080",
+        "-preset", "veryfast", "-crf", "30", "-g", "60", "-sc_threshold", "0",
+        "-c:a:0", "copy", "-c:a:1", "aac", "-b:a:1", "64k",
+        "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod",
+        "-hls_segment_filename", str(hls / "quality_%v_%03d.ts"),
+        "-var_stream_map", "v:0,name:720 v:1,name:1080 a:0,name:en a:1,name:es", str(hls / "quality_%v.m3u8"),
+    ], check=True)
+    master.write_text(
+        "#EXTM3U\n#EXT-X-VERSION:3\n"
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="English",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,URI="quality_en.m3u8"\n'
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Spanish",LANGUAGE="es",DEFAULT=NO,AUTOSELECT=YES,URI="quality_es.m3u8"\n'
+        '#EXT-X-STREAM-INF:BANDWIDTH=160000,RESOLUTION=1280x720,CODECS="avc1.64001f,mp4a.40.2",AUDIO="audio"\n'
+        "quality_720.m3u8\n"
+        '#EXT-X-STREAM-INF:BANDWIDTH=240000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2",AUDIO="audio"\n'
+        "quality_1080.m3u8\n"
+    )
+
+
 CATALOG_WORDS = (
     "Restoring a 1968 Land Cruiser Frame-Off|Every Ramen Style Explained in One Bowl|I Built a Cabin With Hand Tools Only"
     "|The Hidden Engineering of Shinkansen Bogies|Lofi Rain Study Session — 3 Hours|Why Cast Iron Beats Nonstick (Tested)"
@@ -575,6 +603,7 @@ UNSHAPED_PREFIXES = ("/debug/", "/healthz", "/api/lounge/bc/bind")
 # Logs and request counters may contain route labels, never arbitrary paths or query values.
 FIXED_ROUTES = {
     "/media/hlg-tag.mp4", "/media/sdr-tag.mp4", "/media/low-tag.mp4",
+    "/media/hls/quality_720.m3u8", "/media/hls/quality_1080.m3u8",
     "/healthz", "/fixture/history", "/fixture/recommendations", "/fixture/player", "/fixture/not-interested",
     "/api/stats/playback", "/api/stats/watchtime", "/complete/search", "/v1/test-progress",
     "/youtube/v3/channels", "/youtube/v3/subscriptions", "/youtube/v3/playlists", "/youtube/v3/playlistItems",
@@ -894,6 +923,7 @@ class FixtureState:
             self.split_media[f"/media/{path.name}"] = path
         self.chapter_mp4 = ensure_chapter_demo(media_dir)
         self.hls_dir = ensure_hls_demo(media_dir, self.chapter_mp4)
+        ensure_hls_quality(self.hls_dir, self.chapter_mp4)
         # Set by POST /debug/playback: "chapters" resolves every video to the chaptered demo, and
         # "hls" to the HLS stream with its own subtitles.
         self.playback_profile: str | None = None
@@ -1331,7 +1361,17 @@ def make_handler(state: FixtureState):
                 kind = {".m3u8": "application/vnd.apple.mpegurl", ".ts": "video/mp2t", ".vtt": "text/vtt"}.get(file.suffix)
                 if not kind:
                     raise FileNotFoundError("Invalid HLS extension")
-                self._send_bytes(file.read_bytes(), kind)
+                data = file.read_bytes()
+                if name == "quality.m3u8" and qs.get("isolated") == ["1"]:
+                    # A fault on this rendition leaves the replacement delivery usable.
+                    data = data.replace(b"quality_1080.m3u8", b"quality_1080.m3u8?isolated=1")
+                if name == "quality.m3u8" and qs.get("mixed") == ["1"]:
+                    # Metadata-only HDR twin. An SDR player must never fetch this URI.
+                    data = data.replace(b"#EXT-X-VERSION:3", b"#EXT-X-VERSION:7") + (
+                        b'#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=1920x1080,FRAME-RATE=29.97,VIDEO-RANGE=PQ,'
+                        b'CODECS="hvc1.2.4.L120.B0,mp4a.40.2",AUDIO="audio"\nquality_hdr.m3u8\n'
+                    )
+                self._send_bytes(data, kind)
                 return
 
             if parsed.path in state.split_media or parsed.path in ("/media/sample.mp4", "/media/chapters.mp4") or (
@@ -1586,15 +1626,17 @@ def make_handler(state: FixtureState):
                                      "primaryFormat": picture("hlg"), "alternateFormats": [picture("sdr"), picture("low")],
                                      "ttlSeconds": 600, "engine": "fixture-resolver"})
                     return
-                if state.playback_profile in ("hls", "hls-forced"):
+                if state.playback_profile in ("hls", "hls-forced", "hls-quality"):
+                    quality = state.playback_profile == "hls-quality"
+                    master = {"hls-forced": "master-forced", "hls-quality": "quality"}.get(state.playback_profile, "master")
                     self._json(200, {
                         "videoId": vid,
                         "title": v["title"],
-                        "durationSeconds": float(HLS_DEMO_SECONDS),
+                        "durationSeconds": 24 if quality else float(HLS_DEMO_SECONDS),
                         "primaryFormat": {
                             "id": "fixture-hls",
-                            "url": f"{state.base_url()}/media/hls/" + ("master-forced.m3u8" if state.playback_profile == "hls-forced" else "master.m3u8"),
-                            "mimeType": "application/vnd.apple.mpegurl", "height": 720, "fps": 30,
+                            "url": f"{state.base_url()}/media/hls/{master}.m3u8",
+                            "mimeType": "application/vnd.apple.mpegurl", "height": 1080 if quality else 720, "fps": 30,
                             "isHLS": True, "headers": {},
                         },
                         "alternateFormats": [],

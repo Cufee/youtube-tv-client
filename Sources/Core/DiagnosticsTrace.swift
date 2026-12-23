@@ -240,7 +240,17 @@ public actor DiagnosticsTrace {
         let family = ["vp9.2", "vp09.02", "vp9", "vp09", "av01", "hvc1", "hev1", "avc1"].first { codec.hasPrefix($0) }
         doc.videoOutput = VideoOutput(allowHDR: allowHDR, backend: mpv ? "mpv" : "avplayer",
                                       codec: family ?? (format.isHLS ? "hls" : "other"),
-                                      width: format.width, height: format.height)
+                                      width: format.isHLS ? nil : format.width, height: format.isHLS ? nil : format.height)
+        flush()
+    }
+
+    /// An adaptive master's dimensions describe its largest rendition. Record the actual picture
+    /// when AVFoundation presents it, including changes between Auto and manual selection.
+    func recordNativeDisplay(width: Int, height: Int) {
+        guard doc.videoOutput?.backend == "avplayer", width > 0, height > 0,
+              doc.videoOutput?.width != width || doc.videoOutput?.height != height else { return }
+        doc.videoOutput?.width = width
+        doc.videoOutput?.height = height
         flush()
     }
 

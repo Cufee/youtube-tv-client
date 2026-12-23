@@ -230,7 +230,7 @@ public struct RecommendationFeed: Equatable, Sendable {
 }
 
 enum PlaybackQueue: Hashable {
-    case videos([YouTubeVideo])
+    case videos([YouTubeVideo], listID: String? = nil)
     case recommended([YouTubeVideo])
     case current
 }
@@ -1748,11 +1748,13 @@ public final class AppState {
         refreshDisplayOutput()
         playbackOptions = nil
         switch queue {
-        case .videos(let videos):
+        case .videos(let videos, let listID):
             activeQueue = videos
+            loungeListID = listID
             queuedRecommendationIDs = []
         case .recommended(let videos):
             activeQueue = videos
+            loungeListID = nil
             queuedRecommendationIDs = Set(videos.map(\.id))
         case .current: break
         }
@@ -2557,8 +2559,12 @@ public final class AppState {
         case .setPlaylist(let videoID, let currentTime, let listID):
             guard !videoID.isEmpty else { return }
             recordRemoteEvent(RecordedRemoteEvent(channel: "Lounge", name: "setPlaylist"))
-            loungeListID = listID
             let video = lookupKnownVideo(id: videoID) ?? YouTubeVideo(id: videoID, title: videoID, channelTitle: "YouTube")
+            let playlist = listID.flatMap { $0.isEmpty ? nil : $0 }
+            if playlist != loungeListID {
+                startPlayback(video: video, queue: .videos([video], listID: playlist), explicitStartPosition: currentTime)
+                return
+            }
             queuedRecommendationIDs.remove(videoID)
             if !activeQueue.contains(where: { $0.id == videoID }) {
                 let current = activeQueue.firstIndex { $0.id == activeVideo?.id }

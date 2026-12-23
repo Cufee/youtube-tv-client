@@ -699,8 +699,8 @@ final class YouTubeTVTests: XCTestCase {
 
     // MARK: 5. YouTube Lounge Protocol & Bidirectional Player Control
 
-    @MainActor func testNextAfterPhoneStopUsesOnlyTheNewQueue() throws {
-        let name = "YouTubeTVTests.PhoneStop.\(UUID())"
+    @MainActor func testPhoneNextStaysInTheCurrentSessionAndPlaylist() throws {
+        let name = "YouTubeTVTests.PhoneQueue.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
         defaults.set(false, forKey: "sponsorblock_enabled")
@@ -713,6 +713,23 @@ final class YouTubeTVTests: XCTestCase {
         XCTAssertEqual(state.activeQueue.map(\.id), ["current", "next"])
         state.handleLoungeCommand(.next)
         XCTAssertEqual(state.activeVideo?.id, "next")
+
+        state.handleLoungeCommand(.setPlaylist(videoID: "a", currentTime: 0, listID: "P"))
+        state.handleLoungeCommand(.addVideo(videoID: "b"))
+        XCTAssertEqual(state.activeQueue.map(\.id), ["a", "b"])
+        state.handleLoungeCommand(.setPlaylist(videoID: "c", currentTime: 0, listID: "Q"))
+        state.handleLoungeCommand(.addVideo(videoID: "d"))
+        state.handleLoungeCommand(.setPlaylist(videoID: "c", currentTime: 8, listID: "Q"))
+        XCTAssertEqual(state.activeQueue.map(\.id), ["c", "d"])
+        state.handleLoungeCommand(.next)
+        XCTAssertEqual(state.activeVideo?.id, "d")
+        XCTAssertEqual(state.currentLoungeSnapshot().listID, "Q")
+        XCTAssertEqual(state.currentLoungeSnapshot().currentIndex, 1)
+
+        state.handleLoungeCommand(.setPlaylist(videoID: "c", currentTime: 0, listID: nil))
+        state.handleLoungeCommand(.next)
+        XCTAssertEqual(state.activeVideo?.id, "c")
+        XCTAssertNil(state.currentLoungeSnapshot().listID)
     }
 
     func testLoungeWireFramingAndFormatting() async {

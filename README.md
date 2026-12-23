@@ -81,7 +81,7 @@ To identify a failed video, repeat the copy with `file=youtubetv-failures.json`.
 | Dependency | Upstream terms |
 | --- | --- |
 | [TVUIKit and TVPlayerKit f7797dc](https://github.com/Cufee/tv-kit/tree/f7797dc6bb1504641a89999722a481441bff7b88) | [MIT](https://github.com/Cufee/tv-kit/blob/f7797dc6bb1504641a89999722a481441bff7b88/LICENSE) |
-| [YouTubeTVKit 0.5.1](https://github.com/Cufee/youtube-tv-apple/tree/v0.5.1) | [MIT](https://github.com/Cufee/youtube-tv-apple/blob/v0.5.1/LICENSE). Its manifest fetches the checksum-pinned [YouTubeTVCore 0.9.5](https://github.com/Cufee/youtube-tv-core/releases/tag/v0.9.5) under [its own terms](https://github.com/Cufee/youtube-tv-core/blob/v0.9.5/LICENSE). |
+| [YouTubeTVKit 0.5.2](https://github.com/Cufee/youtube-tv-apple/tree/v0.5.2) | [MIT](https://github.com/Cufee/youtube-tv-apple/blob/v0.5.2/LICENSE). Its manifest fetches the checksum-pinned [YouTubeTVCore 0.9.6](https://github.com/Cufee/youtube-tv-core/releases/tag/v0.9.6) under [its own terms](https://github.com/Cufee/youtube-tv-core/blob/v0.9.6/LICENSE). |
 | [MPVKit 1.1.0-n9.0.2](https://github.com/mpvkit/MPVKit/tree/1.1.0-n9.0.2) | The `MPVKit` product uses [LGPLv3 builds](https://github.com/mpvkit/MPVKit/tree/1.1.0-n9.0.2#license). Its bundled libraries have their own terms. The app does not select `MPVKit-GPL`. |
 
 Before distributing a build, review all upstream notices, source and relinking obligations, platform policies and applicable service terms. The source license grants no rights to third-party media, service data or trademarks. YouTube is a trademark of Google LLC. Google does not sponsor or endorse this project.

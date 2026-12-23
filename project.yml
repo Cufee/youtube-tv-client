@@ -20,7 +20,7 @@ packages:
     revision: f7797dc6bb1504641a89999722a481441bff7b88
   YouTubeTVKit:
     url: https://github.com/Cufee/youtube-tv-apple.git
-    exactVersion: "0.5.1"
+    exactVersion: "0.5.2"
   MPVKit:
     url: https://github.com/mpvkit/MPVKit
     exactVersion: "1.1.0-n9.0.2"

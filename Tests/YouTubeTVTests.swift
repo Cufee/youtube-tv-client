@@ -83,6 +83,23 @@ final class YouTubeTVTests: XCTestCase {
         XCTAssertEqual(engine.snapshot.phase, .paused)
     }
 
+    @MainActor func testHLSQualityChangeRechecksTheRouteBeforeRestoringPlayback() async throws {
+        guard await isFixtureReachable() else { throw XCTSkip("Fixture server not running") }
+        let engine = AVPlayerPlaybackEngine()
+        defer { engine.stop() }
+        engine.load(url: fixtureBaseURL.appendingPathComponent("media/hls/master.m3u8"),
+                    title: "Quality", channel: "Fixture", qualityLabel: "Auto")
+        for _ in 0..<200 where engine.snapshot.qualityOptions.isEmpty || engine.snapshot.phase != .playing {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(engine.snapshot.phase, .playing)
+        let option = try XCTUnwrap(engine.snapshot.qualityOptions.first)
+        engine.selectQuality(label: option.label, shouldStartPaused: { true })
+        XCTAssertEqual(engine.snapshot.phase, .paused)
+        engine.selectQuality(label: nil, shouldStartPaused: { false })
+        XCTAssertEqual(engine.snapshot.phase, .paused, "Auto must preserve the pause")
+    }
+
     @MainActor func testDisconnectDuringLoadStaysPausedUntilPlayOnBothEngines() async throws {
         guard await isFixtureReachable() else { throw XCTSkip("Fixture server not running") }
         let window = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.windows.first }.first)

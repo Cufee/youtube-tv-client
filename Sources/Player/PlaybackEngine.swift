@@ -338,6 +338,7 @@ public protocol PlaybackEngine: AnyObject {
     var onSnapshotChange: ((PlaybackSnapshot) -> Void)? { get set }
     var onFirstFrame: ((Int) -> Void)? { get set }
     var onDidSeek: ((Double) -> Void)? { get set }
+    var onHeadphoneResume: (() -> Void)? { get set }
 
     func load(url: URL, headers: [String: String], startPosition: Double, title: String, channel: String,
               qualityLabel: String, asset: AVURLAsset?, shouldStartPaused: () -> Bool)
@@ -355,7 +356,7 @@ public protocol PlaybackEngine: AnyObject {
     func selectCaptionTrack(id: String?)
     /// Holds the current video at or below an option from `snapshot.qualityOptions`, or returns
     /// to Auto with `nil`, from the moment it plays now. Unknown labels are ignored.
-    func selectQuality(label: String?)
+    func selectQuality(label: String?, shouldStartPaused: () -> Bool)
 }
 
 /// Native `AVPlayer` implementation for tvOS and macOS:
@@ -369,6 +370,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     public var onSnapshotChange: ((PlaybackSnapshot) -> Void)?
     public var onFirstFrame: ((Int) -> Void)?
     public var onDidSeek: ((Double) -> Void)?
+    public var onHeadphoneResume: (() -> Void)?
 
     /// Replaced after the system restarts its media services, which leaves the old one unable
     /// to play (see `handleMediaServicesReset`).
@@ -636,7 +638,12 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         headphones.start(
             isPlaying: { [weak self] in self?.playingIntent },
             setPlaying: { [weak self] playing in
-                if playing { self?.resume() } else { self?.pause() }
+                if playing {
+                    self?.onHeadphoneResume?()
+                    self?.resume()
+                } else {
+                    self?.pause()
+                }
             }
         )
         if shouldStartPaused() {
@@ -994,7 +1001,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
 
     // MARK: - Quality
 
-    public func selectQuality(label: String?) {
+    public func selectQuality(label: String?, shouldStartPaused: () -> Bool) {
         let option = label.flatMap { label in snapshot.qualityOptions.first { $0.label == label } }
         if label != nil, option == nil { return }
         guard option?.label != snapshot.selectedQualityLabel else { return }
@@ -1030,8 +1037,11 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         refreshEmbeddedCaption()
         emitSnapshot()
         observeItem(item)
+        player.pause()
         player.replaceCurrentItem(with: item)
-        if wasPlaying { player.rate = desiredRate }
+        if wasPlaying {
+            if shouldStartPaused() { pause() } else { player.rate = desiredRate }
+        }
     }
 
     /// Reads an adaptive playlist's variants into the Quality menu. A single file has none.

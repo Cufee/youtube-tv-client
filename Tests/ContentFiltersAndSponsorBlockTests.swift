@@ -227,6 +227,7 @@ private final class FakeSponsorPlaybackEngine: PlaybackEngine {
     var onSnapshotChange: ((PlaybackSnapshot) -> Void)?
     var onFirstFrame: ((Int) -> Void)?
     var onDidSeek: ((Double) -> Void)?
+    var onHeadphoneResume: (() -> Void)?
     var lastSeekTarget: Double?
 
     func emit(_ snap: PlaybackSnapshot) {
@@ -244,7 +245,7 @@ private final class FakeSponsorPlaybackEngine: PlaybackEngine {
     func setRate(_ rate: Float) {}
     func setSidecarCaptionTracks(_ tracks: [CaptionTrack]) {}
     func selectCaptionTrack(id: String?) {}
-    func selectQuality(label: String?) {}
+    func selectQuality(label: String?, shouldStartPaused: () -> Bool) {}
     func stop() {}
     func makePlayerView() -> UIView { UIView() }
 }

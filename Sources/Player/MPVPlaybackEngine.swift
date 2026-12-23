@@ -51,6 +51,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     public var onSnapshotChange: ((PlaybackSnapshot) -> Void)?
     public var onFirstFrame: ((Int) -> Void)?
     public var onDidSeek: ((Double) -> Void)?
+    public var onHeadphoneResume: (() -> Void)?
 
     private let surfaceView: MPVSurfaceView
     private var mpv: OpaquePointer?
@@ -226,7 +227,12 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         headphones.start(
             isPlaying: { [weak self] in self?.playingIntent },
             setPlaying: { [weak self] playing in
-                if playing { self?.resume() } else { self?.pause() }
+                if playing {
+                    self?.onHeadphoneResume?()
+                    self?.resume()
+                } else {
+                    self?.pause()
+                }
             }
         )
 
@@ -242,7 +248,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         mpv_set_property_string(mpv, "vid", "auto")
         var speed = Double(desiredRate)
         mpv_set_property(mpv, "speed", MPV_FORMAT_DOUBLE, &speed)
-        isPaused = isPaused || shouldStartPaused()
+        isPaused = shouldStartPaused() || isPaused
         if isPaused { snapshot.phase = .paused }
         mpv_set_property_string(mpv, "pause", isPaused ? "yes" : "no")
 
@@ -413,12 +419,13 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         emitSnapshot(force: true)
     }
 
-    public func selectQuality(label: String?) {
+    public func selectQuality(label: String?, shouldStartPaused: () -> Bool) {
         guard let mpv else { return }
         if let label,
            !snapshot.qualityOptions.contains(where: { $0.label == label }) {
             return
         }
+        if playingIntent == true, shouldStartPaused() { pause() }
         if let label {
             let matches = qualityTracks.filter { $0.label == label }
             guard let track = matches.max(by: { $0.bitrate < $1.bitrate }) else { return }

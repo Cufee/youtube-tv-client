@@ -465,6 +465,10 @@ public final class AppState {
             guard self?.activePlaybackCPN == cpn else { return }
             self?.handlePlaybackDidSeek(seconds: seconds)
         }
+        playbackEngine.onHeadphoneResume = { [weak self] in
+            guard self?.activePlaybackCPN == cpn else { return }
+            self?.pauseRequested = false
+        }
     }
 
     /// Loads everything the app needs at launch, once. The window's task asks for it, and
@@ -1749,6 +1753,7 @@ public final class AppState {
             previous.onSnapshotChange = nil
             previous.onFirstFrame = nil
             previous.onDidSeek = nil
+            previous.onHeadphoneResume = nil
             if !isResolvingPlayback { previous.stop() }
         }
         configurePlaybackCallbacks()
@@ -1921,7 +1926,6 @@ public final class AppState {
         if ProfileTrace.isEnabled, snap.phase != playerSnapshot.phase {
             ProfileTrace.event("phase", ["phase": "\(snap.phase)", "position": snap.positionSeconds])
         }
-        if playerSnapshot.phase == .paused, snap.phase == .playing { pauseRequested = false }
         playerSnapshot = snap
         guard let video = activeVideo else { return }
 

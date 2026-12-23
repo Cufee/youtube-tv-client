@@ -756,6 +756,21 @@ final class WatchHistoryReportTests: XCTestCase {
         let session = YouTubePlayerSession(app: state, video: queue[0])
         var ended = PlaybackSnapshot()
         ended.phase = .ended(.verifiedAudioVideoEnd)
+        let acceptedReturn = try XCTUnwrap(player.onHeadphoneResume)
+        for intermediate in [PlaybackPhase.loading, .buffering] {
+            disconnect()
+            var snap = PlaybackSnapshot()
+            snap.phase = .paused
+            player.emit(snap)
+            acceptedReturn()
+            snap.phase = intermediate
+            player.emit(snap)
+            snap.phase = .playing
+            player.emit(snap)
+            player.emit(ended)
+            XCTAssertEqual(session.nextVideo?.id, "second", "Resuming before readiness must restore autoplay")
+        }
+
         disconnect()
         player.emit(ended)
         XCTAssertNil(session.nextVideo, "A queued EOF must not override a route pause")
@@ -770,6 +785,7 @@ final class WatchHistoryReportTests: XCTestCase {
         state.playNextInQueue()
         XCTAssertTrue(state.isResolvingPlayback)
         disconnect()
+        acceptedReturn()
         await eventually { player.starts.count == 2 }
         XCTAssertEqual(player.starts.count, 2)
         XCTAssertTrue(player.startedPaused)
@@ -890,6 +906,7 @@ final class HandoffPlayer: PlaybackEngine {
     var onSnapshotChange: ((PlaybackSnapshot) -> Void)?
     var onFirstFrame: ((Int) -> Void)?
     var onDidSeek: ((Double) -> Void)?
+    var onHeadphoneResume: (() -> Void)?
     private(set) var starts: [Double] = []
     private(set) var loadedURLs: [URL] = []
 
@@ -918,7 +935,7 @@ final class HandoffPlayer: PlaybackEngine {
     func selectCaptionTrack(id: String?) {}
     func selectAudioTrack(id: String?) {}
     private(set) var selectedQualities: [String?] = []
-    func selectQuality(label: String?) { selectedQualities.append(label) }
+    func selectQuality(label: String?, shouldStartPaused: () -> Bool) { selectedQualities.append(label) }
     private(set) var stops = 0
     func stop() { stops += 1 }
     func makePlayerView() -> PlatformView { PlatformView() }

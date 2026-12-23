@@ -170,7 +170,7 @@ final class YouTubePlayerSession: PlayerSession, PlayerEngine {
         } else if snapshot.qualityOptions.isEmpty {
             app.switchQuality(label: id)
         } else {
-            app.playbackEngine.selectQuality(label: id)
+            app.playbackEngine.selectQuality(label: id, shouldStartPaused: app.recheckPauseRequested)
         }
     }
     var chapters: [VideoChapter] {

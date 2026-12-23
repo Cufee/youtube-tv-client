@@ -1,4 +1,58 @@
 import Foundation
+import Synchronization
+
+/// A Kit playback task inherits the calling resolution's timer. Concurrent preparations
+/// must never contribute markers to another video's timeline.
+final class ResolutionTiming: Sendable {
+    @TaskLocal static var current: ResolutionTiming?
+
+    struct Checkpoint: Codable, Sendable {
+        enum Stage: String, Codable, Sendable { case player, source, probe }
+        let stage: Stage
+        let elapsedMs: Int
+        var attempts: Int?
+        var served: Bool?
+    }
+
+    struct Sample: Codable, Sendable {
+        let timestamp: Date
+        let libraryMs: Int
+        let signedIn: Bool?
+        let localManifest: Bool?
+        let checkpoints: [Checkpoint]
+    }
+
+    private let start = ContinuousClock.now
+    private let checkpoints = Mutex<[Checkpoint]>([])
+
+    private var elapsedMs: Int {
+        let duration = start.duration(to: .now).components
+        return Int(duration.seconds * 1_000 + duration.attoseconds / 1_000_000_000_000_000)
+    }
+
+    /// Only retain known stage names and bounded counters, never the provider's text.
+    static func observe(_ message: String) {
+        guard let timer = current else { return }
+        let point: Checkpoint
+        if message.hasPrefix("player URLs: ") {
+            point = Checkpoint(stage: .player, elapsedMs: timer.elapsedMs)
+        } else if message.hasPrefix("playback source: core ") {
+            point = Checkpoint(stage: .source, elapsedMs: timer.elapsedMs)
+        } else if message.hasPrefix("media probe: served=") {
+            let fields = message.split(separator: " ")
+            guard fields.count == 4, let served = Bool(String(fields[2].dropFirst("served=".count))),
+                  fields[3].hasPrefix("attempts="), let attempts = Int(fields[3].dropFirst("attempts=".count)),
+                  (0...100).contains(attempts) else { return }
+            point = Checkpoint(stage: .probe, elapsedMs: timer.elapsedMs, attempts: attempts, served: served)
+        } else { return }
+        timer.checkpoints.withLock { if $0.count < 12 { $0.append(point) } }
+    }
+
+    func sample(signedIn: Bool? = nil, localManifest: Bool? = nil) -> Sample {
+        Sample(timestamp: Date(), libraryMs: elapsedMs, signedIn: signedIn, localManifest: localManifest,
+               checkpoints: checkpoints.withLock { $0 })
+    }
+}
 
 /// Local timing and status diagnostics. Keep only known labels, never arbitrary caller text.
 public actor DiagnosticsTrace {
@@ -14,6 +68,7 @@ public actor DiagnosticsTrace {
 
     public struct PlaybackSample: Codable, Sendable {
         public let resolveMs: Int
+        public let libraryMs: Int?
         public let firstFrameMs: Int
         public let engine: String
         public let timestamp: Date
@@ -39,6 +94,7 @@ public actor DiagnosticsTrace {
         public var homeDestination: String
         public var shelves: [String: ShelfSnapshot]
         public var recentPlayback: [PlaybackSample]
+        var recentResolutions: [ResolutionTiming.Sample] = []
         public var notes: [String]
     }
 
@@ -93,10 +149,19 @@ public actor DiagnosticsTrace {
         flush()
     }
 
-    public func recordPlayback(resolveMs: Int, firstFrameMs: Int, engine: String) {
+    func recordResolution(_ sample: ResolutionTiming.Sample) {
+        doc.recentResolutions.append(sample)
+        if doc.recentResolutions.count > 20 {
+            doc.recentResolutions.removeFirst(doc.recentResolutions.count - 20)
+        }
+        flush()
+    }
+
+    public func recordPlayback(resolveMs: Int, libraryMs: Int? = nil, firstFrameMs: Int, engine: String) {
         doc.recentPlayback.append(
             PlaybackSample(
                 resolveMs: resolveMs,
+                libraryMs: libraryMs,
                 firstFrameMs: firstFrameMs,
                 engine: ["avplayer", "mpv", "youtubetvkit", "on-device-hls"].contains(engine) ? engine : "other",
                 timestamp: Date()

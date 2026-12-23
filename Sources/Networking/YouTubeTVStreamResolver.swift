@@ -26,19 +26,22 @@ public actor YouTubeTVStreamResolver: StreamResolver {
 
     public func resolve(videoID: String, preferredMaxHeight: Int,
                         onFailure: @Sendable (YouTubeTVPlaybackFailure) -> Void) async throws -> ResolvedStream {
-        let started = Date()
-        await DiagnosticsTrace.shared.addNote("library resolve requested")
+        let timing = ResolutionTiming()
         let playback: YouTubeTVPlayback
         do {
-            playback = try await client.playback(videoID: videoID, onFailure: onFailure)
+            playback = try await ResolutionTiming.$current.withValue(timing) {
+                try await client.playback(videoID: videoID, onFailure: onFailure)
+            }
         } catch {
+            let sample = timing.sample()
+            Task { await DiagnosticsTrace.shared.recordResolution(sample) }
             if error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
             throw Self.resolverError(error)
         }
-        guard let stream = Self.stream(
-            from: playback,
-            resolveLatencyMs: Int(Date().timeIntervalSince(started) * 1000)
-        ) else {
+        let sample = timing.sample(signedIn: playback.authorizedAccountID != nil,
+                                   localManifest: playback.hlsManifest?.url.host == "127.0.0.1")
+        Task { await DiagnosticsTrace.shared.recordResolution(sample) }
+        guard let stream = Self.stream(from: playback, resolveLatencyMs: sample.libraryMs) else {
             throw StreamResolverError.decodingFailed
         }
         return stream

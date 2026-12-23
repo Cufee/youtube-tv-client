@@ -441,7 +441,9 @@ public final class AppState {
             let account = args.firstIndex(of: "--auto-account").flatMap { args.indices.contains($0 + 1) ? args[$0 + 1] : nil }
             client = FixtureYouTubeTVClient(baseURL: fixture, signedInAs: account)
         } else {
-            client = YouTubeTV.client(YouTubeTVConfiguration(playbackAccountPolicy: .accountFirst))
+            client = YouTubeTV.client(YouTubeTVConfiguration(
+                playbackAccountPolicy: .accountFirst, diagnostic: ResolutionTiming.observe
+            ))
         }
         self.youTubeTV = client
         self.publicBrowseClient = publicBrowseClient ?? PublicYouTubeBrowseClient(
@@ -1951,7 +1953,8 @@ public final class AppState {
                     effectiveStart = resumePos
                 }
 
-                Task { await DiagnosticsTrace.shared.addNote("beginning playback session") }
+                let sessionNote: StaticString = source == nil ? "beginning playback session" : "beginning prepared playback session"
+                Task { await DiagnosticsTrace.shared.addNote(sessionNote) }
                 await progressEngine.beginSession(
                     accountID: accountID,
                     video: named,
@@ -2443,10 +2446,12 @@ public final class AppState {
         lastFirstFrameMs = ms
         ProfileTrace.event("firstFrame", ["ms": ms])
         let resolveMs = lastResolveMs ?? 0
+        let libraryMs = activeStream?.resolveLatencyMs
         let engineName = activeStream?.resolverEngine ?? "avplayer"
         Task {
             await DiagnosticsTrace.shared.recordPlayback(
                 resolveMs: resolveMs,
+                libraryMs: libraryMs,
                 firstFrameMs: ms,
                 engine: engineName
             )

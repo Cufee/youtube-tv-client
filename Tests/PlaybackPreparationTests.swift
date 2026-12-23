@@ -5,6 +5,42 @@ import XCTest
 
 @MainActor
 final class PlaybackPreparationTests: XCTestCase {
+    func testResolutionTimingSeparatesTasksAndRedactsLibraryMessages() async throws {
+        let first = ResolutionTiming(), second = ResolutionTiming()
+        let worker = ResolutionTiming.$current.withValue(first) {
+            Task {
+                ResolutionTiming.observe("player URLs: direct=3 ciphered=0 private-marker")
+                ResolutionTiming.observe("playback source: core hls=true height=720 formats=3")
+                ResolutionTiming.observe("media probe: served=false attempts=1")
+                ResolutionTiming.observe("player URLs: direct=5 ciphered=0")
+                ResolutionTiming.observe("playback source: core hls=false height=2160 formats=5")
+                ResolutionTiming.observe("media probe: served=true attempts=7")
+            }
+        }
+        ResolutionTiming.$current.withValue(second) {
+            ResolutionTiming.observe("private-marker")
+            ResolutionTiming.observe("media probe: served=true attempts=12345678")
+            ResolutionTiming.observe("media probe: served=true attempts=2 private-marker")
+            ResolutionTiming.observe("player URLs: direct=1 ciphered=0")
+        }
+        await worker.value
+        let result = first.sample(signedIn: true, localManifest: false)
+        XCTAssertEqual(result.checkpoints.map(\.stage), [.player, .source, .probe, .player, .source, .probe])
+        XCTAssertEqual(result.checkpoints.compactMap(\.served), [false, true])
+        XCTAssertEqual(result.checkpoints.compactMap(\.attempts), [1, 7])
+        XCTAssertEqual(second.sample().checkpoints.map(\.stage), [.player])
+        XCTAssertNil(ResolutionTiming.current)
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let trace = DiagnosticsTrace(fileURL: path)
+        for _ in 0..<21 { await trace.recordResolution(result) }
+        let saved = await trace.snapshot()
+        XCTAssertEqual(saved.recentResolutions.count, 20)
+        let data = try String(contentsOf: path, encoding: .utf8)
+        XCTAssertTrue(data.contains("libraryMs"))
+        XCTAssertFalse(data.contains("private-marker"))
+    }
+
     private actor Resolver: StreamResolver {
         nonisolated let supportsDeliveryRecovery = true
         let url: URL

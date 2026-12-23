@@ -5,6 +5,8 @@ import XCTest
 /// screens can be reviewed side by side.
 @MainActor
 final class BrowseTourUITests: XCTestCase {
+    private let cinemaID = "UC_cinema_fixture_000001"
+
     override func setUp() {
         super.setUp()
         post("/debug/reset", "{}")
@@ -202,6 +204,21 @@ final class BrowseTourUITests: XCTestCase {
         expectFocus(app, "detail_channel", "Back returns to the channel action")
     }
 
+    func testDetailsCanOpenAnUnnamedChannelWhenBothLookupsFail() {
+        post("/debug/fault", #"{"path":"/fixture/recommendations","status":200,"body":{"items":[{"id":"vid_alpine_4k","snippet":{"title":"Alpine","channelId":"\#(cinemaID)"}}]}}"#)
+        post("/debug/fault", #"{"path":"/youtubei/v1/player","status":503}"#)
+        post("/debug/fault", #"{"path":"/youtubei/v1/next","status":503}"#)
+        let app = launch(signedIn: true)
+        openCardMenu(app, item: "Details")
+        press(.select)
+        expectFocus(app, "detail_play", "Play stays available without details")
+        press(.right)
+        expectFocus(app, "detail_channel", "An ID alone is enough for channel navigation")
+        capture("channel_unnamed")
+        press(.select)
+        expectFocus(app, "grid_chan_\(cinemaID)_", "The card's ID opens the right uploads")
+    }
+
     func testSignedInBrowsing() {
         let app = launch(signedIn: true)
         let firstRecommendation = "grid_home_recommendations_vid_alpine_4k"
@@ -371,7 +388,7 @@ final class BrowseTourUITests: XCTestCase {
     }
 
     func testChannelWithNothingToFocusKeepsFocusAndBack() {
-        let cinema = "/youtubei/v1/browse/UC_cinema"
+        let cinema = "/youtubei/v1/browse/\(cinemaID)"
         let app = launch(signedIn: false)
         press(.down)
         let card = "grid_home_feed_vid_alpine_4k"
@@ -399,7 +416,7 @@ final class BrowseTourUITests: XCTestCase {
         press(.select, wait: 1.0)
         expectFocus(app, "channel_loading", "A loading channel page keeps focus")
         capture("55_channel_loading")
-        expectFocus(app, "grid_chan_UC_cinema_", "The first upload takes focus when it loads")
+        expectFocus(app, "grid_chan_\(cinemaID)_", "The first upload takes focus when it loads")
         post("/debug/fault", #"{"clear":true}"#)
 
         // The rail is outside the page's stack. Back on it over a pushed page goes back to the
@@ -407,7 +424,7 @@ final class BrowseTourUITests: XCTestCase {
         press(.left)
         expectFocus(app, "rail_home", "Left from the first upload opens the rail")
         press(.menu, wait: 1.0)
-        expectFocus(app, "grid_chan_UC_cinema_", "Back on the rail returns to the pushed page")
+        expectFocus(app, "grid_chan_\(cinemaID)_", "Back on the rail returns to the pushed page")
         XCTAssertEqual(app.state, .runningForeground, "Back on the rail over a pushed page does not leave the app")
         press(.menu, wait: 1.5)
         expectFocus(app, card, "Back pops the channel and returns to its card")
@@ -427,10 +444,10 @@ final class BrowseTourUITests: XCTestCase {
         expectFocus(app, "channel_loading", "The loading channel page keeps focus")
         press(.left)
         expectFocus(app, "rail_home", "Left from the placeholder opens the rail")
-        let upload = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'grid_chan_UC_cinema_'")).firstMatch
+        let upload = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "grid_chan_\(cinemaID)_")).firstMatch
         XCTAssertTrue(upload.waitForExistence(timeout: 10), "The uploads arrive under the rail")
         press(.menu, wait: 1.5)
-        expectFocus(app, "grid_chan_UC_cinema_", "Back closes the rail onto the uploads that replaced the placeholder")
+        expectFocus(app, "grid_chan_\(cinemaID)_", "Back closes the rail onto the uploads that replaced the placeholder")
         press(.menu, wait: 1.5)
         expectFocus(app, card, "Back then pops the channel")
         post("/debug/fault", #"{"clear":true}"#)
@@ -440,7 +457,7 @@ final class BrowseTourUITests: XCTestCase {
     }
 
     func testSearchAndFailedStates() {
-        post("/debug/fault", #"{"path":"/youtubei/v1/browse/UC_cinema","status":500}"#)
+        post("/debug/fault", #"{"path":"/youtubei/v1/browse/\#(cinemaID)","status":500}"#)
         let app = launch(signedIn: false)
 
         // A channel whose page fails to load offers Try Again, already focused.
@@ -462,7 +479,7 @@ final class BrowseTourUITests: XCTestCase {
         press(.right, wait: 0.3)
         press(.right, wait: 0.3)
         press(.select, wait: 2.5)
-        XCTAssertTrue(app.buttons["search_channel_UC_cinema"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["search_channel_\(cinemaID)"].waitForExistence(timeout: 5))
         capture("52_search_results")
         // Left from the keyboard opens the menu; Back closes it onto Clear Search, the query kept.
         for _ in 0..<3 { press(.left, wait: 0.4) }
@@ -470,7 +487,7 @@ final class BrowseTourUITests: XCTestCase {
         press(.menu, wait: 1.5)
         expectFocus(app, "search_clear", "Back closes the menu onto Clear Search under the keyboard")
         XCTAssertEqual(app.searchFields.firstMatch.value as? String, "a", "The query is kept")
-        XCTAssertTrue(app.buttons["search_channel_UC_cinema"].exists, "The results are kept")
+        XCTAssertTrue(app.buttons["search_channel_\(cinemaID)"].exists, "The results are kept")
         press(.select, wait: 1.5)
         expectFocus(app, "grid_search_popular_", "Clear Search empties the query and focus moves to the first popular video")
     }
@@ -484,7 +501,7 @@ final class BrowseTourUITests: XCTestCase {
         press(.right, wait: 0.3)
         press(.right, wait: 0.3)
         press(.select, wait: 2.5)
-        XCTAssertTrue(app.buttons["search_channel_UC_cinema"].waitForExistence(timeout: 5), "Searching \"a\" shows results")
+        XCTAssertTrue(app.buttons["search_channel_\(cinemaID)"].waitForExistence(timeout: 5), "Searching \"a\" shows results")
         for _ in 0..<8 where !focusedID(app).hasPrefix("grid_search_") { press(.down, wait: 0.6) }
         expectFocus(app, "grid_search_", "Down from the keyboard reaches the videos")
 

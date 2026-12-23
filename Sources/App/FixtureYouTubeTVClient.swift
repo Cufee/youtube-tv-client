@@ -170,7 +170,9 @@ public actor FixtureYouTubeTVClient: YouTubeTVClient {
 
     public func channelMetadata(id: String) async throws -> YouTubeTVChannelMetadata {
         let data = try await response("browse", ["browseId": id])
-        return try await parseChannel(channelID: id, json: data)
+        // The captured WEB header belongs to the channel page, not a TV browse response.
+        let page = "<script>var ytInitialData = \(String(decoding: data, as: UTF8.self));</script>"
+        return try await parseChannel(channelID: id, json: data, html: page)
     }
 
     public func channel(id: String) async throws -> YouTubeTVChannelPage {

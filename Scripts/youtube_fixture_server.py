@@ -69,7 +69,7 @@ VIDEOS = {
     "vid_alpine_4k": {
         "id": "vid_alpine_4k",
         "title": "Dolomites Sunrise in 4K HDR — Ridge Trail Documentary",
-        "channelId": "UC_cinema",
+        "channelId": "UC_cinema_fixture_000001",
         "channelTitle": "Alpine Frame",
         "description": "0:00 Trailhead\n1:30 Ridge Ascent\n5:00 Summit Panorama\nShot on location across the Italian Dolomites.",
         "duration": "PT14M20S",
@@ -81,7 +81,7 @@ VIDEOS = {
     "vid_synth_lab": {
         "id": "vid_synth_lab",
         "title": "Inside Analog Tape Delays & Modular Echoes",
-        "channelId": "UC_audio",
+        "channelId": "UC_audio_fixture_0000002",
         "channelTitle": "Signal Craft",
         "description": "0:00 Tape Loop Mechanics\n0:06 Spring Reverb\nBuilding warm studio echoes from scratch.",
         "duration": "PT22M45S",
@@ -93,7 +93,7 @@ VIDEOS = {
     "vid_tokyo_night": {
         "id": "vid_tokyo_night",
         "title": "Shinjuku After Midnight — Rain Walk & City Soundscape",
-        "channelId": "UC_walks",
+        "channelId": "UC_walks_fixture_0000003",
         "channelTitle": "Nocturne Walks",
         "description": "Uninterrupted binaural evening walk through Tokyo.",
         "duration": "PT48M10S",
@@ -105,7 +105,7 @@ VIDEOS = {
     "vid_espresso_eng": {
         "id": "vid_espresso_eng",
         "title": "Pressure Profiling Espresso: Why Flow Rate Beats Bar",
-        "channelId": "UC_coffee",
+        "channelId": "UC_coffee_fixture_000004",
         "channelTitle": "Extraction Lab",
         "description": "Comparing flat 9-bar shots against declining flow curves.",
         "duration": "PT18M05S",
@@ -117,7 +117,7 @@ VIDEOS = {
     "vid_swift_tvos": {
         "id": "vid_swift_tvos",
         "title": "Designing 60fps Focus & Liquid Glass Interfaces for Apple TV",
-        "channelId": "UC_dev",
+        "channelId": "UC_dev_fixture_000000005",
         "channelTitle": "Living Room UI",
         "description": "Practical lessons from profiling tvOS shelves and custom players.",
         "duration": "PT31M12S",
@@ -129,7 +129,7 @@ VIDEOS = {
     "vid_guest_only": {
         "id": "vid_guest_only",
         "title": "Acoustic Fingerstyle Etude in Open D",
-        "channelId": "UC_guitar",
+        "channelId": "UC_guitar_fixture_000006",
         "channelTitle": "Cedar & Spruce",
         "description": "Solo acoustic piece visible only on Account B.",
         "duration": "PT8M40S",
@@ -147,10 +147,10 @@ ACCOUNTS = {
         "title": "Viewer A",
         "likesPlaylist": "LL_acct_a",
         "subscriptions": [
-            {"id": "UC_cinema", "title": "Alpine Frame", "uploads": "UU_cinema"},
-            {"id": "UC_audio", "title": "Signal Craft", "uploads": "UU_audio"},
-            {"id": "UC_walks", "title": "Nocturne Walks", "uploads": "UU_walks"},
-            {"id": "UC_dev", "title": "Living Room UI", "uploads": "UU_dev"},
+            {"id": VIDEOS["vid_alpine_4k"]["channelId"], "title": "Alpine Frame"},
+            {"id": VIDEOS["vid_synth_lab"]["channelId"], "title": "Signal Craft"},
+            {"id": VIDEOS["vid_tokyo_night"]["channelId"], "title": "Nocturne Walks"},
+            {"id": VIDEOS["vid_swift_tvos"]["channelId"], "title": "Living Room UI"},
         ],
         "playlists": [
             {"id": "PL_weekend", "title": "Weekend Queue", "videos": ["vid_alpine_4k", "vid_tokyo_night", "vid_espresso_eng"]},
@@ -170,7 +170,7 @@ ACCOUNTS = {
         "title": "Viewer B",
         "likesPlaylist": "LL_acct_b",
         "subscriptions": [
-            {"id": "UC_guitar", "title": "Cedar & Spruce", "uploads": "UU_guitar"},
+            {"id": VIDEOS["vid_guest_only"]["channelId"], "title": "Cedar & Spruce"},
         ],
         "playlists": [
             {"id": "PL_guest", "title": "Acoustic Sessions", "videos": ["vid_guest_only"]},
@@ -190,11 +190,11 @@ TOPIC_VIDEOS = {
 }
 
 UPLOADS_BY_PLAYLIST = {
-    "UU_cinema": ["vid_alpine_4k"],
-    "UU_audio": ["vid_synth_lab"],
-    "UU_walks": ["vid_tokyo_night"],
-    "UU_dev": ["vid_swift_tvos", "vid_espresso_eng"],
-    "UU_guitar": ["vid_guest_only"],
+    "UU_cinema_fixture_000001": ["vid_alpine_4k"],
+    "UU_audio_fixture_0000002": ["vid_synth_lab"],
+    "UU_walks_fixture_0000003": ["vid_tokyo_night"],
+    "UU_dev_fixture_000000005": ["vid_swift_tvos", "vid_espresso_eng"],
+    "UU_guitar_fixture_000006": ["vid_guest_only"],
 }
 
 # Account A's recommendation feed has an initial page and three continuations. Each continuation
@@ -213,7 +213,7 @@ for i in range(18):
             "The Workshop Sessions — Ideas Built for the Living Room",
             "Stories Worth Watching From Creators You Follow",
         )[i % 3],
-        "channelId": f"UC_rec_{i % 8}",
+        "channelId": f"UC_rec_fixture_{i % 8:09d}",
         "channelTitle": (
             "Field Notes", "Made By Hand", "Signal Path", "Open Roads",
             "Good Measure", "Night Window", "Frame By Frame", "Small Hours",
@@ -533,7 +533,7 @@ def add_catalog(count: int, media_dir: Path) -> dict[str, bytes]:
         VIDEOS[vid] = {
             "id": vid,
             "title": CATALOG_WORDS[i % len(CATALOG_WORDS)] + ("" if i < len(CATALOG_WORDS) else f" #{i}"),
-            "channelId": "UC_cat_" + channel.lower().replace(" ", "_").replace("&", "and"),
+            "channelId": f"UC_cat_fixture_{i % len(CATALOG_CHANNELS):09d}",
             "channelTitle": channel,
             "description": "Generated for scrolling benchmarks.",
             "duration": f"PT{seconds // 60}M{seconds % 60}S",

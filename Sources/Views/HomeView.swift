@@ -158,7 +158,7 @@ struct HomeView: View {
     var body: some View {
         let videos = appState.recommendedVideos
         let emptyGrid = videos.isEmpty && !appState.homeRecommendations.isPending
-        let showTopics = emptyGrid && (!appState.hasMoreRecommendations || showsRecommendationAction)
+        let showTopics = emptyGrid && (!appState.hasMoreRecommendations || appState.hasRecommendationPageFailure || showsRecommendationAction)
         let showsContinueWatching = (emptyGrid && appState.selectedHomeCategory == nil) || (isHomeTab && !showTopics)
         let cards = videos.map { RowGroupedVideoGrid.itemID(gridID: Self.recommendationsGridID, videoID: $0.id) }
         let controls = cards + (showsRecommendationAction ? [Self.recommendationsPageRetryID] : [])

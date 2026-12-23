@@ -823,6 +823,24 @@ final class YouTubeTVUITests: XCTestCase {
         capture("yt_14_recommended_loaded_more")
     }
 
+    func testEmptyRecommendationsAllowBrowsingDuringAutomaticRetry() {
+        injectFault(#"{"path":"/fixture/recommendations?page=0","status":200,"body":{"items":[],"nextPage":1}}"#)
+        injectFault(#"{"path":"/fixture/recommendations?page=1","status":503}"#)
+        let app = XCUIApplication()
+        app.launchArguments = ["--fixture-url", fixtureURL, "--auto-account", "acct_a", "--home-default", "--reset-progress"]
+        app.launch()
+        XCTAssertTrue(app.buttons["home_chip_all"].waitForExistence(timeout: 8), "Browse before automatic retries run out")
+        expectFocus(app, "home_chip_all", "The topic bar replaces the empty loading grid")
+        press(.right)
+        expectFocus(app, "home_chip_news", "Topics remain usable during retry")
+        capture("yt_15_browsing_during_retry")
+
+        injectFault(#"{"clear":true}"#)
+        XCTAssertTrue(app.buttons["grid_home_recommendations_vid_rec_01"].waitForExistence(timeout: 12))
+        expectFocus(app, "grid_home_recommendations_", "Recommendations take focus when the retry succeeds")
+        XCTAssertEqual(requestCount("/fixture/recommendations?page=0"), 1)
+    }
+
     func testNoRecommendationsUsesTheBrowseFallbackAndFailureCanRetry() {
         var app = XCUIApplication()
         app.launchArguments = ["--fixture-url", fixtureURL, "--auto-account", "acct_b", "--home-default", "--reset-progress"]

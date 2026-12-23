@@ -163,6 +163,27 @@ final class BrowsePaginationTests: XCTestCase {
         XCTAssertEqual(uploads.first { $0.id == "missing" }?.channelTitle, owner.title)
     }
 
+    func testContinuationUsesTheOwnerFromALaterSectionWithoutReordering() {
+        let page = YouTubeTVPage(sections: [
+            YouTubeTVSection(title: nil, items: [
+                .video(YouTubeTVVideo(id: "first", title: "Original", durationSeconds: 90)),
+                .video(YouTubeTVVideo(id: "second", title: " ")),
+            ]),
+            YouTubeTVSection(title: nil, items: [
+                .video(YouTubeTVVideo(id: "second", title: "Second")),
+                .video(YouTubeTVVideo(id: "first", title: "Duplicate", channelID: "UCguest", channelTitle: "Guest")),
+            ]),
+        ])
+        let owner = YouTubeChannel(id: "UChost", title: "Host", avatarURL: "https://yt3.ggpht.com/host")
+        let uploads = YouTubeTVMapping.videos([], page: page, owner: owner)
+        XCTAssertEqual(uploads.map(\.title), ["Original", "Second"])
+        XCTAssertEqual(uploads.first?.durationSeconds, 90)
+        XCTAssertEqual(uploads.map(\.channelID), ["UCguest", owner.id])
+        XCTAssertEqual(uploads.first?.channelTitle, "Guest")
+        XCTAssertNil(uploads.first?.channelAvatarURL)
+        XCTAssertEqual(YouTubeTVMapping.videos([], page: page).first?.channelID, "UCguest")
+    }
+
     /// A video listed under two topics is shown once, as the first copy. Where only the later
     /// copy carried the channel's avatar, Featured Channels dropped it with that copy.
     func testFeaturedChannelsTakeAnAvatarFromAnyTopicsCopyOfAVideo() {
@@ -334,6 +355,10 @@ final class BrowsePaginationTests: XCTestCase {
         XCTAssertEqual(partial.relatedVideos?.map(\.id), ["other"])
         XCTAssertEqual(StubYouTubeProtocol.requestCount, 2)
 
+        let unknownOwner = YouTubeVideo(id: card.id, title: "Another card", channelTitle: "")
+        let fallback = await app.channel(for: unknownOwner)
+        XCTAssertNil(fallback, "The refused response did not confirm the card's owner")
+
         StubYouTubeProtocol.respond { path, _ in
             guard path.hasSuffix("/player") else { return nil }
             return ["playabilityStatus": ["status": "OK"],
@@ -348,6 +373,9 @@ final class BrowsePaginationTests: XCTestCase {
         XCTAssertEqual(updated.video.viewCountLabel, card.viewCountLabel)
         XCTAssertEqual(updated.video.chapters.map(\.startSeconds), [0, 90, 300])
         XCTAssertEqual(updated.video.durationSeconds, 425)
+        StubYouTubeProtocol.respond { _, _ in nil }
+        let confirmed = await app.channel(for: unknownOwner)
+        XCTAssertEqual(confirmed?.id, "UCnew")
     }
 
     /// The size is part of an avatar's address, and YouTube serves the size asked for.

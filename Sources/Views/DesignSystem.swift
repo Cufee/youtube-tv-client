@@ -813,7 +813,7 @@ extension EnvironmentValues {
 /// How a page pushed onto a tab's stack tells the shell it is showing, and how to pop it. The rail
 /// is outside the stack, so without this Back on the rail leaves the app even from a pushed page.
 struct PushedPageRegistrar {
-    let show: (UUID, DismissAction) -> Void
+    let show: (UUID, DismissAction, Bool) -> Void
     let hide: (UUID) -> Void
 }
 
@@ -844,11 +844,12 @@ private struct PushedPageReporter: ViewModifier {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.pushedPageRegistrar) private var registrar
     @State private var id = UUID()
+    let isSettings: Bool
 
     func body(content: Content) -> some View {
         content
             // A page covered by another disappears, and appears again when that one is popped.
-            .onAppear { registrar?.show(id, dismiss) }
+            .onAppear { registrar?.show(id, dismiss, isSettings) }
             .onDisappear { registrar?.hide(id) }
     }
 }
@@ -856,8 +857,8 @@ private struct PushedPageReporter: ViewModifier {
 extension View {
     /// For a page that is pushed onto a tab's stack, never a tab's own page: tells the shell it
     /// is showing.
-    func reportsPushedPage() -> some View {
-        modifier(PushedPageReporter())
+    func reportsPushedPage(isSettings: Bool = false) -> some View {
+        modifier(PushedPageReporter(isSettings: isSettings))
     }
 
     /// For what a page shows while it has no controls yet, such as a loading placeholder: it holds

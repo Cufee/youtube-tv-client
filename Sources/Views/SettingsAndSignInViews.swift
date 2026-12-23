@@ -55,7 +55,7 @@ private struct PushedSettingsPage: ViewModifier {
     func body(content: Content) -> some View {
         if isPushed {
             content
-                .reportsPushedPage()
+                .reportsPushedPage(isSettings: true)
                 .listReturnsFocus()
         } else {
             content

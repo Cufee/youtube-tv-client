@@ -14,22 +14,24 @@ enum YouTubeTVMapping {
     /// Sections set the order. Either source may have videos or owner links the other lacks.
     static func videos(_ cards: [YouTubeTVCard], page: YouTubeTVPage? = nil, owner: YouTubeChannel? = nil) -> [YouTubeVideo] {
         let listed = page?.videos ?? []
-        let byID = Dictionary(listed.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let grouped = Dictionary(grouping: cards, by: \.id)
+        let listingsByID = Dictionary(grouping: listed, by: \.id)
+        let cardsByID = Dictionary(grouping: cards, by: \.id)
         var seen = Set<String>()
         var videos: [YouTubeVideo] = []
         for id in listed.map(\.id) + cards.map(\.id) where !id.isEmpty && seen.insert(id).inserted {
-            let copies = grouped[id] ?? []
+            let copies = cardsByID[id] ?? []
+            let listings = listingsByID[id] ?? []
             guard !copies.contains(where: { $0.isPlayable == false }) else { continue }
-            let item = byID[id]
+            let item = listings.first { text($0.title) != nil } ?? listings.first
             let card = copies.first { text($0.title) != nil } ?? copies.first
             guard let title = text(card?.title, item?.title) else { continue }
             let linked = copies.first { text($0.channelID) != nil }
-            let listedID = text(item?.channelID)
-            let link = text(linked?.channelID, listedID)
+            let listedOwner = listings.first { text($0.channelID) != nil }
+            let link = text(linked?.channelID, listedOwner?.channelID)
             let channelID = link ?? owner?.id ?? ""
             let channel = owner?.id == channelID ? owner : nil
-            let byline = text(linked?.channelTitle, card?.channelTitle, listedID == nil || listedID == link ? item?.channelTitle : nil)
+            let byline = text(linked?.channelTitle, text(listedOwner?.channelID) == link ? listedOwner?.channelTitle : nil,
+                              text(card?.channelID) == nil ? card?.channelTitle : nil, text(item?.channelID) == nil ? item?.channelTitle : nil)
             let avatar = copies.first { $0.ownerAvatar != nil && text($0.channelID) == link }?.ownerAvatar
             // A byline can credit a different channel without linking it. An explicit ID wins.
             let usePageAvatar = link != nil || byline == nil
@@ -63,17 +65,24 @@ enum YouTubeTVMapping {
         return result
     }
 
+    static func owner(metadata: YouTubeTVVideoMetadata?, details: YouTubeTVVideoDetails? = nil) -> YouTubeChannel? {
+        guard let id = text(metadata?.channelID, details?.channel?.id) else { return nil }
+        let channel = details?.channel?.id == id ? details?.channel : nil
+        return YouTubeChannel(id: id, title: text(metadata?.channelTitle, channel?.title) ?? "",
+                              avatarURL: channel?.avatarURL?.absoluteString)
+    }
+
     /// Any of the player, next response or original card may be the only one with a given field.
     static func enriched(_ known: YouTubeVideo, metadata: YouTubeTVVideoMetadata?, details: YouTubeTVVideoDetails? = nil) -> YouTubeVideo {
-        let channelID = text(metadata?.channelID, details?.channel?.id, known.channelID) ?? ""
-        let channel = details?.channel?.id == channelID ? details?.channel : nil
+        let channel = owner(metadata: metadata, details: details)
+        let channelID = channel?.id ?? known.channelID
         let sameOwner = known.channelID.isEmpty || channelID == known.channelID
         let chapters = metadata?.chapters.map(chapter) ?? []
         var result = YouTubeVideo(
             id: known.id, title: text(metadata?.title, details?.title) ?? known.title,
             channelID: channelID,
             channelTitle: text(metadata?.channelTitle, channel?.title, sameOwner ? known.channelTitle : nil) ?? "",
-            channelAvatarURL: channel?.avatarURL?.absoluteString ?? (sameOwner ? known.channelAvatarURL : nil),
+            channelAvatarURL: channel?.avatarURL ?? (sameOwner ? known.channelAvatarURL : nil),
             descriptionText: text(metadata?.description) ?? known.descriptionText,
             thumbnailURL: metadata.flatMap { image($0.thumbnails) } ?? known.thumbnailURL,
             bannerURL: known.bannerURL,

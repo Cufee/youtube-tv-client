@@ -75,7 +75,7 @@ struct MainTabView: View {
     @FocusState private var pageFocus: String?
     @State private var focusModel = PageFocusModel()
     /// The pushed page now showing, if any, and how to pop it.
-    @State private var pushedPage: (id: UUID, dismiss: DismissAction)?
+    @State private var pushedPage: (id: UUID, dismiss: DismissAction, isSettings: Bool)?
     /// A Back-opened rail closes before the next Back can leave the bare root.
     @State private var railOpenedByBack = false
     @State private var openRailCameFromBack = false
@@ -143,7 +143,7 @@ struct MainTabView: View {
             .environment(\.channelResolver, { [appState] in await appState.channel(for: $0) })
             .environment(\.playbackResolver, appState.streamResolver)
             .environment(\.pushedPageRegistrar, PushedPageRegistrar(
-                show: { id, dismiss in pushedPage = (id, dismiss) },
+                show: { id, dismiss, isSettings in pushedPage = (id, dismiss, isSettings) },
                 hide: { id in if pushedPage?.id == id { pushedPage = nil } }
             ))
             // The page is one focus target from the rail; without it Right never left the rail
@@ -191,14 +191,20 @@ struct MainTabView: View {
             focusModel.reset()
             pushedPage = nil
         }
+        .onChange(of: appState.accountGeneration) { _, _ in
+            // Discard the last viewer's cards and playlists, but keep the sign-in page open.
+            guard pushedPage?.isSettings != true else { return }
+            resetTabNavigation()
+            #if os(tvOS)
+            if !isRailExpanded { yieldRailToPage() }
+            #endif
+        }
         .onChange(of: appState.homeRequests) { _, _ in
             // A link from outside plays over Home's root, so Back from its player lands there.
             if selectedTab != .home {
                 selectedTab = .home
             } else if pushedPage != nil {
-                focusModel.reset()
-                pushedPage = nil
-                reloadCount += 1
+                resetTabNavigation()
             }
         }
         .onChange(of: appState.activeVideo?.id) { old, new in
@@ -372,15 +378,19 @@ struct MainTabView: View {
     }
     #endif
 
+    private func resetTabNavigation() {
+        focusModel.reset()
+        pushedPage = nil
+        reloadCount += 1
+    }
+
     /// Selecting the section already showing starts it over: its pushed pages close, its root is
     /// rebuilt at the top, and its content reloads. Selecting it again while it reloads does
     /// nothing more.
     private func reloadSelectedTab() {
         let tab = selectedTab
         guard reloadingTab != tab else { return }
-        focusModel.reset()
-        pushedPage = nil
-        reloadCount += 1
+        resetTabNavigation()
         reloadingTab = tab
         Task { @MainActor in
             switch tab {

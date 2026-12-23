@@ -936,6 +936,30 @@ final class YouTubeTVTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(channelPage.videos).isEmpty, "Live YouTube channel page must return videos")
     }
 
+    @MainActor func testDetailsKeepTheCurrentVideoInTheFilteredQueue() throws {
+        let name = "YouTubeTVTests.DetailQueue.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        defaults.set(false, forKey: "sponsorblock_enabled")
+        let app = AppState(defaults: defaults, streamResolver: BlockedStreamResolver(error: CancellationError()))
+        app.setHideShorts(true)
+        app.setHideLiveContent(true)
+        let current = YouTubeVideo(id: "current", title: "Selected", channelTitle: "", descriptionText: "New details #shorts")
+        let queue = [current,
+                     YouTubeVideo(id: "short", title: "Short", channelTitle: "", isShort: true),
+                     YouTubeVideo(id: "live", title: "Live", channelTitle: "", isLive: true),
+                     YouTubeVideo(id: "next", title: "Next", channelTitle: "")]
+        app.startPlayback(video: current, queue: queue)
+        XCTAssertEqual(app.activeQueue.map(\.id), [current.id, "next"])
+        let next = PlayerUXLogic.upNextVideo(phase: .ended(.verifiedAudioVideoEnd), currentVideoID: current.id,
+                                            queue: app.activeQueue, isSeekingOrRecovering: false)
+        XCTAssertEqual(next?.id, "next")
+        app.playNextInQueue()
+        XCTAssertEqual(app.activeVideo?.id, "next")
+        XCTAssertEqual(app.activeQueue.map(\.id), ["next"])
+        app.exitPlayback()
+    }
+
     @MainActor func testPlaybackChallengeDoesNotTellASignedInViewerToSignInAgain() async throws {
         let client = FixtureYouTubeTVClient(baseURL: fixtureBaseURL)
         let challengeError = YouTubeTVStreamResolver.resolverError(YouTubeTVError.playbackVerificationRequired)

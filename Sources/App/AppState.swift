@@ -306,7 +306,7 @@ public final class AppState {
     /// Counts the accounts in use: each sign-in, switch and sign-out starts the next. What was
     /// asked of YouTube under one is not shown or resumed from under another, also when the same
     /// account signs in again.
-    private var accountGeneration = 0
+    private(set) var accountGeneration = 0
     @ObservationIgnored private var watchHistorySink: YouTubeWatchHistorySink?
 
     /// A page asked of YouTube: under which account, and when.
@@ -748,13 +748,13 @@ public final class AppState {
         YouTubeBrowseCategory.allCases.filter { !(hideLiveContent && $0 == .live) }
     }
 
+    private func isVisible(_ video: YouTubeVideo) -> Bool {
+        !(hideShorts && video.matchesShortFilter || hideLiveContent && video.isLive)
+    }
+
     public func filterVideos(_ videos: [YouTubeVideo]) -> [YouTubeVideo] {
         guard hideShorts || hideLiveContent else { return videos }
-        return videos.filter { video in
-            if hideShorts && video.matchesShortFilter { return false }
-            if hideLiveContent && video.isLive { return false }
-            return true
-        }
+        return videos.filter { isVisible($0) }
     }
 
     public func filterShelf(_ state: ShelfLoadState<YouTubeVideo>) -> ShelfLoadState<YouTubeVideo> {
@@ -1521,7 +1521,7 @@ public final class AppState {
             notePlaces(in: details.related.videos, from: asked)
             return YouTubeTVMapping.videos(details.relatedCards, page: details.related).filter { $0.id != video.id }
         }
-        if let channel = enriched.channel { resolvedChannels[video.id] = channel }
+        if let owner = YouTubeTVMapping.owner(metadata: record, details: details) { resolvedChannels[video.id] = owner }
         return VideoContext(video: enriched, rating: details?.rating, relatedVideos: related)
     }
 
@@ -1562,7 +1562,7 @@ public final class AppState {
         let lookup = Task { () -> YouTubeChannel? in
             let metadata = try? await client.videoMetadata(id: video.id, parts: [.player])
             if Task.isCancelled { return nil }
-            if let channel = YouTubeTVMapping.enriched(video, metadata: metadata).channel { return channel }
+            if let channel = YouTubeTVMapping.owner(metadata: metadata) { return channel }
             if let owner = try? await client.video(id: video.id).channel, !owner.id.isEmpty, !Task.isCancelled {
                 return YouTubeTVMapping.channel(owner)
             }
@@ -1641,7 +1641,8 @@ public final class AppState {
         refreshDisplayOutput()
         playbackOptions = nil
         activeVideo = video
-        activeQueue = filterVideos(queue)
+        // Details can reveal a Short after selection. Next still needs the current position.
+        activeQueue = queue.filter { $0.id == video.id || isVisible($0) }
         activeStream = nil
         chosenQualityLabel = nil
         activeSponsorSegments = []

@@ -580,6 +580,7 @@ FIXED_ROUTES = {
     "/youtube/v3/channels", "/youtube/v3/subscriptions", "/youtube/v3/playlists", "/youtube/v3/playlistItems",
     "/youtube/v3/videos", "/youtube/v3/videos/getRating", "/youtube/v3/videos/rate", "/youtube/v3/search",
     "/youtubei/v1/browse", "/youtubei/v1/search", "/youtubei/v1/next", "/youtubei/v1/player",
+    "/youtubei/v1/visitor_id", "/watch",
 }
 ROUTE_PREFIXES = ("/v1/resolve/", "/api/skipSegments/", "/api/lounge/", "/media/hls/", "/media/",
                   "/art/", "/avatar/", "/ytimg/", "/replay/img/", "/captions/", "/sb/", "/debug/")
@@ -1242,6 +1243,16 @@ def make_handler(state: FixtureState):
             if parsed.path == "/healthz":
                 # ScrollPerfUITests skips unless Home has a long feed to scroll.
                 self._json(200, {"status": "ok", "catalog": state.catalog, "replay": state.replay is not None})
+                return
+
+            if parsed.path == "/watch" and qs.get("v") == ["short_clip1"]:
+                self._send_bytes(br"""<head><link rel="canonical" href="https://www.youtube.com/shorts/short_clip1">
+                <script type="application/ld+json">{"@context":"https://schema.org","@graph":[
+                  {"@type":"VideoObject","url":"https://www.youtube.com/watch?v=other_clip1","uploadDate":"2020-05-07T09:00:00Z"},
+                  {"@type":"VideoObject","url":"https://www.youtube.com/watch?v=short_clip1","uploadDate":"2026-11-23T09:00:00Z"}
+                ]}</script></head><script>var ytInitialPlayerResponse = {"videoDetails":{
+                  "videoId":"short_clip1","lengthSeconds":"120","shortDescription":"0:00 Opening\n0:20 Bridge\n1:15 Finale"
+                }};</script>""", "text/html; charset=utf-8")
                 return
 
             if parsed.path == "/debug/network":
@@ -2008,6 +2019,10 @@ def make_handler(state: FixtureState):
                         if peer.screen_id == sender.screen_id and peer.role == target_role and not peer.closed and not _merged(peer, sender):
                             peer.push(cmd, payload)
                 self._json(200, {"ok": True})
+                return
+
+            if parsed.path == "/youtubei/v1/visitor_id":
+                self._json(200, {"responseContext": {"visitorData": "fixture-visitor"}})
                 return
 
             if parsed.path == "/youtubei/v1/player":

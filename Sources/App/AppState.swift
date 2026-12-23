@@ -1511,7 +1511,7 @@ public final class AppState {
         guard !isChangingAccount else { throw CancellationError() }
         let asked = pageRequest()
         let client = youTubeTV
-        async let metadata = try? client.videoMetadata(id: video.id, parts: [.details, .chapters])
+        async let metadata = try? client.videoMetadata(id: video.id)
         async let next = try? client.video(id: video.id)
         let (record, details) = await (metadata, next)
         try Task.checkCancellation()

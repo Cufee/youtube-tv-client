@@ -40,7 +40,7 @@ final class YouTubeTVTests: XCTestCase {
         return http.statusCode == 200
     }
 
-    private func resetFixture() async {
+    nonisolated(nonsending) private func resetFixture() async {
         var req = URLRequest(url: fixtureBaseURL.appendingPathComponent("debug/reset"))
         req.httpMethod = "POST"
         _ = try? await URLSession.shared.data(for: req)
@@ -900,6 +900,34 @@ final class YouTubeTVTests: XCTestCase {
             XCTAssertEqual(appState.continueWatching.count, 1, "Signed-out guest Continue Watching must persist across shelf refresh")
             XCTAssertGreaterThanOrEqual(appState.featuredChannels.count, 3)
         }
+    }
+
+    @MainActor func testDetailsRecoverShortAndChaptersFromTheMatchingWatchPage() async throws {
+        guard await isFixtureReachable() else { throw XCTSkip("Fixture server not running") }
+        let name = "YouTubeTVTests.WatchPage.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let client = YouTubeTV.client(.init(
+            keychainServiceName: name, authBaseURL: fixtureBaseURL.appendingPathComponent("oauth"),
+            apiBaseURL: fixtureBaseURL.appendingPathComponent("youtubei/v1")
+        ))
+        let app = AppState(defaults: defaults, youTubeTV: client)
+        let card = YouTubeVideo(id: "short_clip1", title: "Excerpt", channelTitle: "Studio")
+        await resetFixture()
+        await injectFault(path: "/youtubei/v1/player", status: 200, body: [
+            "playabilityStatus": ["status": "OK"], "videoDetails": ["videoId": card.id, "title": "Session excerpt"]
+        ])
+        await injectFault(path: "/youtubei/v1/next", status: 503)
+        let context = try await app.videoContext(for: card)
+        await resetFixture()
+
+        XCTAssertEqual(context.video.title, "Session excerpt")
+        XCTAssertEqual(context.video.channelTitle, "Studio")
+        XCTAssertTrue(context.video.isShort)
+        XCTAssertEqual(context.video.publishedLabel, "2026-11-23T09:00:00Z")
+        XCTAssertEqual(context.video.chapters.map(\.startSeconds), [0, 20, 75])
+        XCTAssertEqual(context.video.chapters.last?.endSeconds, 120)
+        XCTAssertNil(context.relatedVideos)
     }
 
     /// Opt-in live verification against real `https://www.youtube.com/youtubei/v1/{browse,search,next}`

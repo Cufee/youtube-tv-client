@@ -659,11 +659,12 @@ public struct ResolvedStream: Equatable, Codable, Sendable {
     }
 
     /// A renewed delivery can change URLs or switch from an HLS master to separate files.
-    func selectingQuality(_ label: String) -> Self? {
+    func selectingQuality(_ label: String, replacingUnavailable: Bool) -> Self? {
         guard !primaryFormat.isHLS else { return nil }
         let files = [primaryFormat] + alternateFormats
-        guard let match = PlaybackFormat.menuChoices(files, alternateBackend: needsAlternateBackend, hdrCapable: true)
-            .first(where: { $0.qualityID == label }) else { return nil }
+        let choices = PlaybackFormat.menuChoices(files, alternateBackend: needsAlternateBackend, hdrCapable: true)
+        let selected = replacingUnavailable ? PlaybackQualityOption.retainedLabel(label, in: choices.compactMap(\.qualityID)) : label
+        guard let match = choices.first(where: { $0.qualityID == selected }) else { return nil }
         return selecting(match, from: files)
     }
 

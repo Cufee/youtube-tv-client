@@ -265,6 +265,15 @@ public struct PlaybackQualityOption: Identifiable, Equatable, Sendable {
     public let maxPeakBitRate: Double
     public var id: String { label }
 
+    /// For a replacement delivery only. Keep the exact choice, then the same resolution
+    /// at another frame rate, then the next lower available step. Labels are best first.
+    static func retainedLabel(_ requested: String, in labels: [String]) -> String? {
+        if labels.contains(requested) { return requested }
+        func lines(_ label: String) -> Int { Int(label.prefix(while: \.isNumber)) ?? 0 }
+        let target = lines(requested)
+        return labels.first { lines($0) == target } ?? labels.first { lines($0) < target } ?? labels.last
+    }
+
     /// One option per label, best first. Variants without a picture, such as audio-only ones, are
     /// left out, and so are those without a named codec unless the hardware decodes VP9: YouTube's
     /// 1440p and 2160p are VP9 only, and AVFoundation names no codec for them.
@@ -400,6 +409,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     private var retriedQuality = false
     private var canRenewQuality = false
     private weak var recoveringItem: AVPlayerItem?
+    var needsQualityReplacement: Bool { awaitingFixedItem || recoveringItem != nil }
     var onQualityRefresh: ((String?) async -> Bool)?
     var recheckQualityPause: (() -> Bool)?
     private var preferredAudio: AVMediaSelectionOption?
@@ -1107,21 +1117,21 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         }
         // Keep the playing item until the new master is available. A newer choice, Stop or
         // another video cancels this task before it can replace the item.
-        qualityTask = Task { [weak self, playbackUserAgent, qualityMenu] in
+        qualityTask = Task { [weak self, playbackUserAgent, qualityMenu, awaitingFixedItem] in
             do {
                 let menu: QualityMenu
                 if let qualityMenu { menu = qualityMenu }
                 else { menu = try await QualityMenu(asset: source) }
                 try Task.checkCancellation()
-                guard let urls = menu.urls[label] else { throw YouTubeTVError.streamsUnavailable }
-                let handle = try await YouTubeTVPlayableAsset.selectingHLSVariants(
-                    urls, in: source, userAgent: playbackUserAgent
+                let selection = try await menu.select(
+                    label, in: source, userAgent: playbackUserAgent, replacingUnavailable: awaitingFixedItem
                 )
                 guard !Task.isCancelled, let self, qualitySource === source else { return }
                 qualityTask = nil
                 self.qualityMenu = menu
                 snapshot.qualityOptions = menu.options
-                replaceQualityItem(asset: handle.makeAVAsset(), handle: handle)
+                snapshot.selectedQualityLabel = selection.label
+                replaceQualityItem(asset: selection.handle?.makeAVAsset() ?? source, handle: selection.handle)
             } catch {
                 guard !Task.isCancelled, let self, qualitySource === source else { return }
                 qualityTask = nil
@@ -1247,6 +1257,17 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
             self.urls = urls
             options = PlaybackQualityOption.options(from: variants, hardwareDecodesVP9: unnamedCodecAllowed)
         }
+
+        func select(_ requested: String?, in asset: AVURLAsset, userAgent: String?, replacingUnavailable: Bool) async throws
+            -> (label: String?, handle: YouTubeTVPlayableAsset?) {
+            guard let requested else { return (nil, nil) }
+            // Only a successfully inspected new master can prove a choice disappeared.
+            // If there is no ladder at all, let AVPlayer play the sole media playlist.
+            let label = replacingUnavailable ? PlaybackQualityOption.retainedLabel(requested, in: options.map(\.label)) : requested
+            guard let label else { return (nil, nil) }
+            guard let urls = urls[label] else { throw YouTubeTVError.streamsUnavailable }
+            return (label, try await YouTubeTVPlayableAsset.selectingHLSVariants(urls, in: asset, userAgent: userAgent))
+        }
     }
 
     /// Build the selected master before retiring the previous delivery. This also prevents a
@@ -1255,20 +1276,16 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         guard let asset = stream.playbackAsset, let menu = try? await QualityMenu(asset: asset),
               !Task.isCancelled, stillCurrent() else { return false }
         let agent = stream.primaryFormat.headers.first { $0.key.caseInsensitiveCompare("User-Agent") == .orderedSame }?.value
-        var handle: YouTubeTVPlayableAsset?
-        if let label {
-            guard let urls = menu.urls[label],
-                  let selected = try? await YouTubeTVPlayableAsset.selectingHLSVariants(urls, in: asset, userAgent: agent)
-            else { return false }
-            handle = selected
-        }
+        guard let selection = try? await menu.select(label, in: asset, userAgent: agent, replacingUnavailable: needsQualityReplacement)
+        else { return false }
         guard !Task.isCancelled, stillCurrent(), playingIntent != nil, label == snapshot.selectedQualityLabel else { return false }
         qualitySource = asset
         qualityMenu = menu
         playbackUserAgent = agent
         audioFallbackLanguages = stream.audioFallbackLanguages
         snapshot.qualityOptions = menu.options
-        replaceQualityItem(asset: handle?.makeAVAsset() ?? asset, handle: handle)
+        snapshot.selectedQualityLabel = selection.label
+        replaceQualityItem(asset: selection.handle?.makeAVAsset() ?? asset, handle: selection.handle)
         return true
     }
 

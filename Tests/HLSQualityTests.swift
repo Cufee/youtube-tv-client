@@ -384,6 +384,45 @@ final class HLSQualityTests: XCTestCase {
         try await checkFixedRetry(failFirstRefresh: true)
     }
 
+    func testChangedLadderPrefersExactChoiceThenSameResolutionThenNextLowerStep() {
+        let labels = ["2160p", "1080p60", "1080p", "720p", "480p"]
+        XCTAssertEqual(PlaybackQualityOption.retainedLabel("1080p", in: labels), "1080p")
+        XCTAssertEqual(PlaybackQualityOption.retainedLabel("720p60", in: labels), "720p")
+        XCTAssertEqual(PlaybackQualityOption.retainedLabel("1440p", in: labels), "1080p60")
+        XCTAssertEqual(PlaybackQualityOption.retainedLabel("360p", in: labels), "480p")
+        XCTAssertNil(PlaybackQualityOption.retainedLabel("720p", in: []))
+    }
+
+    func testNewMasterWithoutTheOldQualityPlaysItsAvailablePicture() async throws {
+        try await requireFixture()
+        let original = base.appendingPathComponent("media/hls/quality.m3u8")
+        let renewed = base.appendingPathComponent("media/hls/master.m3u8")
+        let resolver = RenewingResolver(stream(original), stream(renewed))
+        let (app, engine, player) = try makeApp(resolver)
+        defer { app.exitPlayback() }
+        app.startPlayback(video: video, explicitStartPosition: 5)
+        try await waitFor("two original qualities") { engine.snapshot.qualityOptions.count == 2 && player.currentTime().seconds >= 5 }
+        engine.selectQuality(label: "1080p", shouldStartPaused: app.recheckPauseRequested)
+        try await waitFor("initial fixed 1080p") {
+            (player.currentItem?.asset as? AVURLAsset)?.url.scheme == "yttv-variants" &&
+                engine.snapshot.videoHeight == 1080 && player.timeControlStatus == .playing
+        }
+        let before = player.currentTime().seconds
+        app.retryPlayback(explicitStartPosition: before)
+        try await waitFor("available quality in new delivery") {
+            if case .failed = engine.snapshot.phase { return true }
+            return app.activeStream?.primaryFormat.url == renewed && player.timeControlStatus == .playing &&
+                player.currentTime().seconds > before + 0.25
+        }
+        XCTAssertNil(app.playerError)
+        XCTAssertEqual(engine.snapshot.phase, .playing)
+        XCTAssertEqual(engine.snapshot.selectedQualityLabel, "720p")
+        XCTAssertEqual(engine.snapshot.playingQualityLabel, "720p")
+        XCTAssertEqual(engine.snapshot.videoHeight, 720)
+        let renewals = await resolver.renewals
+        XCTAssertEqual(renewals, 1, "A successfully read replacement master should not cause another resolution")
+    }
+
     private func checkFixedRetry(failFirstRefresh: Bool) async throws {
         try await requireFixture()
         let original = base.appendingPathComponent("media/hls/quality.m3u8")
@@ -410,7 +449,8 @@ final class HLSQualityTests: XCTestCase {
             try await waitFor("first resolver timed out") { app.playerError != nil && !app.isResolvingPlayback }
             XCTAssertEqual(app.playerSnapshot.selectedQualityLabel, "720p")
         }
-        app.retryPlayback(explicitStartPosition: position)
+        // The UI passes nil when the previous failure preceded player installation.
+        app.retryPlayback(explicitStartPosition: failFirstRefresh ? nil : position)
         try await waitFor("paused 720p retry") {
             app.activeStream?.primaryFormat.url == renewed && engine.snapshot.videoHeight == 720 &&
                 player.currentItem?.status == .readyToPlay && abs(player.currentTime().seconds - position) < 0.25

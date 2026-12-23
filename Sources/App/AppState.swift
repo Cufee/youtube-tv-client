@@ -824,7 +824,8 @@ public final class AppState {
             native.nextQualityLabel = stream.primaryFormat.isHLS ? fixed : nil
         }
         let choices = qualityChoices
-        let twin = choices.first { $0.qualityID == fixed }
+        let retained = fixed.flatMap { PlaybackQualityOption.retainedLabel($0, in: choices.compactMap(\.qualityID)) }
+        let twin = choices.first { $0.qualityID == retained }
         chosenQualityLabel = choices.count > 1 ? twin?.qualityID : nil
         reload(twin ?? stream.primaryFormat, video: video, previous: snapshot, asset: stream.playbackAsset)
         if oldEngine !== playbackEngine { playbackEngine.setRate(snapshot.rate) }
@@ -1991,6 +1992,7 @@ public final class AppState {
         // Until a new item publishes its own snapshot, another Retry must retain the
         // viewer's choice even if this attempt never gets a response.
         playerSnapshot.selectedQualityLabel = retryQuality
+        if retryQuality != nil { playerSnapshot.positionSeconds = explicitStartPosition ?? 0 }
         if let retryAudio {
             playerSnapshot.audioTracks = [retryAudio]
             playerSnapshot.selectedAudioTrackID = retryAudio.id
@@ -2118,9 +2120,9 @@ public final class AppState {
                     streamDuration: resolved.durationSeconds
                 )
                 var streamToPlay = try options.stream(allowHDR: allowHDR)
-                if let retryQuality, let selected = streamToPlay.selectingQuality(retryQuality) {
+                if let retryQuality, let selected = streamToPlay.selectingQuality(retryQuality, replacingUnavailable: true) {
                     streamToPlay = selected
-                    chosenQualityLabel = retryQuality
+                    chosenQualityLabel = selected.primaryFormat.qualityID
                 }
                 playbackOptions = options
                 activeStream = streamToPlay
@@ -2288,14 +2290,15 @@ public final class AppState {
         } else {
             // A fresh response can provide individual files in place of the expired master.
             if let label {
-                guard let selected = stream.selectingQuality(label) else { return false }
+                guard let selected = stream.selectingQuality(label, replacingUnavailable: native.needsQualityReplacement)
+                else { return false }
                 stream = selected
             }
             let previous = playerSnapshot
             let language = previous.audioTracks.first { $0.id == previous.selectedAudioTrackID }?.languageCode
             playbackOptions = options
             activeStream = stream
-            chosenQualityLabel = label
+            chosenQualityLabel = label == nil ? nil : stream.primaryFormat.qualityID
             selectPlaybackBackend(for: stream)
             if let mpv = playbackEngine as? MPVPlaybackEngine {
                 mpv.setSeparateAudio(stream.separateAudio, preferredLanguage: language, primedFiles: stream.selectedPrimedFiles)
@@ -2450,7 +2453,8 @@ public final class AppState {
 
     private func retryPlayback(explicitStartPosition: Double?, retry: PlaybackRetry) {
         guard !isChangingAccount, let video = activeVideo else { return }
-        startPlayback(video: video, queue: .current, explicitStartPosition: explicitStartPosition, retry: retry)
+        let fixedPosition = (chosenQualityLabel ?? playerSnapshot.selectedQualityLabel) == nil ? nil : playerSnapshot.positionSeconds
+        startPlayback(video: video, queue: .current, explicitStartPosition: explicitStartPosition ?? fixedPosition, retry: retry)
         debugLog.record(.playback, .retry, attempt: playbackAttempt)
     }
 

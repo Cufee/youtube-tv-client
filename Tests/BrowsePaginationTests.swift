@@ -533,14 +533,26 @@ final class BrowsePaginationTests: XCTestCase {
         let client = stubbedClient()
         let state = stubbedApp()
         let catalog = state.searchCatalog
+        let current = YouTubeVideo(id: "current", title: "Current", channelTitle: "")
+        let hidden = YouTubeVideo(id: "offer", title: "Offer", channelTitle: "")
+        let late = YouTubeVideo(id: "upload", title: "Upload", channelTitle: "")
+        state.activeVideo = current
+        state.activeQueue = [current, hidden, late]
         catalog.query = "show"
         catalog.search(using: client, visible: state.filterVideos)
         for _ in 0..<50 where catalog.continuationToken != "page3" {
             try await Task.sleep(for: .milliseconds(30))
         }
         XCTAssertEqual(state.filterShelf(catalog.results).items.map(\.id), ["upload"])
+        XCTAssertEqual(state.activeQueue.map(\.id), ["current", "upload"])
         await catalog.loadMore(using: client, visible: state.filterVideos)
         XCTAssertEqual(state.filterShelf(catalog.results).items.map(\.id), ["next"])
+        XCTAssertEqual(state.activeQueue.map(\.id), ["current"])
+        XCTAssertTrue(state.filterVideos([hidden, late]).isEmpty)
+        state.handleLoungeCommand(.addVideo(videoID: "upload"))
+        XCTAssertEqual(state.activeQueue.map(\.id), ["current"])
+        state.startPlayback(video: late)
+        XCTAssertEqual(state.activeVideo?.id, "current", "An open Details page cannot start a newly restricted item")
         XCTAssertNil(catalog.continuationToken)
     }
 

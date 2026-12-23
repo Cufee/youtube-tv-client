@@ -99,6 +99,7 @@ public final class SearchCatalog {
     /// What the system's keyboard offers under the field for the query so far.
     public var suggestions: [String] = []
     private var searchTask: Task<Void, Never>?
+    @ObservationIgnored var receivedVideos: (([YouTubeVideo]) -> Void)?
     /// Bumped by each search, so a next page asked for under an earlier query is dropped.
     private var generation = 0
     private var suggestionTask: Task<Void, Never>?
@@ -147,6 +148,7 @@ public final class SearchCatalog {
             do {
                 let res = try await browseClient.search(query: q)
                 guard !Task.isCancelled else { return }
+                receivedVideos?(res.videos)
                 channels = res.channels
                 continuationToken = res.continuationToken
                 if res.videos.isEmpty && res.channels.isEmpty {
@@ -185,6 +187,7 @@ public final class SearchCatalog {
             do {
                 let page = try await browseClient.fetchContinuation(endpoint: "search", token: token)
                 guard generation == started else { return }
+                receivedVideos?(page.videos)
                 continuationToken = page.continuationToken == token ? nil : page.continuationToken
                 var existing = results.items
                 let added = existing.appendUniqueVideos(page.videos)
@@ -502,6 +505,7 @@ public final class AppState {
             self.sponsorBlockCategories = SponsorBlockCategory.defaultEnabled
         }
 
+        searchCatalog.receivedVideos = { [weak self] in self?.rememberAccess(in: $0) }
         configurePlaybackCallbacks()
     }
 
@@ -844,10 +848,19 @@ public final class AppState {
     /// Keep restrictions shared by overlapping listings. A public listing never establishes
     /// whether the signed-in viewer can watch.
     private func rememberAccess(in videos: [YouTubeVideo]) {
+        var changed = false
         for video in videos {
-            guard let access = video.access, listingAccess[video.id] != .offer else { continue }
+            guard let access = video.access, listingAccess[video.id] != .offer,
+                  listingAccess[video.id] != access else { continue }
             listingAccess[video.id] = access
+            changed = true
         }
+        if changed { recheckAvailability() }
+    }
+
+    private func recheckAvailability() {
+        if let id = preparation?.videoID, !isAvailable(id) { discardPlaybackPreparation() }
+        removeUnavailableFromQueue()
     }
 
     public func filterVideos(_ videos: [YouTubeVideo]) -> [YouTubeVideo] {
@@ -1631,6 +1644,7 @@ public final class AppState {
         }
         let items = try await publicBrowseClient.fetchPublicPlaylist(playlistID: id)
         guard asked.accountGeneration == accountGeneration else { throw CancellationError() }
+        rememberAccess(in: items)
         return items
     }
 
@@ -1652,7 +1666,9 @@ public final class AppState {
         let enriched = YouTubeTVMapping.enriched(video, metadata: record, details: details)
         let related = details.map { details in
             notePlaces(in: details.related.videos, from: asked)
-            return YouTubeTVMapping.videos(details.relatedCards, page: details.related).filter { $0.id != video.id }
+            let videos = YouTubeTVMapping.videos(details.relatedCards, page: details.related)
+            rememberAccess(in: videos)
+            return videos.filter { $0.id != video.id }
         }
         if let owner = YouTubeTVMapping.owner(metadata: record, details: details) { resolvedChannels[video.id] = owner }
         return VideoContext(video: enriched, rating: details?.rating, relatedVideos: related)
@@ -1825,16 +1841,16 @@ public final class AppState {
 
     // Paging can reveal a restriction after Details opens. Preserve the current video.
     // A phone request can override Hide Movies, but cannot grant membership.
-    private func removeUnavailableFromQueue() {
+    private func removeUnavailableFromQueue(prepareReplacement: Bool = true) {
         guard !activeQueue.isEmpty else { return }
         let movies = isRecommendationQueue && hideMovies ? homeRecommendations.items.first?.movieIDs ?? [] : []
-        let previous = activeQueue.count
-        activeQueue = activeQueue.filter { video in
+        let remaining = activeQueue.filter { video in
             video.id == activeVideo?.id || (isAvailable(video.id, access: video.access)
                 && (!movies.contains(video.id) || phoneQueueIDs.contains(video.id)))
         }
-        guard previous != activeQueue.count else { return }
-        if playbackStage == .playback { prepareNextInQueue() }
+        guard remaining.count != activeQueue.count else { return }
+        activeQueue = remaining
+        if prepareReplacement, playbackStage == .playback { prepareNextInQueue() }
     }
 
     public func startPlayback(video: YouTubeVideo, queue: [YouTubeVideo] = [], explicitStartPosition: Double? = nil) {
@@ -1843,7 +1859,7 @@ public final class AppState {
 
     func startPlayback(video: YouTubeVideo, queue: PlaybackQueue, explicitStartPosition: Double? = nil,
                        retrying: Bool = false) {
-        guard !isChangingAccount else { return }
+        guard !isChangingAccount, isAvailable(video.id, access: video.access) else { return }
         playStartedAt = CACurrentMediaTime()
         ProfileTrace.event("play")
         startupRecovery = nil
@@ -2247,6 +2263,7 @@ public final class AppState {
     }
 
     public func playNextInQueue() {
+        removeUnavailableFromQueue(prepareReplacement: false)
         guard let current = activeVideo,
               let idx = activeQueue.firstIndex(where: { $0.id == current.id }),
               idx + 1 < activeQueue.count else { return }
@@ -2544,14 +2561,17 @@ public final class AppState {
     private func notePlaces(in videos: [YouTubeTVVideo], from request: PageRequest,
                             signedInPage: Bool = false, progress: [YouTubeTVVideo]? = nil) {
         guard let accountID = activeAccount?.id, request.accountGeneration == accountGeneration else { return }
+        var recheck = false
         for video in videos {
             guard let access = video.access, listingAccess[video.id] != .offer else { continue }
             listingAccess[video.id] = access
+            recheck = true
             // Catalog endpoints that can fall back to a public response carry no proof of access.
             if signedInPage, access == .membersOnly, let allowed = video.isPlayable {
                 memberAccess.record(allowed, videoID: video.id, accountID: accountID)
             }
         }
+        if recheck { recheckAvailability() }
         guard accountPlaces.note(progress ?? videos, requestedAt: request.at) else { return }
         showPlaces()
         if let accountID = activeAccount?.id {
@@ -2611,6 +2631,7 @@ public final class AppState {
         // A card can show a video this run has not loaded. One the viewer has started is among
         // the saved places.
         if lookupKnownVideo(id: id) == nil { await refreshContinueWatchingOnly() }
+        guard !isChangingAccount, isAvailable(id) else { return }
         if let known = lookupKnownVideo(id: id) {
             startPlayback(video: known, explicitStartPosition: link.startSeconds)
             linkedVideoID = id

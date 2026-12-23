@@ -570,6 +570,8 @@ final class YouTubeTVTests: XCTestCase {
         XCTAssertEqual(state.recommendedVideos.map(\.id), ["current", "allowed", "movie", "ordinary"])
         XCTAssertEqual(state.activeQueue.map(\.id), ["current", "allowed", "movie"])
         XCTAssertEqual(state.filterVideos(visible).map(\.id), ["current", "allowed", "movie"])
+        state.startPlayback(video: try XCTUnwrap(visible.first { $0.id == "late" }))
+        XCTAssertEqual(state.activeVideo?.id, "current")
         state.exitPlayback()
         state.setHideMovies(true)
         XCTAssertEqual(state.recommendedVideos.map(\.id), ["current", "allowed", "ordinary"])

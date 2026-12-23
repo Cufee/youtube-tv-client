@@ -2179,6 +2179,7 @@ public final class AppState {
 
     private func noteDisplayedFrame() {
         playbackStage = .playback
+        ProfileTrace.event("displayedFrame")
         debugLog.record(.playback, .firstFrame, attempt: playbackAttempt)
     }
 

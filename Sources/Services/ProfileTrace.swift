@@ -20,7 +20,7 @@ final class ProfileTrace: NSObject, @unchecked Sendable {
         case "req": keys = ["id", "status", "bytes", "cache", "reused", "start", "end", "sent", "first", "error"]
         case "art", "decode", "resolved", "firstFrame": keys = ["ms"]
         case "shelf": keys = ["ms", "count", "failed"]
-        case "play", "playError", "seek", "seekDone": keys = []
+        case "play", "displayedFrame", "playError", "seek", "seekDone": keys = []
         case "phase":
             let phase = fields()["phase"] as? String ?? ""
             let labels = ["idle", "loading", "playing", "paused", "buffering", "ended", "failed"]

@@ -686,7 +686,7 @@ public final class AppState {
     public func setHideShorts(_ hide: Bool) {
         hideShorts = hide
         defaults.set(hide, forKey: "filter_hide_shorts")
-        if hide { refillEmptyRecommendations() }
+        recommendationFiltersChanged()
     }
 
     public func setHideLiveContent(_ hide: Bool) {
@@ -695,17 +695,18 @@ public final class AppState {
         if hide, selectedHomeCategory == .live {
             selectedHomeCategory = nil
         }
-        if hide { refillEmptyRecommendations() }
+        recommendationFiltersChanged()
     }
 
     func setHideMovies(_ hide: Bool) {
         hideMovies = hide
         defaults.set(hide, forKey: "filter_hide_movies")
-        if hide { refillEmptyRecommendations() }
+        recommendationFiltersChanged()
     }
 
-    private func refillEmptyRecommendations() {
+    private func recommendationFiltersChanged() {
         guard hasMoreRecommendations else { return }
+        if recommendationPageStop == .noNewVideos { recommendationPageStop = nil }
         let generation = loadGeneration
         Task {
             guard generation == loadGeneration, recommendedVideos.isEmpty else { return }
@@ -798,10 +799,14 @@ public final class AppState {
 
     /// The recommendation feed as one deduplicated grid, respecting the viewer's filters.
     public var recommendedVideos: [YouTubeVideo] {
+        recommendations(hidingMovies: hideMovies)
+    }
+
+    private func recommendations(hidingMovies: Bool) -> [YouTubeVideo] {
         guard let page = homeRecommendations.items.first?.page else { return [] }
         let videos = page.videos
         // Another copy of the same video in a different shelf can carry the only movie signal.
-        var excluded = hideMovies ? Set(videos.lazy.filter(\.isMovie).map(\.id)) : []
+        var excluded = hidingMovies ? Set(videos.lazy.filter(\.isMovie).map(\.id)) : []
         return filterVideos(videos.map(YouTubeTVMapping.video)).filter { excluded.insert($0.id).inserted }
     }
 
@@ -854,8 +859,7 @@ public final class AppState {
         do {
             try await youTubeTV.selectAccount(target)
         } catch {
-            endAccountChange()
-            await refreshWatchHistory()
+            await recoverFailedAccountChange()
             return
         }
         clearAccountState()
@@ -871,8 +875,7 @@ public final class AppState {
         do {
             try await youTubeTV.signOut(account)
         } catch {
-            endAccountChange()
-            await refreshWatchHistory()
+            await recoverFailedAccountChange()
             return false
         }
         clearAccountState()
@@ -881,6 +884,16 @@ public final class AppState {
         endAccountChange()
         await refreshAllShelves()
         return true
+    }
+
+    private func recoverFailedAccountChange() async {
+        endAccountChange()
+        if homeRecommendations.isPending {
+            await refreshAllShelves()
+        } else {
+            await refreshWatchHistory()
+            if hasMoreRecommendations && recommendedVideos.isEmpty { await loadMoreRecommendations() }
+        }
     }
 
     /// From here until `endAccountChange` the library may already answer for the next account
@@ -1264,9 +1277,9 @@ public final class AppState {
         guard !isChangingAccount, !isLoadingMoreRecommendations, viewerRetry || !recommendationPagingStopped else { return }
         guard var feed = homeRecommendations.items.first, feed.continuation != nil else { return }
         let gen = loadGeneration
-        let shown = Set(recommendedVideos.map(\.id))
         let isRetry = recommendationPageFailures > 0
         debugLog.record(.recommendationPage, isRetry ? .retry : .started)
+        if recommendationPageStop == .noNewVideos { recommendationPageStop = nil }
         isLoadingMoreRecommendations = true
         defer { if gen == loadGeneration { isLoadingMoreRecommendations = false } }
 
@@ -1281,9 +1294,10 @@ public final class AppState {
                 let more = try await youTubeTV.loadMore(continuation)
                 guard gen == loadGeneration else { return }
                 notePlaces(in: more.videos, from: asked)
+                let shown = Set(recommendedVideos.map(\.id))
                 feed.append(more, after: continuation)
                 homeRecommendations = .loaded([feed])
-                recommendationPageFailures = 0
+                resetRecommendationPageRetry()
                 added = recommendedVideos.contains { !shown.contains($0.id) }
                 if added { break }
             } catch {
@@ -1291,7 +1305,6 @@ public final class AppState {
                 return
             }
         }
-        resetRecommendationPageRetry()
         if !added, feed.continuation != nil { recommendationPageStop = .noNewVideos }
         debugLog.record(.recommendationPage, isRetry ? .recovered : .succeeded)
     }
@@ -1340,8 +1353,7 @@ public final class AppState {
         }
     }
 
-    /// Forgets failed pages of the feed being replaced, so its pending retry cannot hold the slot
-    /// the new feed's retries need.
+    /// Each cursor gets its own retry budget, even when the preceding page was hidden.
     private func resetRecommendationPageRetry() {
         recommendationPageFailures = 0
         recommendationPageRetry?.cancel()
@@ -2396,7 +2408,7 @@ public final class AppState {
             return home.isEmpty && !known ? nil : home
         }
         guard homeRecommendations.hasResult else { return nil }
-        let recommended = recommendedVideos
+        let recommended = recommendations(hidingMovies: false)
         if !recommended.isEmpty { return recommended }
         return subscriptionsShelf.hasResult ? filterVideos(subscriptionsShelf.items) : nil
     }
@@ -2558,7 +2570,7 @@ public final class AppState {
         if let v = likedVideosShelf.items.first(where: { $0.id == id }) { return v }
         if let v = customHomePlaylistShelf.items.first(where: { $0.id == id }) { return v }
         if let v = allBrowseVideos.first(where: { $0.id == id }) { return v }
-        if let v = recommendedVideos.first(where: { $0.id == id }) { return v }
+        if let v = recommendations(hidingMovies: false).first(where: { $0.id == id }) { return v }
         if let saved = progressByVideoID[id], !saved.title.isEmpty {
             return YouTubeVideo(
                 id: id,

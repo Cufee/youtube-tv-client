@@ -42,8 +42,8 @@ struct HomeView: View {
     @State private var emptyHomeTakesFocus = false
     /// True for the update in which Try Again is bound to the page's focus, before it takes it.
     @State private var emptyRetryTakesFocus = false
-    /// The card that takes focus from Recommended's Try Again once the page it asked for shows.
-    @State private var recommendationsFocusAfterRetry: String?
+    @State private var isRetryingRecommendationPage = false
+    @State private var nextRecommendationFocus: String?
     /// Feed videos chosen while Home has shown. Watching one puts it on Continue Watching, and its
     /// card stays in the feed anyway, so focus returns to it from the player.
     @State private var chosenFromFeed: Set<String> = []
@@ -127,20 +127,26 @@ struct HomeView: View {
     private static let recommendationsGridID = "home_recommendations"
     private static let recommendationsPageRetryID = "retry_recommendations_page"
 
-    /// Asks again for the recommendation page that stopped paging. When it loads while Try Again
-    /// has focus, focus moves to the first new video (the last one, if the page brought none),
-    /// since the button goes away.
-    private func retryRecommendationPage() {
-        let shown = Set(appState.recommendedVideos.map(\.id))
-        Task {
-            await appState.loadMoreRecommendations(viewerRetry: true)
-            let videos = appState.recommendedVideos
-            guard !appState.recommendationPagingStopped, let target = videos.first(where: { !shown.contains($0.id) }) ?? videos.last,
-                  focusModel?.focused == Self.recommendationsPageRetryID else { return }
-            let id = RowGroupedVideoGrid.itemID(gridID: Self.recommendationsGridID, videoID: target.id)
-            // Bound now, focused once the update that shows the card has run (see the grid's onChange).
-            focusModel?.request(id)
-            recommendationsFocusAfterRetry = id
+    private var showsRecommendationAction: Bool {
+        appState.recommendationPagingStopped || (isRetryingRecommendationPage && appState.isLoadingMoreRecommendations)
+    }
+
+    // An overlapping page can identify a movie after its card has taken focus or opened the rail.
+    private func preserveRecommendationFocus(from old: [String], to new: [String]) {
+        guard let focusModel, let id = focusModel.focused ?? focusModel.returnFocus,
+              let index = old.firstIndex(of: id), !new.contains(id) else { return }
+        let target: String
+        if id == Self.recommendationsPageRetryID {
+            let seen = Set(old)
+            target = new.first(where: { !seen.contains($0) }) ?? new[new.count - 1]
+        } else {
+            target = new[min(index, new.count - 1)]
+        }
+        if focusModel.focused == id && !railHasFocus {
+            focusModel.request(target)
+            nextRecommendationFocus = target
+        } else {
+            focusModel.returnInstead(of: id, to: target)
         }
     }
 
@@ -150,7 +156,10 @@ struct HomeView: View {
 
     var body: some View {
         let videos = appState.recommendedVideos
-        let showTopics = videos.isEmpty && !appState.homeRecommendations.isPending && !appState.hasMoreRecommendations
+        let showTopics = videos.isEmpty && !appState.homeRecommendations.isPending && (!appState.hasMoreRecommendations || showsRecommendationAction)
+        let cards = videos.map { RowGroupedVideoGrid.itemID(gridID: Self.recommendationsGridID, videoID: $0.id) }
+        let controls = cards + (showsRecommendationAction ? [Self.recommendationsPageRetryID] : [])
+        let fallback = showTopics ? "home_chip_all" : "home_recommendations_loading"
         PageScroll(rowModel: pageRows) {
             // The topics are the page's first row and scroll away with it, as a tvOS top bar
             // does: focus on them brings the page back to its start.
@@ -165,12 +174,15 @@ struct HomeView: View {
                     onToggleHideShorts: { appState.setHideShorts(!appState.hideShorts) },
                     onToggleHideLive: { appState.setHideLiveContent(!appState.hideLiveContent) }
                 )
+                if showsRecommendationAction {
+                    PageSection(title: "Recommended") { recommendationAction }
+                }
                 if let selectedCategory = appState.selectedHomeCategory {
                     selectedCategoryFeed(selectedCategory)
                 } else {
                     allHomeFeed
                 }
-            } else if videos.isEmpty && !appState.recommendationPagingStopped {
+            } else if videos.isEmpty {
                 PageSection(title: "Recommended") {
                     ShelfSkeleton()
                         .holdsPageFocus("home_recommendations_loading")
@@ -207,6 +219,12 @@ struct HomeView: View {
             focusModel?.request(id)
             focusAfterPlayer = id
         })
+        .onChange(of: controls.isEmpty ? [fallback] : controls, preserveRecommendationFocus)
+        .onChange(of: nextRecommendationFocus) { _, id in
+            guard let id else { return }
+            nextRecommendationFocus = nil
+            pageFocus?.wrappedValue = id
+        }
         .onChange(of: showTopics) { _, showing in
             // An empty response reveals the fallback after Home appeared. Its topic bar must make
             // the same initial focus claim it would have made if it had been visible at launch.
@@ -409,8 +427,23 @@ struct HomeView: View {
         }
     }
 
-    /// The account's recommendation feed. Focusing its final row requests the next page; the
-    /// existing cards keep their stable IDs, so focus stays on the card the viewer chose.
+    private var recommendationAction: some View {
+        let loading = appState.isLoadingMoreRecommendations
+        let failed = appState.recommendationPageStop == .failed
+        return SectionMessage(
+            text: !loading && failed ? LoadFailure.message("more recommendations") : "",
+            actionTitle: loading ? "Loading…" : (failed ? "Try Again" : "Load More"),
+            actionIdentifier: Self.recommendationsPageRetryID
+        ) {
+            guard !isRetryingRecommendationPage else { return }
+            isRetryingRecommendationPage = true
+            Task {
+                await appState.loadMoreRecommendations(viewerRetry: true)
+                isRetryingRecommendationPage = false
+            }
+        }
+    }
+
     @ViewBuilder
     private func recommendationFeed(_ videos: [YouTubeVideo]) -> some View {
         let nearEnd = Set(videos.suffix(4).map(\.id))
@@ -428,21 +461,7 @@ struct HomeView: View {
                     Task { await appState.loadMoreRecommendations() }
                 }
             )
-            .onChange(of: recommendationsFocusAfterRetry) { _, id in
-                guard let id else { return }
-                recommendationsFocusAfterRetry = nil
-                pageFocus?.wrappedValue = id
-            }
-            if let stop = appState.recommendationPageStop {
-                let loading = appState.isLoadingMoreRecommendations
-                SectionMessage(
-                    text: !loading && stop == .failed ? LoadFailure.message("more recommendations") : "",
-                    actionTitle: loading ? "Loading…" : (stop == .failed ? "Try Again" : "Load More"),
-                    actionIdentifier: Self.recommendationsPageRetryID
-                ) {
-                    retryRecommendationPage()
-                }
-            }
+            if showsRecommendationAction { recommendationAction }
         }
     }
 

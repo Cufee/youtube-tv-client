@@ -270,6 +270,8 @@ public final class AppState {
     enum RecommendationPageStop { case failed, noNewVideos }
     private(set) var recommendationPageStop: RecommendationPageStop?
     public var recommendationPagingStopped: Bool { recommendationPageStop != nil }
+    private var pagesWithoutNewRecommendations = 0
+    private var recommendationPageDeferred = false
     /// Failed attempts in a row at the next recommendation page, and the retry scheduled after
     /// the last one. A viewer on the last row has no focus move left that would ask again.
     private var recommendationPageFailures = 0
@@ -706,6 +708,7 @@ public final class AppState {
 
     private func recommendationFiltersChanged() {
         guard hasMoreRecommendations else { return }
+        pagesWithoutNewRecommendations = 0
         if recommendationPageStop == .noNewVideos { recommendationPageStop = nil }
         let generation = loadGeneration
         Task {
@@ -891,8 +894,12 @@ public final class AppState {
         if homeRecommendations.isPending {
             await refreshAllShelves()
         } else {
-            await refreshWatchHistory()
-            if hasMoreRecommendations && recommendedVideos.isEmpty { await loadMoreRecommendations() }
+            let history = Task { await self.refreshWatchHistory() }
+            if recommendationPageDeferred {
+                recommendationPageDeferred = false
+                await loadMoreRecommendations(viewerRetry: recommendationPagingStopped)
+            }
+            await history.value
         }
     }
 
@@ -955,8 +962,7 @@ public final class AppState {
         invalidateWatchHistory()
         playlistsShelf = .pending
         homeRecommendations = .empty(reason: "Sign in to see videos recommended for you.")
-        isLoadingMoreRecommendations = false
-        resetRecommendationPageRetry()
+        resetRecommendationPaging()
     }
 
     // MARK: - Shelf Loading (explicit per-shelf Tasks — immune to Swift Release tuple bug)
@@ -1048,8 +1054,7 @@ public final class AppState {
         let gen = loadGeneration
         let asked = pageRequest()
         if activeAccount != nil { homeRecommendations = .pending }
-        isLoadingMoreRecommendations = false
-        resetRecommendationPageRetry()
+        resetRecommendationPaging()
 
         await DiagnosticsTrace.shared.recordAccountState(
             signedIn: activeAccount != nil,
@@ -1274,21 +1279,21 @@ public final class AppState {
     }
 
     public func loadMoreRecommendations(viewerRetry: Bool = false) async {
-        guard !isChangingAccount, !isLoadingMoreRecommendations, viewerRetry || !recommendationPagingStopped else { return }
+        guard !isLoadingMoreRecommendations, viewerRetry || !recommendationPagingStopped else { return }
         guard var feed = homeRecommendations.items.first, feed.continuation != nil else { return }
         let gen = loadGeneration
         let isRetry = recommendationPageFailures > 0
         debugLog.record(.recommendationPage, isRetry ? .retry : .started)
+        if viewerRetry { pagesWithoutNewRecommendations = 0 }
         if recommendationPageStop == .noNewVideos { recommendationPageStop = nil }
         isLoadingMoreRecommendations = true
         defer { if gen == loadGeneration { isLoadingMoreRecommendations = false } }
 
-        // A page of repeats or hidden videos gives focus no new card to request the next page.
-        // Bound the automatic requests as on channels, then let the viewer ask for more.
-        var added = false
-        for _ in 0..<3 {
-            guard let continuation = feed.continuation else { break }
-            guard !isChangingAccount else { return }
+        while let continuation = feed.continuation {
+            guard !isChangingAccount else {
+                recommendationPageDeferred = true
+                return
+            }
             let asked = pageRequest()
             do {
                 let more = try await youTubeTV.loadMore(continuation)
@@ -1298,14 +1303,21 @@ public final class AppState {
                 feed.append(more, after: continuation)
                 homeRecommendations = .loaded([feed])
                 resetRecommendationPageRetry()
-                added = recommendedVideos.contains { !shown.contains($0.id) }
-                if added { break }
+                if recommendedVideos.contains(where: { !shown.contains($0.id) }) {
+                    pagesWithoutNewRecommendations = 0
+                    break
+                }
+                // No new card can trigger paging. Count successful pages across network retries.
+                pagesWithoutNewRecommendations += 1
+                if pagesWithoutNewRecommendations >= 3, feed.continuation != nil {
+                    recommendationPageStop = .noNewVideos
+                    break
+                }
             } catch {
                 recommendationPageFailed(error, generation: gen)
                 return
             }
         }
-        if !added, feed.continuation != nil { recommendationPageStop = .noNewVideos }
         debugLog.record(.recommendationPage, isRetry ? .recovered : .succeeded)
     }
 
@@ -1351,6 +1363,13 @@ public final class AppState {
         default:
             return false
         }
+    }
+
+    private func resetRecommendationPaging() {
+        isLoadingMoreRecommendations = false
+        recommendationPageDeferred = false
+        pagesWithoutNewRecommendations = 0
+        resetRecommendationPageRetry()
     }
 
     /// Each cursor gets its own retry budget, even when the preceding page was hidden.

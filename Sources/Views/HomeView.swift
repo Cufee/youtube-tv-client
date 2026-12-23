@@ -230,6 +230,11 @@ struct HomeView: View {
             // the same initial focus claim it would have made if it had been visible at launch.
             if showing && !railHasFocus {
                 allChipFocused = true
+            } else if !showing, railHasFocus, selectedVideoForDetails == nil, selectedChannel == nil,
+                      let id = focusModel?.returnFocus, !controls.contains(id) {
+                // Continue Watching can stay above the grid when the public topics disappear.
+                if isHomeTab, !videos.isEmpty, id.hasPrefix("card_continue_watching_") { return }
+                focusModel?.returnInstead(of: id, to: cards.first ?? fallback)
             }
         }
     }

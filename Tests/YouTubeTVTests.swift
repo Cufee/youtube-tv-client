@@ -579,6 +579,27 @@ final class YouTubeTVTests: XCTestCase {
         await resetFixture()
     }
 
+    @MainActor func testAutomaticRetryStillStopsAfterThreeHiddenPages() async throws {
+        let (state, _) = try await recommendationState()
+        state.setHideMovies(true)
+        let movie = ["id": "film", "fixtureContentKind": "movie"]
+        for page in 0...2 {
+            await injectFault(path: "/fixture/recommendations?page=\(page)", status: 200, body: ["items": [movie], "nextPage": page + 1])
+        }
+        await injectFault(path: "/fixture/recommendations?page=3", status: 503)
+        await injectFault(path: "/fixture/recommendations?page=4", status: 200, body: ["items": [["id": "next"]]])
+        await state.switchAccount(to: "acct_a")
+        await injectFault(path: "/fixture/recommendations?page=3", status: 200, body: ["items": [movie], "nextPage": 4])
+        for _ in 0..<60 where state.hasMoreRecommendations && !state.recommendationPagingStopped {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(state.recommendationPageStop, .noNewVideos)
+        XCTAssertTrue(state.recommendedVideos.isEmpty)
+        await state.loadMoreRecommendations(viewerRetry: true)
+        XCTAssertEqual(state.recommendedVideos.map(\.id), ["next"])
+        await resetFixture()
+    }
+
     @MainActor func testRestoringAMovieDuringRefillDoesNotCountItAsANewVideo() async throws {
         let (state, _) = try await recommendationState()
         let movie = ["id": "film", "fixtureContentKind": "movie"]

@@ -1536,6 +1536,11 @@ public final class AppState {
 
     // MARK: - Playback Lifecycle
 
+    func recheckPauseRequested() -> Bool {
+        handoffHeadphones.recheckRoute()
+        return pauseRequested
+    }
+
     private func routeInterrupted() {
         // A queued EOF can replace the engine's paused snapshot. Keep the veto through the countdown.
         pauseRequested = true
@@ -1700,7 +1705,7 @@ public final class AppState {
                     // A playlist's top step is not what plays; its own qualities replace this once read.
                     qualityLabel: streamToPlay.primaryFormat.isHLS ? "Auto" : (streamToPlay.primaryFormat.menuLabel ?? streamToPlay.primaryFormat.qualityLabel),
                     asset: streamToPlay.playbackAsset,
-                    shouldStartPaused: { pauseRequested }
+                    shouldStartPaused: recheckPauseRequested
                 )
                 if pauseRequested, playerSnapshot.phase != .paused { playbackEngine.pause() }
                 isResolvingPlayback = false
@@ -1796,7 +1801,7 @@ public final class AppState {
             channel: video.channelTitle,
             qualityLabel: format.isHLS ? "Auto" : (format.menuLabel ?? format.qualityLabel),
             asset: asset,
-            shouldStartPaused: { pauseRequested || previous.phase == .paused }
+            shouldStartPaused: { recheckPauseRequested() || previous.phase == .paused }
         )
         playbackEngine.setSidecarCaptionTracks(activeStream?.captions ?? [])
         if let captions = previous.selectedCaptionTrackID {

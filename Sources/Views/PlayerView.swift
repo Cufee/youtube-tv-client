@@ -242,6 +242,7 @@ final class YouTubePlayerSession: PlayerSession, PlayerEngine {
                 guard !Task.isCancelled, nextVideo?.id == id, autoNextPhase != .dismissed else { return }
             } while autoNextHeld
         }
+        guard !app.recheckPauseRequested() else { return }
         autoNextPhase = .advancing
         playNext()
     }

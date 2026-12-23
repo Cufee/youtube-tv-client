@@ -362,6 +362,15 @@ final class PlayerUXTests: XCTestCase {
         XCTAssertEqual([frame.x, frame.y, frame.width, frame.height], [240, 45, 80, 45])
     }
 
+    func testSeekDoesNotInventTimingWhenCoreReturnsNoInterval() throws {
+        let json = """
+        {"level":0,"count":25,"width":80,"height":45,"columns":5,"rows":5,
+         "durationSeconds":50,"intervalSeconds":0,"sheets":["https://i.ytimg.com/sb/0/M0.jpg"]}
+        """
+        let board = try JSONDecoder().decode(YouTubeTVStoryboard.self, from: Data(json.utf8))
+        XCTAssertNil(VideoStoryboard(board))
+    }
+
     func testStoryboardWithoutIntervalSpreadsFramesOverTheVideoAndRejectsBadSpecs() async throws {
         // The single-sheet level gives no interval: 100 frames across a 200 s video is one every 2 s.
         let parsed = try await storyboard("https://i.ytimg.com/sb/$L/$N.jpg?a=1|48#27#100#10#10#0#default#rs$A", duration: 200)

@@ -170,18 +170,17 @@ public actor FixtureYouTubeTVClient: YouTubeTVClient {
 
     public func channelMetadata(id: String) async throws -> YouTubeTVChannelMetadata {
         let data = try await response("browse", ["browseId": id])
-        // The captured WEB header belongs to the channel page, not a TV browse response.
-        let page = "<script>var ytInitialData = \(String(decoding: data, as: UTF8.self));</script>"
-        return try await parseChannel(channelID: id, json: data, html: page)
+        return try await parseChannel(channelID: id, json: data)
     }
 
     public func channel(id: String) async throws -> YouTubeTVChannelPage {
         let data = try await response("browse", ["browseId": id, "params": "EgZ2aWRlb3PyBgQKAjoA"])
-        let page = try await cardPage(data, uploads: true)
+        let cards = try await parseCards(json: data)
         let header = try? await parseChannel(channelID: id, json: data)
         let channel = YouTubeTVChannel(id: id, title: header?.title ?? "", handle: header?.handle,
                                        avatarURL: header?.thumbnails.last?.url, subscriberCountLabel: header?.subscriberLabel)
-        return YouTubeTVChannelPage(channel: channel, description: header?.description, bannerURL: header?.banner?.url, page: page)
+        return try YouTubeTVChannelPage(channel: channel, description: header?.description, bannerURL: header?.banner?.url,
+                                        page: uploadPage(data), uploadCards: cards)
     }
 
     public func search(_ text: String) async throws -> YouTubeTVPage {
@@ -198,7 +197,7 @@ public actor FixtureYouTubeTVClient: YouTubeTVClient {
 
     public func video(id: String) async throws -> YouTubeTVVideoDetails {
         let data = try await response("next", ["videoId": id])
-        let related = try await cardPage(data)
+        let cards = try await parseCards(json: data)
         var video: YouTubeTVVideo?
         var rating: YouTubeTVRating?
         if activeAccountID != nil {
@@ -209,7 +208,8 @@ public actor FixtureYouTubeTVClient: YouTubeTVClient {
         return YouTubeTVVideoDetails(
             videoID: id, title: video?.title ?? "",
             channel: video?.channelID.map { YouTubeTVChannel(id: $0, title: video?.channelTitle ?? "") },
-            viewCountLabel: video?.viewCountLabel, isLive: video?.isLive ?? false, rating: rating, related: related
+            viewCountLabel: video?.viewCountLabel, isLive: video?.isLive ?? false, rating: rating,
+            related: YouTubeTVPage(sections: []), relatedCards: cards
         )
     }
 
@@ -224,18 +224,9 @@ public actor FixtureYouTubeTVClient: YouTubeTVClient {
         return data
     }
 
-    private func cardPage(_ data: Data, uploads: Bool = false) async throws -> YouTubeTVPage {
-        let cards = try await parseCards(json: data)
-        let items = YouTubeTVMapping.videos(cards).map { video in
-            YouTubeTVItem.video(YouTubeTVVideo(
-                id: video.id, title: video.title, channelID: video.channelID, channelTitle: video.channelTitle,
-                thumbnailURL: video.thumbnailURL.flatMap(URL.init(string:)), durationSeconds: video.durationSeconds,
-                viewCountLabel: video.viewCountLabel, publishedLabel: video.publishedLabel,
-                isLive: video.isLive, isShort: video.isShort
-            ))
-        }
+    private func uploadPage(_ data: Data, items: [YouTubeTVItem] = []) throws -> YouTubeTVPage {
         var continuation: YouTubeTVContinuation?
-        if uploads, let token = PublicYouTubeBrowseClient.extractContinuationToken(from: try JSONSerialization.jsonObject(with: data)) {
+        if let token = PublicYouTubeBrowseClient.extractContinuationToken(from: try JSONSerialization.jsonObject(with: data)) {
             let next = YouTubeTVContinuation.continuation(token: token)
             uploadTokens[next] = token
             continuation = next
@@ -246,7 +237,18 @@ public actor FixtureYouTubeTVClient: YouTubeTVClient {
     public func loadMore(_ continuation: YouTubeTVContinuation) async throws -> YouTubeTVPage {
         if let token = uploadTokens[continuation] {
             let data = try await response("browse", ["continuation": token])
-            return try await cardPage(data, uploads: true)
+            // Only the initial listing carries cards. Continuations return section items.
+            let cards = try await parseCards(json: data)
+            let items = cards.compactMap { card -> YouTubeTVItem? in
+                guard card.isPlayable != false, let title = card.title else { return nil }
+                return .video(YouTubeTVVideo(
+                    id: card.id, title: title, channelID: card.channelID, channelTitle: card.channelTitle,
+                    thumbnailURL: card.thumbnails.last?.url, durationSeconds: card.durationSeconds,
+                    viewCountLabel: card.viewCountLabel, publishedLabel: card.publishedLabel,
+                    isLive: card.contentKind.kind == "stream", isShort: card.contentKind.kind == "short"
+                ))
+            }
+            return try uploadPage(data, items: items)
         }
         for page in 1...100 where continuation == .continuation(token: "recommendations-\(page)") {
             return try await recommendationPage(page)

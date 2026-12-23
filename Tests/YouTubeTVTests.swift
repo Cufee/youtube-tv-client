@@ -865,6 +865,7 @@ final class YouTubeTVTests: XCTestCase {
         XCTAssertNil(ctx.rating)
         let related = try XCTUnwrap(ctx.relatedVideos)
         XCTAssertFalse(related.isEmpty)
+        XCTAssertEqual(related.first?.contentKind, "video")
         XCTAssertFalse(related.contains(where: { $0.id == alpine.id }))
 
         let channelPage = try await appState.channelPage(for: owner)
@@ -872,7 +873,10 @@ final class YouTubeTVTests: XCTestCase {
         XCTAssertEqual(channelPage.channel.subscriberLabel, "420K subscribers")
         XCTAssertEqual(channelPage.channel.handle, "@alpineframe")
         XCTAssertTrue(channelPage.descriptionText.contains("4K showcases"))
-        XCTAssertTrue(try XCTUnwrap(channelPage.videos).contains(where: { $0.id == alpine.id }))
+        XCTAssertEqual(channelPage.bannerURL, "https://artwork.fixture.invalid/art/vid_alpine_4k.png")
+        let upload = try XCTUnwrap(channelPage.videos?.first { $0.id == alpine.id })
+        XCTAssertEqual(upload.contentKind, "video")
+        XCTAssertEqual(upload.channelID, owner.id)
 
         // Signed out, all six Home categories and the guest's Continue Watching remain available.
         await appState.progressEngine.clearAccountProgress(accountID: "guest")

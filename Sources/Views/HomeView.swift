@@ -158,6 +158,7 @@ struct HomeView: View {
     var body: some View {
         let videos = appState.recommendedVideos
         let showTopics = videos.isEmpty && !appState.homeRecommendations.isPending && (!appState.hasMoreRecommendations || showsRecommendationAction)
+        let showsContinueWatching = showTopics ? appState.selectedHomeCategory == nil : isHomeTab
         let cards = videos.map { RowGroupedVideoGrid.itemID(gridID: Self.recommendationsGridID, videoID: $0.id) }
         let controls = cards + (showsRecommendationAction ? [Self.recommendationsPageRetryID] : [])
         let fallback = showTopics ? "home_chip_all" : "home_recommendations_loading"
@@ -183,15 +184,17 @@ struct HomeView: View {
                 } else {
                     allHomeFeed
                 }
-            } else if videos.isEmpty {
-                PageSection(title: "Recommended") {
-                    ShelfSkeleton()
-                        .holdsPageFocus("home_recommendations_loading")
-                        .accessibilityLabel("Loading recommendations")
-                }
             } else {
-                if isHomeTab { continueWatchingShelf(appState.continueWatchingVideos) }
-                recommendationFeed(videos)
+                if showsContinueWatching { continueWatchingShelf(appState.continueWatchingVideos) }
+                if videos.isEmpty {
+                    PageSection(title: "Recommended") {
+                        ShelfSkeleton()
+                            .holdsPageFocus("home_recommendations_loading")
+                            .accessibilityLabel("Loading recommendations")
+                    }
+                } else {
+                    recommendationFeed(videos)
+                }
             }
         }
         .navigationDestination(item: $details) { selection in
@@ -234,8 +237,6 @@ struct HomeView: View {
         .onChange(of: cards.first ?? fallback) { _, entry in
             guard railHasFocus, details == nil, selectedChannel == nil,
                   let id = focusModel?.returnFocus, !controls.contains(id) else { return }
-            // Continue Watching appears above both the default recommendations and the All topic.
-            let showsContinueWatching = showTopics ? appState.selectedHomeCategory == nil : isHomeTab && !videos.isEmpty
             let stays = id.hasPrefix("card_continue_watching_") ? showsContinueWatching : showTopics
             if !stays { focusModel?.returnInstead(of: id, to: entry) }
         }

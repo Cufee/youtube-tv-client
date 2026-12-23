@@ -14,7 +14,7 @@ struct YouTubePlayerPanel: View {
     var body: some View {
         switch panel {
         case .queue:
-            // A phone can start a video that wasn't in the TV's queue.
+            // A direct link can start a video before a phone adds a queue.
             let current = appState.activeVideo
             let queue = appState.activeQueue
             let items = if let current, !queue.contains(where: { $0.id == current.id }) { [current] + queue } else { queue }

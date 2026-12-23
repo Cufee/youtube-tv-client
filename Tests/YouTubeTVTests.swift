@@ -672,6 +672,31 @@ final class YouTubeTVTests: XCTestCase {
         await resetFixture()
     }
 
+    @MainActor func testPhoneCanAdvanceFromAMovieRemovedFromRecommended() async throws {
+        let (state, _) = try await recommendationState()
+        state.setSponsorBlockEnabled(false)
+        state.setHideMovies(true)
+        await injectFault(path: "/fixture/recommendations?page=0", status: 200,
+                          body: ["items": [["id": "current"], ["id": "film"]], "nextPage": 1])
+        await injectFault(path: "/fixture/recommendations?page=1", status: 200,
+                          body: ["items": [["id": "film", "fixtureContentKind": "movie"]]])
+        await state.switchAccount(to: "acct_a")
+        let queue = state.recommendedVideos
+        state.startPlayback(video: try XCTUnwrap(queue.first), queue: .recommended(queue))
+        defer { state.exitPlayback() }
+        await state.loadMoreRecommendations()
+        XCTAssertEqual(state.activeQueue.map(\.id), ["current"])
+        state.handleLoungeCommand(.setPlaylist(videoID: "film", currentTime: 0, listID: nil))
+        state.handleLoungeCommand(.addVideo(videoID: "next"))
+        XCTAssertEqual(state.activeVideo?.id, "film")
+        XCTAssertEqual(state.activeQueue.map(\.id), ["current", "film", "next"])
+        state.handleLoungeCommand(.next)
+        XCTAssertEqual(state.activeVideo?.id, "next")
+        XCTAssertEqual(state.activeQueue.map(\.id), ["current", "film", "next"])
+        XCTAssertEqual(state.recommendedVideos.map(\.id), ["current"])
+        await resetFixture()
+    }
+
     // MARK: 5. YouTube Lounge Protocol & Bidirectional Player Control
 
     func testLoungeWireFramingAndFormatting() async {

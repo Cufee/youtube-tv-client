@@ -2557,6 +2557,11 @@ public final class AppState {
             recordRemoteEvent(RecordedRemoteEvent(channel: "Lounge", name: "setPlaylist"))
             loungeListID = listID
             let video = lookupKnownVideo(id: videoID) ?? YouTubeVideo(id: videoID, title: videoID, channelTitle: "YouTube")
+            queuedRecommendationIDs.remove(videoID)
+            if !activeQueue.contains(where: { $0.id == videoID }) {
+                let current = activeQueue.firstIndex { $0.id == activeVideo?.id }
+                activeQueue.insert(video, at: current.map { $0 + 1 } ?? 0)
+            }
             startPlayback(video: video, queue: .current, explicitStartPosition: currentTime)
 
         case .addVideo(let videoID):

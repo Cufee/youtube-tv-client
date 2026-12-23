@@ -924,7 +924,12 @@ final class YouTubeTVTests: XCTestCase {
         XCTAssertTrue(context.video.isShort)
         XCTAssertEqual(context.video.publishedLabel, "2026-11-23T09:00:00Z")
         XCTAssertEqual(context.video.chapters.map(\.startSeconds), [0, 20, 75])
-        XCTAssertEqual(context.video.chapters.last?.endSeconds, 120)
+        let finale = try XCTUnwrap(context.video.chapters.last)
+        XCTAssertEqual(finale.endSeconds, 120)
+        XCTAssertNil(finale.thumbnailURL)
+        let frame = try XCTUnwrap(finale.thumbnailFrame)
+        XCTAssertEqual(frame.sheetURL.absoluteString, "https://i.ytimg.com/sb/0/M1.jpg?sigh=narrow")
+        XCTAssertEqual([frame.x, frame.y, frame.width, frame.height], [160, 90, 80, 45])
         XCTAssertNil(context.relatedVideos)
 
         let plain = YouTubeVideo(id: "plain_clip1", title: "Session", channelTitle: "Studio", publishedLabel: "Yesterday")

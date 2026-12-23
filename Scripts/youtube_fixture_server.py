@@ -1252,7 +1252,9 @@ def make_handler(state: FixtureState):
                   {"@type":"VideoObject","url":"https://www.youtube.com/watch?v=short_clip1","uploadDate":"2026-11-23T09:00:00Z"}
                 ]}</script></head><script>var ytInitialPlayerResponse = {"videoDetails":{
                   "videoId":"short_clip1","lengthSeconds":"120","shortDescription":"0:00 Opening\n0:20 Bridge\n1:15 Finale"
-                }};</script>""", "text/html; charset=utf-8")
+                }};</script><script>var ytInitialData = {"microformat":{"microformatDataRenderer":{
+                  "urlCanonical":"https://www.youtube.com/watch?v=third_clip1","publishDate":"2019-01-03T07:00:00Z"
+                }}};</script>""", "text/html; charset=utf-8")
                 return
 
             if parsed.path == "/debug/network":

@@ -49,6 +49,36 @@ public actor YouTubeTVStreamResolver: StreamResolver {
 
     // MARK: - Mapping
 
+    /// The Kit task which probes this delivery inherits the same display preference as Play.
+    @TaskLocal static var startupAllowsHDR = false
+
+    /// When a separate file wins without inspecting the HLS variants, use it and the
+    /// selected language for the existing media check. Leave ambiguous ties to HLS.
+    static func startupSelection(_ playback: YouTubeTVPlayback, allowHDR: Bool) -> (video: URL, audio: URL)? {
+        guard let limit = playback.hlsManifest?.maxHeight else { return nil }
+        let files = separateVideoFormats(playback)
+        let choices = PlaybackFormat.menuChoices(files, alternateBackend: true, hdrCapable: allowHDR)
+        guard let best = choices.first, let height = best.height,
+              height > limit || (height == limit && allowHDR && choices.contains(where: \.isHDR)),
+              let audio = separateAudio(playback.formats.filter { $0.content == .audioOnly }).first else { return nil }
+        return (best.url, audio.url)
+    }
+
+    private static func separateVideoFormats(_ playback: YouTubeTVPlayback) -> [PlaybackFormat] {
+        playback.formats.filter { format in
+            guard format.content == .videoOnly, let codec = format.videoCodecText?.lowercased() else { return false }
+            return codec.hasPrefix("vp9") || codec.hasPrefix("vp09") || (playback.hlsManifest == nil && codec.hasPrefix("av01"))
+        }.sorted { ($0.height ?? 0) > ($1.height ?? 0) }.map { format in
+            PlaybackFormat(
+                id: "codec-\(format.id)", url: format.url,
+                mimeType: format.mimeType ?? "video/webm",
+                width: format.width, height: format.height, fps: format.fps, bitrate: format.bitrate,
+                videoCodec: format.videoCodecText, audioCodec: nil,
+                isHLS: false, headers: playback.requestHeaders
+            )
+        }
+    }
+
     /// Converts what the library reports into the app's stream model. The manifest is the primary
     /// format when there is one, otherwise the best stream with both picture and sound. Nil when
     /// the library holds nothing this player can play.
@@ -87,20 +117,8 @@ public actor YouTubeTVStreamResolver: StreamResolver {
         // Keep separate files even at the manifest's height: they may be the only way
         // to select SDR without letting an adaptive player switch back to HDR.
         let canUseSeparateVideo = formats.isEmpty || playback.formats.contains { $0.content == .audioOnly }
-        let alternateCodecs = playback.formats.filter { format in
-            guard canUseSeparateVideo else { return false }
-            guard format.content == .videoOnly, let codec = format.videoCodecText?.lowercased() else { return false }
-            return codec.hasPrefix("vp9") || codec.hasPrefix("vp09") || (playback.hlsManifest == nil && codec.hasPrefix("av01"))
-        }.sorted { ($0.height ?? 0) > ($1.height ?? 0) }
-        for format in alternateCodecs {
-            formats.append(PlaybackFormat(
-                id: "codec-\(format.id)", url: format.url,
-                mimeType: format.mimeType ?? "video/webm",
-                width: format.width, height: format.height, fps: format.fps, bitrate: format.bitrate,
-                videoCodec: format.videoCodecText, audioCodec: nil,
-                isHLS: false, headers: playback.requestHeaders
-            ))
-        }
+        let alternateCodecs = canUseSeparateVideo ? separateVideoFormats(playback) : []
+        formats.append(contentsOf: alternateCodecs)
         guard let primary = formats.first(where: { !$0.id.hasPrefix("codec-") }) ?? formats.first else { return nil }
 
         let chapters = playback.metadata?.chapters.map(YouTubeTVMapping.chapter) ?? []

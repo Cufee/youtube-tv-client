@@ -381,7 +381,7 @@ struct SettingsView: View {
         case .hideLive:
             return "Leaves out live streams, upcoming premieres, and the Live topic."
         case .hideMovies:
-            return "Hides videos YouTube marks as movies in Recommended. Search, History, and Library still show them."
+            return "Hides movies in Recommended. Scanline always hides paid offers and members-only videos you can’t watch."
         case .sponsorBlock:
             return "Jumps past sponsor reads during playback, using the community’s SponsorBlock list."
         case .sponsorBlockCategories:

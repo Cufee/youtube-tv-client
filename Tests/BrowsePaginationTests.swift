@@ -516,6 +516,34 @@ final class BrowsePaginationTests: XCTestCase {
         XCTAssertEqual(catalog.results.items.map(\.id), ["B1", "B2"], "The new query still pages")
     }
 
+    @MainActor
+    func testSearchCanPagePastOffersAndReconcileALateMemberBadge() async throws {
+        StubYouTubeProtocol.respond { [self] _, body in
+            let paid = [["metadataBadgeRenderer": ["style": "BADGE_STYLE_TYPE_YPC"]]]
+            let members = [["metadataBadgeRenderer": ["style": "BADGE_STYLE_TYPE_MEMBERS_ONLY"]]]
+            switch body["continuation"] as? String {
+            case "page2":
+                return ["contents": [videoRenderer("upload"), continuationItem("page3")]]
+            case "page3":
+                return ["contents": [videoRenderer("upload", badges: members), videoRenderer("next")]]
+            default:
+                return ["contents": [videoRenderer("offer", badges: paid), continuationItem("page2")]]
+            }
+        }
+        let client = stubbedClient()
+        let state = stubbedApp()
+        let catalog = state.searchCatalog
+        catalog.query = "show"
+        catalog.search(using: client, visible: state.filterVideos)
+        for _ in 0..<50 where catalog.continuationToken != "page3" {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertEqual(state.filterShelf(catalog.results).items.map(\.id), ["upload"])
+        await catalog.loadMore(using: client, visible: state.filterVideos)
+        XCTAssertEqual(state.filterShelf(catalog.results).items.map(\.id), ["next"])
+        XCTAssertNil(catalog.continuationToken)
+    }
+
     private func stubbedSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [StubYouTubeProtocol.self]

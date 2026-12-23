@@ -394,7 +394,9 @@ public actor FixtureYouTubeTVClient: YouTubeTVClient {
             isShort: !isLive && (YouTubeVideo.containsShortHashtag(title) || (duration > 0 && duration <= 61)),
             watchPercent: watch?["percent"] as? Int,
             resumePositionSeconds: watch?["resumeSeconds"] as? Double,
-            contentKind: .init(kind: item["fixtureContentKind"] as? String ?? "unknown")
+            contentKind: .init(kind: item["fixtureContentKind"] as? String ?? "unknown"),
+            access: (item["fixtureAccess"] as? String).flatMap(YouTubeTVCardAccess.init(rawValue:)),
+            isPlayable: item["fixtureIsPlayable"] as? Bool
         )
     }
 

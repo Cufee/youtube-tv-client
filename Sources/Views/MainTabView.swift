@@ -408,7 +408,7 @@ struct MainTabView: View {
                 // The rebuilt page asks for its list, too, and joins this load.
                 await appState.refreshWatchHistory()
             case .search:
-                appState.searchCatalog.search(using: appState.publicBrowseClient)
+                appState.searchCatalog.search(using: appState.publicBrowseClient, visible: appState.filterVideos)
             case .settings:
                 break
             }

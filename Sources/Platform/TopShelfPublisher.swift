@@ -51,14 +51,14 @@ final class TopShelfPublisher {
     private func upNext(_ appState: AppState) -> [YouTubeVideo]? {
         guard !appState.isChangingAccount else { return nil }
         if let next = appState.topShelfUpNext { lastUpNext = next }
-        return lastUpNext
+        return lastUpNext.map(appState.filterVideos)
     }
 
     /// Writes the feed whenever Continue Watching or what Home offers next changes.
     func follow(_ appState: AppState) {
         withObservationTracking {
             _ = appState.isChangingAccount
-            _ = appState.continueWatching
+            _ = appState.availableContinueWatching
             _ = appState.topShelfUpNext
         } onChange: {
             Task { @MainActor in

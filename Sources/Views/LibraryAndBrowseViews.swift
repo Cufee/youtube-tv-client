@@ -702,7 +702,7 @@ struct SearchView: View {
                         }
                     case .failed:
                         PageUnavailableView.failed(LoadFailure.message("search results"), retryIdentifier: "search_retry") {
-                            appState.searchCatalog.search(using: appState.publicBrowseClient)
+                            appState.searchCatalog.search(using: appState.publicBrowseClient, visible: appState.filterVideos)
                         }
                     }
                 }
@@ -723,7 +723,7 @@ struct SearchView: View {
         // The keyboard scrolls away with the results, so it fades under the pill with them.
         .pageTopFade(isOn: isScrolled)
         .onChange(of: catalog.query) { _, _ in
-            appState.searchCatalog.search(using: appState.publicBrowseClient)
+            appState.searchCatalog.search(using: appState.publicBrowseClient, visible: appState.filterVideos)
             appState.searchCatalog.suggest(using: appState.publicBrowseClient)
         }
         .navigationDestination(item: $selectedVideo) { video in
@@ -892,9 +892,7 @@ private struct ChannelDetailPage: View {
                 guard continuation == token else { return }
                 continuation = page.continuation == token ? nil : page.continuation
                 var existing = pageState.items
-                var seen = Set(existing.map(\.id))
-                let added = page.videos.filter { seen.insert($0.id).inserted }
-                existing += added
+                let added = existing.appendUniqueVideos(page.videos)
                 if !existing.isEmpty {
                     pageState = .loaded(existing)
                     appState.prefetchThumbnails(for: added)

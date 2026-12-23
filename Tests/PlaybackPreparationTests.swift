@@ -41,10 +41,35 @@ final class PlaybackPreparationTests: XCTestCase {
         XCTAssertFalse(data.contains("private-marker"))
     }
 
+    func testPlaybackTimingKeepsOnlyRecentSamplesAndKnownEngineLabels() async throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let trace = DiagnosticsTrace(fileURL: path)
+        let timing = DiagnosticsTrace.MPVTiming(fileLoadedMs: 20, firstRestartMs: 95, claimMs: 500, visibleMs: 525)
+        for _ in 0..<20 {
+            await trace.recordPlayback(resolveMs: 2, firstFrameMs: 35, engine: "mpv", engineMs: 25, mpv: timing)
+        }
+        await trace.recordPlayback(resolveMs: 1, firstFrameMs: 42, engine: "avplayer", engineMs: 40)
+        await trace.recordPlayback(resolveMs: 1, firstFrameMs: 42, engine: "private-marker", mpv: timing)
+        let samples = await trace.snapshot().recentPlayback
+        XCTAssertEqual(samples.count, 20)
+        XCTAssertEqual(samples.first?.engine, "mpv")
+        XCTAssertEqual(samples.first?.engineMs, 25)
+        XCTAssertEqual(samples.first?.mpv?.firstRestartMs, 95)
+        XCTAssertEqual(samples[18].engine, "avplayer")
+        XCTAssertNil(samples[18].mpv)
+        XCTAssertEqual(samples.last?.engine, "other")
+        XCTAssertNil(samples.last?.mpv)
+        let json = try String(contentsOf: path, encoding: .utf8)
+        XCTAssertTrue(json.contains("fileLoadedMs"))
+        XCTAssertFalse(json.contains("private-marker"))
+    }
+
     private actor Resolver: StreamResolver {
         nonisolated let supportsDeliveryRecovery = true
         let url: URL
         private(set) var requests: [String] = []
+        private(set) var hdrByVideo: [String: Bool] = [:]
         private var blocked: Bool
         private var firstExpiry: Date?
 
@@ -59,6 +84,7 @@ final class PlaybackPreparationTests: XCTestCase {
 
         func resolve(videoID: String, preferredMaxHeight: Int) async throws -> ResolvedStream {
             requests.append(videoID)
+            hdrByVideo[videoID] = YouTubeTVStreamResolver.startupAllowsHDR
             let expiry = firstExpiry ?? Date().addingTimeInterval(3600)
             firstExpiry = nil
             while blocked { try await Task.sleep(for: .milliseconds(5)) }
@@ -106,6 +132,29 @@ final class PlaybackPreparationTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTFail("Playback did not reach the expected state", file: file, line: line)
+    }
+
+    func testProbePreferenceIsScopedToEachResolution() async throws {
+        let resolver = Resolver(url: base)
+        async let hdr = resolver.resolve(videoID: "hdr", allowHDR: true) { _ in }
+        async let sdr = resolver.resolve(videoID: "sdr", allowHDR: false) { _ in }
+        _ = try await (hdr, sdr)
+        let selections = await resolver.hdrByVideo
+        XCTAssertEqual(selections, ["hdr": true, "sdr": false])
+        XCTAssertFalse(YouTubeTVStreamResolver.startupAllowsHDR)
+    }
+
+    func testInaccessibleCardsNeverStartPlaybackPreparation() async throws {
+        let resolver = Resolver(url: base)
+        let app = try makeApp(resolver)
+        var item = video()
+        item.access = .offer
+        await app.prepareWhileFocused(item)
+        item.access = .membersOnly
+        await app.prepareWhileFocused(item)
+        XCTAssertNil(app.preparation)
+        let requests = await resolver.requests
+        XCTAssertTrue(requests.isEmpty)
     }
 
     func testBrowsingSkipsPassingCardsLimitsDwellAndNeverDelaysPlay() async throws {
@@ -303,22 +352,39 @@ final class PlaybackPreparationTests: XCTestCase {
         defer { engine.stop(); engine.shutdown() }
         engine.prepare(stream: stream, startPosition: 0)
         try await waitFor { engine.hasDecodedFrame }
+        let loaded = try XCTUnwrap(engine.startupTiming.fileLoadedMs)
+        let restart = try XCTUnwrap(engine.startupTiming.firstRestartMs)
+        XCTAssertGreaterThanOrEqual(restart, loaded)
+        XCTAssertNil(engine.startupTiming.claimMs)
+        XCTAssertNil(engine.startupTiming.visibleMs)
         XCTAssertNil(engine.snapshot.firstFrameMs)
         XCTAssertEqual(firstFrames, 0)
         XCTAssertEqual(snapshots, 0)
         XCTAssertTrue(engine.canPromote)
         XCTAssertLessThan(engine.snapshot.positionSeconds, 0.1)
         engine.promote(title: "Test", channel: "Test", rate: 1.25, shouldStartPaused: { true })
+        let claim = try XCTUnwrap(engine.startupTiming.claimMs)
+        XCTAssertGreaterThanOrEqual(claim, restart)
         try await waitFor { engine.snapshot.selectedAudioTrackID == "separate:en" }
         XCTAssertEqual(firstFrames, 0)
         XCTAssertNil(engine.snapshot.firstFrameMs)
         let view = try mount(engine)
         defer { view.removeFromSuperview() }
         try await waitFor { engine.snapshot.firstFrameMs != nil }
+        XCTAssertEqual(engine.startupTiming.firstRestartMs, restart)
+        let visible = try XCTUnwrap(engine.startupTiming.visibleMs)
+        let engineMs = try XCTUnwrap(engine.snapshot.firstFrameMs)
+        XCTAssertEqual(Double(visible - claim), Double(engineMs), accuracy: 1)
         XCTAssertEqual(engine.snapshot.phase, .paused)
         XCTAssertEqual(engine.snapshot.rate, 1.25)
         engine.play()
         try await waitFor { engine.snapshot.positionSeconds > 0.25 }
         XCTAssertEqual(firstFrames, 1)
+
+        engine.load(url: stream.primaryFormat.url, title: "Test", channel: "Test", qualityLabel: "Auto")
+        XCTAssertNil(engine.startupTiming.claimMs)
+        XCTAssertNil(engine.startupTiming.firstRestartMs)
+        XCTAssertNil(engine.startupTiming.fileLoadedMs)
+        XCTAssertNil(engine.startupTiming.visibleMs)
     }
 }

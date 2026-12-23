@@ -59,6 +59,13 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     private var wakeupBox: Unmanaged<MPVWakeupBox>?
 
     private var loadStartedAt: CFTimeInterval?
+    private var loadfileStartedAt: CFTimeInterval = 0
+    private(set) var startupTiming = DiagnosticsTrace.MPVTiming()
+
+    private func loadfileElapsedMs(at now: CFTimeInterval = CACurrentMediaTime()) -> Int {
+        max(0, Int((now - loadfileStartedAt) * 1000))
+    }
+
     private let firstFrameDisplay = FirstFrameDisplay()
     private(set) var hasDecodedFrame = false
     private let headphones = HeadphonePlayback()
@@ -213,7 +220,9 @@ public final class MPVPlaybackEngine: PlaybackEngine {
 
     func promote(title: String, channel: String, rate: Float, shouldStartPaused: () -> Bool) {
         guard canPromote, let mpv else { return }
-        loadStartedAt = CACurrentMediaTime()
+        let claimedAt = CACurrentMediaTime()
+        loadStartedAt = claimedAt
+        startupTiming.claimMs = loadfileElapsedMs(at: claimedAt)
         isPreparing = false
         currentTitle = title
         currentChannel = channel
@@ -327,6 +336,8 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         if let audio = separateAudioChoice?.url.absoluteString {
             command += ["-1", "audio-files-append=%\(audio.utf8.count)%\(audio)"]
         }
+        startupTiming = DiagnosticsTrace.MPVTiming()
+        loadfileStartedAt = CACurrentMediaTime()
         guard runCommand(command) else {
             fail("The stream failed to open.")
             return
@@ -632,6 +643,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
 
             case MPV_EVENT_FILE_LOADED:
                 guard isActivePlayback, startedEntryID == loadedEntryID else { break }
+                if startupTiming.fileLoadedMs == nil { startupTiming.fileLoadedMs = loadfileElapsedMs() }
                 if !isPreparing { Task { await DiagnosticsTrace.shared.addNote("mpv file loaded") } }
                 fileLoaded = true
                 if isPaused { mpv_set_property_string(mpv, "pause", "yes") }
@@ -655,6 +667,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
                 guard isActivePlayback, fileLoaded else { break }
                 if seekPending { finishSeek() }
                 if !hasDecodedFrame {
+                    startupTiming.firstRestartMs = loadfileElapsedMs()
                     hasDecodedFrame = true
                     let position = getDouble("time-pos")
                     if position.isFinite, position >= 0 { snapshot.positionSeconds = position }
@@ -857,7 +870,9 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         guard !isPreparing, hasDecodedFrame, snapshot.firstFrameMs == nil, playingIntent != nil else { return }
         firstFrameDisplay.schedule(in: surfaceView) { [weak self] in
             guard let self, playingIntent != nil, !seekPending, let started = loadStartedAt else { return }
-            let milliseconds = max(1, Int((CACurrentMediaTime() - started) * 1000))
+            let now = CACurrentMediaTime()
+            startupTiming.visibleMs = loadfileElapsedMs(at: now)
+            let milliseconds = max(1, Int((now - started) * 1000))
             snapshot.firstFrameMs = milliseconds
             emitSnapshot(force: true)
             onFirstFrame?(milliseconds)

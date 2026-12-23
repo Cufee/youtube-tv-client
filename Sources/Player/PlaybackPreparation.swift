@@ -54,7 +54,7 @@ final class PlaybackPreparation {
             let failure = Mutex<YouTubeTVPlaybackFailure?>(nil)
             let stream: ResolvedStream
             do {
-                stream = try await resolver.resolve(videoID: video.id, preferredMaxHeight: 2160) { report in
+                stream = try await resolver.resolve(videoID: video.id, allowHDR: allowHDR) { report in
                     failure.withLock { $0 = report }
                 }
             } catch {

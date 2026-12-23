@@ -25,7 +25,7 @@ enum YouTubeTVMapping {
         for id in listed.map(\.id) + cards.map(\.id) where !id.isEmpty && seen.insert(id).inserted {
             let copies = cardsByID[id] ?? []
             let listings = listingsByID[id] ?? []
-            guard !copies.contains(where: { $0.isPlayable == false }),
+            guard !copies.contains(where: { $0.isPlayable == false && $0.access != .membersOnly }),
                   let title = firstText(copies.map(\.title) + listings.map(\.title)) else { continue }
             let owners = copies.map { (id: text($0.channelID), name: text($0.channelTitle)) }
                 + listings.map { (id: text($0.channelID), name: text($0.channelTitle)) }
@@ -38,9 +38,9 @@ enum YouTubeTVMapping {
             // A byline can credit a different channel without linking it. An explicit ID wins.
             let usePageAvatar = link != nil || byline == nil
                 || byline?.compare(channel?.title ?? "", options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
-            let kinds = copies.map(\.contentKind)
+            let kinds = copies.map(\.contentKind) + listings.map(\.contentKind)
             let kind = kinds.first { $0.kind == "short" || $0.kind == "stream" }
-                ?? kinds.first { $0.kind != "unknown" } ?? kinds.first
+                ?? kinds.first { $0.kind == "movie" } ?? kinds.first { $0.kind != "unknown" } ?? kinds.first
             let duration = (copies.compactMap(\.durationSeconds) + listings.compactMap(\.durationSeconds)).first { $0 > 0 }
             var result = YouTubeVideo(
                 id: id, title: title, channelID: channelID,
@@ -56,6 +56,8 @@ enum YouTubeTVMapping {
             )
             result.contentKind = kind?.kind
             result.contentKindSource = kind?.source
+            let gates = copies.compactMap(\.access) + listings.compactMap(\.access)
+            result.access = gates.contains(.offer) ? .offer : gates.first
             videos.append(result)
         }
         return videos
@@ -100,6 +102,7 @@ enum YouTubeTVMapping {
             isLive: metadata?.isLive == true || details?.isLive == true || known.isLive,
             isShort: metadata?.contentKind.kind == "short" || known.isShort
         )
+        result.access = known.access
         if let kind = metadata?.contentKind, kind.kind != "unknown" || known.contentKind == nil {
             result.contentKind = kind.kind
             result.contentKindSource = kind.source
@@ -143,6 +146,7 @@ enum YouTubeTVMapping {
         )
         result.contentKind = video.contentKind.kind
         result.contentKindSource = video.contentKind.source
+        result.access = video.access
         return result
     }
 

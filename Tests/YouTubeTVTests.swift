@@ -539,6 +539,67 @@ final class YouTubeTVTests: XCTestCase {
         return (AppState(defaults: defaults, publicBrowseClient: browse, youTubeTV: client), defaults)
     }
 
+    @MainActor func testOffersAndUnconfirmedMembershipNeverSurfaceWithMoviesEnabled() async throws {
+        let (state, _) = try await recommendationState()
+        state.setHideMovies(false)
+        state.setSponsorBlockEnabled(false)
+        let first: [[String: Any]] = [
+            ["id": "current", "snippet": ["title": "First"]],
+            ["id": "episode", "fixtureContentKind": "video", "fixtureAccess": "offer", "fixtureIsPlayable": true],
+            ["id": "locked", "fixtureAccess": "members_only", "fixtureIsPlayable": false],
+            ["id": "unknown", "fixtureAccess": "members_only"],
+            ["id": "allowed", "fixtureAccess": "members_only", "fixtureIsPlayable": true],
+            ["id": "late"], ["id": "duplicate"], ["id": "duplicate", "fixtureAccess": "offer"],
+            ["id": "movie", "fixtureContentKind": "movie"],
+        ]
+        let next: [[String: Any]] = [
+            ["id": "late", "fixtureAccess": "offer"],
+            ["id": "allowed", "fixtureAccess": "members_only"],
+            ["id": "more", "fixtureAccess": "members_only", "fixtureIsPlayable": true],
+            ["id": "ordinary", "snippet": ["title": "Members Only — a movie review"]],
+        ]
+        await injectFault(path: "/fixture/recommendations?page=0", status: 200, body: ["items": first, "nextPage": 1])
+        await injectFault(path: "/fixture/recommendations?page=1", status: 200, body: ["items": next])
+        await state.switchAccount(to: "acct_a")
+        let visible = state.recommendedVideos
+        XCTAssertEqual(visible.map(\.id), ["current", "allowed", "late", "movie"])
+        XCTAssertEqual(state.topShelfUpNext?.map(\.id), visible.map(\.id))
+        state.startPlayback(video: try XCTUnwrap(visible.first), queue: .recommended(visible))
+        state.handleLoungeCommand(.addVideo(videoID: "episode"))
+        await state.loadMoreRecommendations()
+        XCTAssertEqual(state.recommendedVideos.map(\.id), ["current", "allowed", "movie", "ordinary"])
+        XCTAssertEqual(state.activeQueue.map(\.id), ["current", "allowed", "movie"])
+        XCTAssertEqual(state.filterVideos(visible).map(\.id), ["current", "allowed", "movie"])
+        state.exitPlayback()
+        state.setHideMovies(true)
+        XCTAssertEqual(state.recommendedVideos.map(\.id), ["current", "allowed", "ordinary"])
+        await state.switchAccount(to: "acct_a")
+        XCTAssertTrue(state.recommendedVideos.contains { $0.id == "allowed" })
+        let signedOut = await state.signOutActiveAccount()
+        XCTAssertTrue(signedOut)
+        XCTAssertFalse(state.filterVideos(visible).contains { $0.id == "allowed" })
+        await resetFixture()
+    }
+
+    @MainActor func testHiddenHistoryKeepsProgressButNeverPublishesAnOffer() async throws {
+        let (state, _) = try await recommendationState()
+        await state.progressEngine.clearAccountProgress(accountID: "acct_a")
+        let first: [String: Any] = [
+            "id": "paid", "snippet": ["title": "Episode"], "fixtureWatch": ["resumeSeconds": 30],
+            "contentDetails": ["duration": "PT10M"]
+        ]
+        let offer = ["id": "paid", "fixtureAccess": "offer"]
+        await injectFault(path: "/fixture/history?page=0", status: 200, body: ["items": [first, offer], "nextPage": 1])
+        await injectFault(path: "/fixture/history?page=1", status: 200, body: ["items": [["id": "free"]]])
+        await state.switchAccount(to: "acct_a")
+        XCTAssertEqual(state.filterShelf(state.watchHistory).items.map(\.id), ["free"])
+        XCTAssertEqual(state.progressByVideoID["paid"]?.positionSeconds, 30)
+        XCTAssertFalse(state.continueWatchingVideos.contains { $0.id == "paid" })
+        XCTAssertFalse(state.topShelfContinueWatching.contains { $0.videoID == "paid" })
+        await state.progressEngine.clearAccountProgress(accountID: "acct_a")
+        await resetFixture()
+    }
+
     @MainActor func testRecommendedSkipsHiddenAndOverlappingPagesWithoutLosingTheCursor() async throws {
         let (state, defaults) = try await recommendationState()
         XCTAssertTrue(state.hideMovies)
@@ -1397,6 +1458,9 @@ final class YouTubeTVTests: XCTestCase {
             return try XCTUnwrap(YouTubeTVStreamResolver.stream(from: playback))
         }
         for height in [nil, 2160] {
+            let playback = YouTubeTVPlayback(videoID: "mixed", hlsManifest: .init(url: url, maxHeight: height),
+                                             formats: formats, expiresAt: Date().addingTimeInterval(600))
+            XCTAssertNil(YouTubeTVStreamResolver.startupSelection(playback, allowHDR: true))
             let stream = try await resolve(height).playbackOptions().stream(allowHDR: true)
             XCTAssertEqual(stream.playbackAsset?.url, url)
             XCTAssertTrue(stream.primaryFormat.isHLS)
@@ -1423,6 +1487,9 @@ final class YouTubeTVTests: XCTestCase {
         let options = await stream.playbackOptions()
         XCTAssertTrue(options.offersHDR)
         let sdr = try options.stream(allowHDR: false)
+        let sdrProbe = try XCTUnwrap(YouTubeTVStreamResolver.startupSelection(playback, allowHDR: false))
+        XCTAssertEqual(sdrProbe.video, sdr.primaryFormat.url)
+        XCTAssertEqual(sdrProbe.audio, sdr.separateAudio.first?.url)
         XCTAssertEqual(sdr.primaryFormat.url.lastPathComponent, "315")
         XCTAssertEqual(sdr.alternateFormats.map(\.id), ["codec-313", "codec-303"])
         XCTAssertEqual(sdr.separateAudio.map(\.url), [url])
@@ -1430,6 +1497,9 @@ final class YouTubeTVTests: XCTestCase {
         let standardOnly = await sdr.playbackOptions()
         XCTAssertFalse(standardOnly.offersHDR)
         let original = try options.stream(allowHDR: true)
+        let hdrProbe = try XCTUnwrap(YouTubeTVStreamResolver.startupSelection(playback, allowHDR: true))
+        XCTAssertEqual(hdrProbe.video, original.primaryFormat.url)
+        XCTAssertEqual(hdrProbe.audio, original.separateAudio.first?.url)
         XCTAssertEqual(original.primaryFormat.id, "codec-337")
         let onlyHDR = YouTubeTVPlayback(videoID: "hdr", formats: [audio, hdr], expiresAt: Date())
         let unavailable = try XCTUnwrap(YouTubeTVStreamResolver.stream(from: onlyHDR))
@@ -1452,6 +1522,12 @@ final class YouTubeTVTests: XCTestCase {
         let formats = [audio("ar", 350), audio("de", 320, preferred: true), audio("es", 200, original: true),
                        audio("en-US", 64), audio("en-US", 128)]
         let options = YouTubeTVStreamResolver.separateAudio(formats, language: "en-GB")
+        let video = YouTubeTVStreamFormat(id: "315", url: URL(string: "https://stream.example.invalid/4k")!,
+                                         content: .videoOnly, height: 2160, codecs: "vp9")
+        let playback = YouTubeTVPlayback(videoID: "mixed", hlsManifest: .init(url: video.url, maxHeight: 1080),
+                                         formats: formats + [video], expiresAt: Date().addingTimeInterval(600))
+        let probe = try XCTUnwrap(YouTubeTVStreamResolver.startupSelection(playback, allowHDR: false))
+        XCTAssertEqual(probe.audio, YouTubeTVStreamResolver.separateAudio(formats).first?.url)
         XCTAssertEqual(options.map(\.languageCode), ["en-US", "es", "de", "ar"])
         XCTAssertEqual(options.first?.url.lastPathComponent, "128")
         XCTAssertEqual(Set(options.map(\.id)).count, 4)

@@ -54,6 +54,13 @@ extension StreamResolver {
 
     public func prepare(videoID: String) async {}
 
+    func resolve(videoID: String, allowHDR: Bool,
+                 onFailure: @Sendable (YouTubeTVPlaybackFailure) -> Void) async throws -> ResolvedStream {
+        try await YouTubeTVStreamResolver.$startupAllowsHDR.withValue(allowHDR) {
+            try await resolve(videoID: videoID, preferredMaxHeight: 2160, onFailure: onFailure)
+        }
+    }
+
     public func resolve(videoID: String, preferredMaxHeight: Int,
                         onFailure: @Sendable (YouTubeTVPlaybackFailure) -> Void) async throws -> ResolvedStream {
         try await resolve(videoID: videoID, preferredMaxHeight: preferredMaxHeight)

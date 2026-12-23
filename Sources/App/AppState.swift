@@ -126,7 +126,8 @@ public final class SearchCatalog {
         }
     }
 
-    public func search(using browseClient: PublicYouTubeBrowseClient) {
+    public func search(using browseClient: PublicYouTubeBrowseClient,
+                       visible: @escaping ([YouTubeVideo]) -> [YouTubeVideo] = { $0 }) {
         searchTask?.cancel()
         generation += 1
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -155,6 +156,9 @@ public final class SearchCatalog {
                 } else {
                     results = .loaded(res.videos)
                 }
+                if res.continuationToken != nil, visible(res.videos).isEmpty {
+                    await loadMore(using: browseClient, visible: visible)
+                }
             } catch {
                 guard !Task.isCancelled else { return }
                 channels = []
@@ -181,11 +185,9 @@ public final class SearchCatalog {
             do {
                 let page = try await browseClient.fetchContinuation(endpoint: "search", token: token)
                 guard generation == started else { return }
-                continuationToken = page.continuationToken
+                continuationToken = page.continuationToken == token ? nil : page.continuationToken
                 var existing = results.items
-                var seen = Set(existing.map(\.id))
-                let added = page.videos.filter { seen.insert($0.id).inserted }
-                existing += added
+                let added = existing.appendUniqueVideos(page.videos)
                 if !existing.isEmpty {
                     results = .loaded(existing)
                 }
@@ -216,8 +218,7 @@ public struct RecommendationFeed: Equatable, Sendable {
 
     func videos(hidingMovies: Bool, matching isVisible: (YouTubeVideo) -> Bool) -> [YouTubeVideo] {
         var excluded = hidingMovies ? movieIDs : []
-        return page.videos.compactMap { item in
-            let video = YouTubeTVMapping.video(item)
+        return page.videos.map(YouTubeTVMapping.video).sharingAccess().compactMap { video in
             guard isVisible(video), excluded.insert(video.id).inserted else { return nil }
             return video
         }
@@ -251,6 +252,9 @@ public final class AppState {
     private let nativePlaybackEngine: PlaybackEngine
     private var alternatePlaybackEngine: PlaybackEngine?
     public let searchCatalog = SearchCatalog()
+    private let memberAccess = MemberVideoAccess()
+    // A shelf can omit the badge shown on another copy, including in watch history.
+    private var listingAccess: [String: YouTubeTVCardAccess] = [:]
 
     // Account & Configuration
     public private(set) var activeAccount: YouTubeTVAccount?
@@ -442,7 +446,11 @@ public final class AppState {
             client = FixtureYouTubeTVClient(baseURL: fixture, signedInAs: account)
         } else {
             client = YouTubeTV.client(YouTubeTVConfiguration(
-                playbackAccountPolicy: .accountFirst, diagnostic: ResolutionTiming.observe
+                playbackAccountPolicy: .accountFirst,
+                startupSelection: { playback in
+                    YouTubeTVStreamResolver.startupSelection(playback, allowHDR: YouTubeTVStreamResolver.startupAllowsHDR)
+                },
+                diagnostic: ResolutionTiming.observe
             ))
         }
         self.youTubeTV = client
@@ -635,6 +643,7 @@ public final class AppState {
         let active = try? await youTubeTV.activeAccount()
         let saved = (try? await youTubeTV.accounts()) ?? []
         guard generation == accountGeneration else { return }
+        memberAccess.reset(viewer: active?.id)
         activeAccount = active
         savedAccounts = saved
         await watchHistorySink?.accountChanged(to: activeAccount?.id)
@@ -734,7 +743,7 @@ public final class AppState {
     func setHideMovies(_ hide: Bool) {
         hideMovies = hide
         defaults.set(hide, forKey: "filter_hide_movies")
-        removeHiddenMoviesFromQueue()
+        removeUnavailableFromQueue()
         recommendationFiltersChanged()
     }
 
@@ -817,19 +826,39 @@ public final class AppState {
     }
 
     private func isVisible(_ video: YouTubeVideo) -> Bool {
-        !(hideShorts && video.matchesShortFilter || hideLiveContent && video.isLive)
+        guard !(hideShorts && video.matchesShortFilter || hideLiveContent && video.isLive) else { return false }
+        return isAvailable(video.id, access: video.access)
+    }
+
+    private func isAvailable(_ id: String, access: YouTubeTVCardAccess? = nil) -> Bool {
+        if access == .offer { return false }
+        switch listingAccess[id] ?? access {
+        case .offer: return false
+        case .membersOnly:
+            guard let account = activeAccount, !isChangingAccount, !isCompletingSignIn else { return false }
+            return memberAccess.allows(id, accountID: account.id, check: youTubeTV.canPlayMembersOnlyVideo)
+        case nil: return true
+        }
+    }
+
+    /// Keep restrictions shared by overlapping listings. A public listing never establishes
+    /// whether the signed-in viewer can watch.
+    private func rememberAccess(in videos: [YouTubeVideo]) {
+        for video in videos {
+            guard let access = video.access, listingAccess[video.id] != .offer else { continue }
+            listingAccess[video.id] = access
+        }
     }
 
     public func filterVideos(_ videos: [YouTubeVideo]) -> [YouTubeVideo] {
-        guard hideShorts || hideLiveContent else { return videos }
-        return videos.filter { isVisible($0) }
+        videos.sharingAccess().filter { isVisible($0) }
     }
 
     public func filterShelf(_ state: ShelfLoadState<YouTubeVideo>) -> ShelfLoadState<YouTubeVideo> {
         guard case .loaded(let items) = state else { return state }
         let filtered = filterVideos(items)
         if filtered.isEmpty && !items.isEmpty {
-            return .empty(reason: "Filtered out by Hide Shorts / Hide Live settings.")
+            return .empty(reason: "No videos match your filters or are available to watch.")
         }
         return .loaded(filtered)
     }
@@ -964,6 +993,8 @@ public final class AppState {
 
     /// Only after a successful change, never when restoring the saved account at launch.
     private func clearAccountState() {
+        memberAccess.reset(viewer: nil)
+        listingAccess.removeAll()
         accountGeneration += 1
         loadGeneration += 1
         if case .playlist = homeDestination {
@@ -1049,6 +1080,7 @@ public final class AppState {
         let start = Date()
         do {
             let videos = try await publicBrowseClient.fetchCategoryVideos(category, forceRefresh: true)
+            rememberAccess(in: videos)
             browseShelves[category] = videos.isEmpty
                 ? .empty(reason: "No videos available in \(category.chipTitle) right now.")
                 : .loaded(videos)
@@ -1195,7 +1227,7 @@ public final class AppState {
             do {
                 let likedPage = try await likedTask.value
                 guard gen == loadGeneration else { return }
-                notePlaces(in: likedPage.videos, from: asked)
+                notePlaces(in: likedPage.videos, from: asked, signedInPage: true)
                 let liked = likedPage.videos.map(YouTubeTVMapping.video)
                 debugLog.record(.likedVideos, .succeeded)
                 likedVideosShelf = liked.isEmpty
@@ -1228,7 +1260,7 @@ public final class AppState {
                 subscribedChannels = channels.map(YouTubeTVMapping.channel)
                 let latestPage = try await subscriptionsTask.value
                 guard gen == loadGeneration else { return }
-                notePlaces(in: latestPage.videos, from: asked)
+                notePlaces(in: latestPage.videos, from: asked, signedInPage: true)
                 let latest = latestPage.videos.map(YouTubeTVMapping.video)
                 debugLog.record(.subscriptions, .succeeded)
                 subscriptionsShelf = latest.isEmpty
@@ -1264,12 +1296,12 @@ public final class AppState {
         do {
             let page = try await task.value
             guard generation == loadGeneration else { return }
-            notePlaces(in: page.videos, from: asked)
+            notePlaces(in: page.videos, from: asked, signedInPage: true)
             debugLog.record(.recommendations, .succeeded)
             homeRecommendations = page.items.isEmpty && page.continuation == nil
                 ? .empty(reason: "No recommendations right now.")
                 : .loaded([RecommendationFeed(page: page)])
-            removeHiddenMoviesFromQueue()
+            removeUnavailableFromQueue()
             if recommendedVideos.isEmpty { await loadMoreRecommendations() }
         } catch {
             guard generation == loadGeneration else { return }
@@ -1287,6 +1319,7 @@ public final class AppState {
         do {
             let videos = try await task.value
             guard generation == loadGeneration else { return }
+            rememberAccess(in: videos)
             browseShelves[category] = videos.isEmpty
                 ? .empty(reason: "No videos available in \(category.chipTitle) right now.")
                 : .loaded(videos)
@@ -1337,7 +1370,7 @@ public final class AppState {
                 let shown = Set(recommendedVideos.map(\.id))
                 feed.append(more, after: continuation)
                 homeRecommendations = .loaded([feed])
-                removeHiddenMoviesFromQueue()
+                removeUnavailableFromQueue()
                 resetRecommendationPageRetry()
                 if recommendedVideos.contains(where: { !shown.contains($0.id) }) {
                     pagesWithoutNewRecommendations = 0
@@ -1456,9 +1489,9 @@ public final class AppState {
             var page = try await youTubeTV.watchHistory()
             guard generation == watchHistoryGeneration else { return }
             var seen = Set<String>()
-            let first = page.videos.filter { seen.insert($0.id).inserted }
-            notePlaces(in: first, from: asked)
-            var videos = first.map(YouTubeTVMapping.video)
+            noteHistoryPage(page.videos, from: asked, seen: &seen, signedInPage: true)
+            var videos: [YouTubeVideo] = []
+            _ = videos.appendUniqueVideos(page.videos.map(YouTubeTVMapping.video))
             // A part can hold nothing this app shows and still lead to more: the list starts at
             // the first part that shows a video, or is empty when the history ends without one.
             var followed = Set<YouTubeTVContinuation>()
@@ -1466,9 +1499,8 @@ public final class AppState {
                 asked = pageRequest()
                 page = try await youTubeTV.loadMore(next)
                 guard generation == watchHistoryGeneration else { return }
-                let unique = page.videos.filter { seen.insert($0.id).inserted }
-                notePlaces(in: unique, from: asked)
-                videos += unique.map(YouTubeTVMapping.video)
+                noteHistoryPage(page.videos, from: asked, seen: &seen)
+                _ = videos.appendUniqueVideos(page.videos.map(YouTubeTVMapping.video))
             }
             watchHistoryList += 1
             watchHistoryFollowed = followed
@@ -1511,14 +1543,13 @@ public final class AppState {
                 let more = try await youTubeTV.loadMore(continuation)
                 guard list == watchHistoryList else { return }
                 followed.insert(continuation)
-                let unique = more.videos.filter { seen.insert($0.id).inserted }
-                notePlaces(in: unique, from: asked)
-                added += unique.map(YouTubeTVMapping.video)
+                noteHistoryPage(more.videos, from: asked, seen: &seen)
+                _ = added.appendUniqueVideos(more.videos.map(YouTubeTVMapping.video))
                 next = more.continuation.flatMap { followed.contains($0) ? nil : $0 }
                 guard filterVideos(added).allSatisfy({ listed.contains($0.id) }), let next else { break }
                 continuation = next
             }
-            accountHistory += added
+            _ = accountHistory.appendUniqueVideos(added)
             showPlaces(historyLoaded: true)
             watchHistoryContinuation = next
             watchHistoryFollowed = followed
@@ -1636,7 +1667,9 @@ public final class AppState {
         let (header, uploads) = await (metadata, listing)
         try Task.checkCancellation()
         guard !isChangingAccount, generation == accountGeneration else { throw CancellationError() }
-        return YouTubeTVMapping.channelPage(channel, header: header, uploads: uploads)
+        let page = YouTubeTVMapping.channelPage(channel, header: header, uploads: uploads)
+        rememberAccess(in: page.videos ?? [])
+        return page
     }
 
     func moreUploads(_ continuation: String, for channel: YouTubeChannel) async throws
@@ -1646,7 +1679,9 @@ public final class AppState {
         let page = try await youTubeTV.uploads(id: channel.id, continuation: continuation)
         try Task.checkCancellation()
         guard !isChangingAccount, generation == accountGeneration else { throw CancellationError() }
-        return (YouTubeTVMapping.videos(page.cards, owner: channel), page.continuation)
+        let videos = YouTubeTVMapping.videos(page.cards, owner: channel)
+        rememberAccess(in: videos)
+        return (videos, page.continuation)
     }
 
     /// Signed-in cards often name the channel without its ID. Share one lookup per missing owner.
@@ -1693,8 +1728,11 @@ public final class AppState {
     }
 
     public func prefetchThumbnails(for videos: [YouTubeVideo]) {
-        let urls = videos.prefix(12).compactMap { $0.thumbnailURL.flatMap(URL.init(string:)) }
-        Task { await ImagePipeline.shared.prefetch(urls: urls, maxPixelSize: ArtworkSize.thumbnail) }
+        // Do not request artwork or trigger eligibility checks for hidden listings.
+        let urls = videos.lazy.filter { $0.access == nil && self.listingAccess[$0.id] == nil }
+            .prefix(12).compactMap { $0.thumbnailURL.flatMap(URL.init(string:)) }
+        let batch = Array(urls)
+        Task { await ImagePipeline.shared.prefetch(urls: batch, maxPixelSize: ArtworkSize.thumbnail) }
     }
 
     // MARK: - Playback Lifecycle
@@ -1728,6 +1766,7 @@ public final class AppState {
     @discardableResult
     private func beginPreparation(_ video: YouTubeVideo, owner: UUID, start: Double? = nil) -> Bool {
         guard !video.isLive, video.durationSeconds > 0, !isChangingAccount, !isCompletingSignIn,
+              isAvailable(video.id, access: video.access),
               nativePlaybackEngine is AVPlayerPlaybackEngine else { return false }
         preparation = PlaybackPreparation(
             video: video, accountID: activeAccount?.id, accountGeneration: accountGeneration, owner: owner,
@@ -1784,14 +1823,17 @@ public final class AppState {
         }
     }
 
-    // Paging can identify a movie after Details opens or playback starts. Keep the current
-    // video in place and leave items added explicitly from a phone alone.
-    private func removeHiddenMoviesFromQueue() {
-        guard hideMovies, isRecommendationQueue, let feed = homeRecommendations.items.first else { return }
-        var hidden = feed.movieIDs.subtracting(phoneQueueIDs)
-        if let activeVideo { hidden.remove(activeVideo.id) }
-        guard !hidden.isEmpty else { return }
-        activeQueue.removeAll { hidden.contains($0.id) }
+    // Paging can reveal a restriction after Details opens. Preserve the current video.
+    // A phone request can override Hide Movies, but cannot grant membership.
+    private func removeUnavailableFromQueue() {
+        guard !activeQueue.isEmpty else { return }
+        let movies = isRecommendationQueue && hideMovies ? homeRecommendations.items.first?.movieIDs ?? [] : []
+        let previous = activeQueue.count
+        activeQueue = activeQueue.filter { video in
+            video.id == activeVideo?.id || (isAvailable(video.id, access: video.access)
+                && (!movies.contains(video.id) || phoneQueueIDs.contains(video.id)))
+        }
+        guard previous != activeQueue.count else { return }
         if playbackStage == .playback { prepareNextInQueue() }
     }
 
@@ -1841,9 +1883,9 @@ public final class AppState {
             phoneQueueIDs = []
         case .current: break
         }
-        activeQueue = activeQueue.filter { $0.id == video.id || isVisible($0) }
+        activeQueue = activeQueue.sharingAccess().filter { $0.id == video.id || isVisible($0) }
         setPlayingVideo(video)
-        removeHiddenMoviesFromQueue()
+        removeUnavailableFromQueue()
         activeStream = nil
         chosenQualityLabel = nil
         activeSponsorSegments = []
@@ -1911,7 +1953,7 @@ public final class AppState {
                     resolved = source.resolved
                 } else {
                     installingPreparedPlayer = false
-                    resolved = try await streamResolver.resolve(videoID: video.id, preferredMaxHeight: 2160) { report in
+                    resolved = try await streamResolver.resolve(videoID: video.id, allowHDR: allowHDR) { report in
                         failure.withLock { $0 = report }
                     }
                 }
@@ -2447,13 +2489,16 @@ public final class AppState {
         ProfileTrace.event("firstFrame", ["ms": ms])
         let resolveMs = lastResolveMs ?? 0
         let libraryMs = activeStream?.resolveLatencyMs
-        let engineName = activeStream?.resolverEngine ?? "avplayer"
+        let mpvTiming = (playbackEngine as? MPVPlaybackEngine)?.startupTiming
+        let engineName = mpvTiming == nil ? "avplayer" : "mpv"
         Task {
             await DiagnosticsTrace.shared.recordPlayback(
                 resolveMs: resolveMs,
                 libraryMs: libraryMs,
                 firstFrameMs: ms,
-                engine: engineName
+                engine: engineName,
+                engineMs: engineMs,
+                mpv: mpvTiming
             )
         }
         prepareNextInQueue()
@@ -2486,12 +2531,28 @@ public final class AppState {
         await refreshSavedPlaces()
     }
 
+    // Preserve the first watch position while using access badges from every occurrence.
+    private func noteHistoryPage(_ videos: [YouTubeTVVideo], from request: PageRequest,
+                                 seen: inout Set<String>, signedInPage: Bool = false) {
+        let first = videos.filter { seen.insert($0.id).inserted }
+        notePlaces(in: videos, from: request, signedInPage: signedInPage, progress: first)
+    }
+
     /// Notes the place YouTube has for the account in each of a page's videos, and shows it on
     /// the cards where it is the newer one. A page asked for under another account than the one
     /// now in use says nothing about this one.
-    private func notePlaces(in videos: [YouTubeTVVideo], from request: PageRequest) {
-        guard activeAccount != nil, request.accountGeneration == accountGeneration else { return }
-        guard accountPlaces.note(videos, requestedAt: request.at) else { return }
+    private func notePlaces(in videos: [YouTubeTVVideo], from request: PageRequest,
+                            signedInPage: Bool = false, progress: [YouTubeTVVideo]? = nil) {
+        guard let accountID = activeAccount?.id, request.accountGeneration == accountGeneration else { return }
+        for video in videos {
+            guard let access = video.access, listingAccess[video.id] != .offer else { continue }
+            listingAccess[video.id] = access
+            // Catalog endpoints that can fall back to a public response carry no proof of access.
+            if signedInPage, access == .membersOnly, let allowed = video.isPlayable {
+                memberAccess.record(allowed, videoID: video.id, accountID: accountID)
+            }
+        }
+        guard accountPlaces.note(progress ?? videos, requestedAt: request.at) else { return }
         showPlaces()
         if let accountID = activeAccount?.id {
             let places = accountPlaces
@@ -2523,7 +2584,11 @@ public final class AppState {
         let ids = Set(continueWatching.map(\.videoID))
         let catalog = Dictionary((allBrowseVideos + subscriptionsShelf.items + likedVideosShelf.items + customHomePlaylistShelf.items)
             .map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        return filterVideos(watchHistory.items.filter { ids.contains($0.id) }.map { catalog[$0.id] ?? $0 })
+        return filterVideos(watchHistory.items.filter { ids.contains($0.id) }.map { item in
+            var video = catalog[item.id] ?? item
+            if video.access == nil || item.access == .offer { video.access = item.access }
+            return video
+        })
     }
 
     // MARK: - Links From Outside & the Top Shelf
@@ -2594,14 +2659,20 @@ public final class AppState {
         _ = saved.wait(timeout: .now() + 1)
     }
 
+    var availableContinueWatching: [WatchProgressRecord] {
+        continueWatching.filter { isAvailable($0.videoID) }
+    }
+
     /// Continue Watching for the Top Shelf: the saved list, with the video now playing first at
     /// the place it has reached, because its saved place can be some seconds old.
     var topShelfContinueWatching: [WatchProgressRecord] {
+        let available = availableContinueWatching
         // The floor the saved list has too: a video only just started is not one to continue.
-        guard let video = activeVideo, let (position, duration) = playbackPlace, position >= 5 else {
-            return continueWatching
+        guard let video = activeVideo, isAvailable(video.id, access: video.access),
+              let (position, duration) = playbackPlace, position >= 5 else {
+            return available
         }
-        let others = continueWatching.filter { $0.videoID != video.id }
+        let others = available.filter { $0.videoID != video.id }
         guard !WatchProgressEngine.isCompleted(position: position, duration: duration) else { return others }
         let playing = WatchProgressRecord(
             accountID: "",
@@ -2710,7 +2781,7 @@ public final class AppState {
         }
         switch command {
         case .setPlaylist(let videoID, let currentTime, let listID):
-            guard !videoID.isEmpty else { return }
+            guard !videoID.isEmpty, isAvailable(videoID) else { return }
             recordRemoteEvent(RecordedRemoteEvent(channel: "Lounge", name: "setPlaylist"))
             let video = lookupKnownVideo(id: videoID) ?? YouTubeVideo(id: videoID, title: videoID, channelTitle: "YouTube")
             let playlist = listID.flatMap { $0.isEmpty ? nil : $0 }
@@ -2730,7 +2801,7 @@ public final class AppState {
             startPlayback(video: video, queue: .current, explicitStartPosition: currentTime)
 
         case .addVideo(let videoID):
-            guard !videoID.isEmpty else { return }
+            guard !videoID.isEmpty, isAvailable(videoID) else { return }
             recordRemoteEvent(RecordedRemoteEvent(channel: "Lounge", name: "addVideo"))
             phoneQueueIDs.insert(videoID)
             if !activeQueue.contains(where: { $0.id == videoID }) {

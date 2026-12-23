@@ -66,10 +66,22 @@ public actor DiagnosticsTrace {
         public let durationMs: Int
     }
 
+    /// Offsets from this file's loadfile command. A prepared file can finish loading
+    /// or restart before claimMs. A direct start has no claim checkpoint.
+    public struct MPVTiming: Codable, Sendable {
+        public internal(set) var fileLoadedMs: Int?
+        public internal(set) var firstRestartMs: Int?
+        public internal(set) var claimMs: Int?
+        public internal(set) var visibleMs: Int?
+    }
+
     public struct PlaybackSample: Codable, Sendable {
         public let resolveMs: Int
         public let libraryMs: Int?
         public let firstFrameMs: Int
+        /// Engine load or promotion to the first visible refresh.
+        public let engineMs: Int?
+        public let mpv: MPVTiming?
         public let engine: String
         public let timestamp: Date
     }
@@ -157,12 +169,15 @@ public actor DiagnosticsTrace {
         flush()
     }
 
-    public func recordPlayback(resolveMs: Int, libraryMs: Int? = nil, firstFrameMs: Int, engine: String) {
+    public func recordPlayback(resolveMs: Int, libraryMs: Int? = nil, firstFrameMs: Int, engine: String,
+                               engineMs: Int? = nil, mpv: MPVTiming? = nil) {
         doc.recentPlayback.append(
             PlaybackSample(
                 resolveMs: resolveMs,
                 libraryMs: libraryMs,
                 firstFrameMs: firstFrameMs,
+                engineMs: engineMs,
+                mpv: engine == "mpv" ? mpv : nil,
                 engine: ["avplayer", "mpv", "youtubetvkit", "on-device-hls"].contains(engine) ? engine : "other",
                 timestamp: Date()
             )

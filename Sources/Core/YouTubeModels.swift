@@ -27,6 +27,8 @@ public struct YouTubeVideo: Identifiable, Hashable, Codable, Sendable {
     /// Preserve unknown or newer core classifications separately from the two display filters.
     var contentKind: String?
     var contentKindSource: String?
+    /// Listing metadata only. Viewer access is checked in memory for the current account.
+    var access: YouTubeTVCardAccess?
 
     public init(
         id: String,
@@ -130,6 +132,32 @@ public struct YouTubeVideo: Identifiable, Hashable, Codable, Sendable {
             return String(format: "%d:%02d:%02d", h, m, s)
         }
         return String(format: "%d:%02d", m, s)
+    }
+}
+
+extension Array where Element == YouTubeVideo {
+    /// A later listing can carry the only access badge. Keep the first card's order and progress.
+    func sharingAccess() -> Self {
+        var gates: [String: YouTubeTVCardAccess] = [:]
+        for video in self where gates[video.id] != .offer {
+            if let access = video.access { gates[video.id] = access }
+        }
+        guard !gates.isEmpty else { return self }
+        return map { video in
+            guard let gate = gates[video.id] else { return video }
+            var copy = video
+            copy.access = gate
+            return copy
+        }
+    }
+
+    mutating func appendUniqueVideos(_ page: Self) -> Self {
+        let oldCount = count
+        var seen = Set(map(\.id))
+        self = (self + page).sharingAccess().enumerated().compactMap { index, video in
+            index < oldCount || seen.insert(video.id).inserted ? video : nil
+        }
+        return Array(dropFirst(oldCount))
     }
 }
 

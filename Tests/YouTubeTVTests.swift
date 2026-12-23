@@ -589,10 +589,14 @@ final class YouTubeTVTests: XCTestCase {
         await injectFault(path: "/fixture/recommendations?page=3", status: 503)
         await injectFault(path: "/fixture/recommendations?page=4", status: 200, body: ["items": [["id": "next"]]])
         await state.switchAccount(to: "acct_a")
+        state.setHideLiveContent(true)
+        await state.loadMoreRecommendations()
         await injectFault(path: "/fixture/recommendations?page=3", status: 200, body: ["items": [movie], "nextPage": 4])
         for _ in 0..<60 where state.hasMoreRecommendations && !state.recommendationPagingStopped {
             try await Task.sleep(for: .milliseconds(50))
         }
+        let attempts = await requestCount("/fixture/recommendations")
+        XCTAssertEqual(attempts, 5, "Four pages and one retry, even if filters and focus change during backoff")
         XCTAssertEqual(state.recommendationPageStop, .noNewVideos)
         XCTAssertTrue(state.recommendedVideos.isEmpty)
         await state.loadMoreRecommendations(viewerRetry: true)
@@ -677,7 +681,7 @@ final class YouTubeTVTests: XCTestCase {
         state.setSponsorBlockEnabled(false)
         state.setHideMovies(true)
         await injectFault(path: "/fixture/recommendations?page=0", status: 200,
-                          body: ["items": [["id": "current"], ["id": "film"]], "nextPage": 1])
+                          body: ["items": [["id": "current"], ["id": "film"], ["id": "unrelated"]], "nextPage": 1])
         await injectFault(path: "/fixture/recommendations?page=1", status: 200,
                           body: ["items": [["id": "film", "fixtureContentKind": "movie"]]])
         await state.switchAccount(to: "acct_a")
@@ -685,7 +689,7 @@ final class YouTubeTVTests: XCTestCase {
         state.startPlayback(video: try XCTUnwrap(queue.first), queue: .recommended(queue))
         defer { state.exitPlayback() }
         await state.loadMoreRecommendations()
-        XCTAssertEqual(state.activeQueue.map(\.id), ["current"])
+        XCTAssertEqual(state.activeQueue.map(\.id), ["current", "unrelated"])
         state.handleLoungeCommand(.setPlaylist(videoID: "film", currentTime: 0, listID: nil))
         state.handleLoungeCommand(.addVideo(videoID: "next"))
         XCTAssertEqual(state.activeVideo?.id, "film")
@@ -693,7 +697,13 @@ final class YouTubeTVTests: XCTestCase {
         state.handleLoungeCommand(.next)
         XCTAssertEqual(state.activeVideo?.id, "next")
         XCTAssertEqual(state.activeQueue.map(\.id), ["current", "film", "next"])
-        XCTAssertEqual(state.recommendedVideos.map(\.id), ["current"])
+        XCTAssertEqual(state.recommendedVideos.map(\.id), ["current", "unrelated"])
+
+        state.startPlayback(video: queue[0], queue: queue)
+        state.handleLoungeCommand(.addVideo(videoID: "unrelated"))
+        state.handleLoungeCommand(.setPlaylist(videoID: "new", currentTime: 0, listID: nil))
+        state.handleLoungeCommand(.next)
+        XCTAssertEqual(state.activeVideo?.id, "unrelated", "Keep a phone addition even when it was also in the local queue")
         await resetFixture()
     }
 

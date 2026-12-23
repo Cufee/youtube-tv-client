@@ -136,16 +136,20 @@ struct HomeView: View {
         appState.recommendationPagingStopped || (isRetryingRecommendationPage && appState.isLoadingMoreRecommendations)
     }
 
-    // An overlapping page can identify a movie after its card has taken focus or opened the rail.
-    private func preserveRecommendationFocus(from old: [String], to new: [String]) {
-        guard let focusModel, let id = focusModel.focused ?? focusModel.returnFocus,
-              let index = old.firstIndex(of: id), !new.contains(id) else { return }
+    private func preserveRecommendationFocus(from old: [String], to new: [String], showTopics: Bool, showsContinueWatching: Bool) {
+        guard let focusModel, let id = focusModel.focused ?? focusModel.returnFocus, !new.contains(id) else { return }
         let target: String
         if id == Self.recommendationsPageRetryID {
             let seen = Set(old)
             target = new.first(where: { !seen.contains($0) }) ?? new[new.count - 1]
-        } else {
+        } else if let index = old.firstIndex(of: id) {
             target = new[min(index, new.count - 1)]
+        } else {
+            // A retry may finish while the viewer is browsing any of the fallback shelves.
+            guard old.first != new.first, details == nil, selectedChannel == nil else { return }
+            let stays = id.hasPrefix("card_continue_watching_") ? showsContinueWatching : showTopics
+            guard !stays else { return }
+            target = new[0]
         }
         if focusModel.focused == id && !railHasFocus {
             focusModel.request(target)
@@ -161,8 +165,8 @@ struct HomeView: View {
         let showTopics = emptyGrid && (!appState.hasMoreRecommendations || appState.hasRecommendationPageFailure || showsRecommendationAction)
         let showsContinueWatching = (emptyGrid && appState.selectedHomeCategory == nil) || (isHomeTab && !showTopics)
         let cards = videos.map { RowGroupedVideoGrid.itemID(gridID: Self.recommendationsGridID, videoID: $0.id) }
-        let controls = cards + (showsRecommendationAction ? [Self.recommendationsPageRetryID] : [])
         let fallback = showTopics ? "home_chip_all" : "home_recommendations_loading"
+        let controls = (cards.isEmpty ? [fallback] : cards) + (showsRecommendationAction ? [Self.recommendationsPageRetryID] : [])
         PageScroll(rowModel: pageRows) {
             // The topics are the page's first row and scroll away with it, as a tvOS top bar
             // does: focus on them brings the page back to its start.
@@ -233,7 +237,9 @@ struct HomeView: View {
             focusModel?.request(id)
             focusAfterPlayer = id
         })
-        .onChange(of: controls.isEmpty ? [fallback] : controls, preserveRecommendationFocus)
+        .onChange(of: controls) { old, new in
+            preserveRecommendationFocus(from: old, to: new, showTopics: showTopics, showsContinueWatching: showsContinueWatching)
+        }
         .onChange(of: nextRecommendationFocus) { _, id in
             guard let id else { return }
             nextRecommendationFocus = nil
@@ -245,12 +251,6 @@ struct HomeView: View {
             guard showing, !railHasFocus else { return }
             if showsContinueWatching, focusModel?.focused?.hasPrefix("card_continue_watching_") == true { return }
             allChipFocused = true
-        }
-        .onChange(of: cards.first ?? fallback) { _, entry in
-            guard railHasFocus, details == nil, selectedChannel == nil,
-                  let id = focusModel?.returnFocus, !controls.contains(id) else { return }
-            let stays = id.hasPrefix("card_continue_watching_") ? showsContinueWatching : showTopics
-            if !stays { focusModel?.returnInstead(of: id, to: entry) }
         }
     }
 

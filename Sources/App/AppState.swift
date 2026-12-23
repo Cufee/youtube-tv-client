@@ -355,7 +355,8 @@ public final class AppState {
     /// A phone can control playback before the player appears.
     @ObservationIgnored weak var playerControls: PlayerUIModel?
     public var activeQueue: [YouTubeVideo] = []
-    private var queuedRecommendationIDs: Set<String> = []
+    private var isRecommendationQueue = false
+    private var phoneQueueIDs: Set<String> = []
     public var activeStream: ResolvedStream?
     /// The Quality menu's choice for a video played one file at a time; nil is Auto.
     public var chosenQualityLabel: String?
@@ -727,7 +728,7 @@ public final class AppState {
     }
 
     private func recommendationFiltersChanged() {
-        guard hasMoreRecommendations else { return }
+        guard hasMoreRecommendations, recommendationPageRetry == nil else { return }
         pagesWithoutNewRecommendations = 0
         if recommendationPageStop == .noNewVideos { recommendationPageStop = nil }
         let generation = loadGeneration
@@ -963,7 +964,7 @@ public final class AppState {
         searchCatalog.suggest(using: publicBrowseClient)
         if activeVideo != nil { exitPlayback() }
         activeQueue = []
-        queuedRecommendationIDs = []
+        phoneQueueIDs = []
         recordedRemoteEvents = []
         #if os(macOS)
         TopShelfPublisher.shared?.clearAccount()
@@ -1299,7 +1300,8 @@ public final class AppState {
     }
 
     public func loadMoreRecommendations(viewerRetry: Bool = false) async {
-        guard !isLoadingMoreRecommendations, viewerRetry || !recommendationPagingStopped else { return }
+        guard !isLoadingMoreRecommendations, recommendationPageRetry == nil,
+              viewerRetry || !recommendationPagingStopped else { return }
         guard var feed = homeRecommendations.items.first, feed.continuation != nil else { return }
         let gen = loadGeneration
         let isRetry = hasRecommendationPageFailure
@@ -1360,7 +1362,6 @@ public final class AppState {
             Task { await DiagnosticsTrace.shared.addNote("recommendations stopped paging") }
             return
         }
-        guard recommendationPageRetry == nil else { return }
         let seconds = recommendationPageFailures > 4 ? 10 : 1 << (recommendationPageFailures - 1)
         recommendationPageRetry = Task { [weak self] in
             try? await Task.sleep(for: .seconds(seconds))
@@ -1714,12 +1715,11 @@ public final class AppState {
     // Paging can identify a movie after Details opens or playback starts. Keep the current
     // video in place and leave items added explicitly from a phone alone.
     private func removeHiddenMoviesFromQueue() {
-        guard hideMovies, !queuedRecommendationIDs.isEmpty, let feed = homeRecommendations.items.first else { return }
-        var hidden = queuedRecommendationIDs.intersection(feed.movieIDs)
+        guard hideMovies, isRecommendationQueue, let feed = homeRecommendations.items.first else { return }
+        var hidden = feed.movieIDs.subtracting(phoneQueueIDs)
         if let activeVideo { hidden.remove(activeVideo.id) }
         guard !hidden.isEmpty else { return }
         activeQueue.removeAll { hidden.contains($0.id) }
-        queuedRecommendationIDs.subtract(hidden)
     }
 
     public func startPlayback(video: YouTubeVideo, queue: [YouTubeVideo] = [], explicitStartPosition: Double? = nil) {
@@ -1753,11 +1753,13 @@ public final class AppState {
         case .videos(let videos, let listID):
             activeQueue = videos
             loungeListID = listID
-            queuedRecommendationIDs = []
+            isRecommendationQueue = false
+            phoneQueueIDs = []
         case .recommended(let videos):
             activeQueue = videos
             loungeListID = nil
-            queuedRecommendationIDs = Set(videos.map(\.id))
+            isRecommendationQueue = true
+            phoneQueueIDs = []
         case .current: break
         }
         activeQueue = activeQueue.filter { $0.id == video.id || isVisible($0) }
@@ -2045,7 +2047,8 @@ public final class AppState {
         playerSnapshot = PlaybackSnapshot()
         activeVideo = nil
         activeQueue = []
-        queuedRecommendationIDs = []
+        isRecommendationQueue = false
+        phoneQueueIDs = []
         activeStream = nil
         playbackOptions = nil
         activeSponsorSegments = []
@@ -2567,17 +2570,21 @@ public final class AppState {
                 startPlayback(video: video, queue: .videos([video], listID: playlist), explicitStartPosition: currentTime)
                 return
             }
-            queuedRecommendationIDs.remove(videoID)
+            phoneQueueIDs.insert(videoID)
             if !activeQueue.contains(where: { $0.id == videoID }) {
-                let current = activeQueue.firstIndex { $0.id == activeVideo?.id }
-                activeQueue.insert(video, at: current.map { $0 + 1 } ?? 0)
+                let next = activeQueue.firstIndex { $0.id == activeVideo?.id }.map { $0 + 1 } ?? 0
+                // A new cast outside a playlist replaces the TV's upcoming videos, not the phone's.
+                if playlist == nil {
+                    activeQueue[next...].removeAll { !phoneQueueIDs.contains($0.id) }
+                }
+                activeQueue.insert(video, at: next)
             }
             startPlayback(video: video, queue: .current, explicitStartPosition: currentTime)
 
         case .addVideo(let videoID):
             guard !videoID.isEmpty else { return }
             recordRemoteEvent(RecordedRemoteEvent(channel: "Lounge", name: "addVideo"))
-            queuedRecommendationIDs.remove(videoID)
+            phoneQueueIDs.insert(videoID)
             if !activeQueue.contains(where: { $0.id == videoID }) {
                 let video = lookupKnownVideo(id: videoID) ?? YouTubeVideo(id: videoID, title: videoID, channelTitle: "YouTube")
                 activeQueue.append(video)

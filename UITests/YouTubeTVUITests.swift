@@ -837,7 +837,7 @@ final class YouTubeTVUITests: XCTestCase {
 
         injectFault(#"{"clear":true}"#)
         XCTAssertTrue(app.buttons["grid_home_recommendations_vid_rec_01"].waitForExistence(timeout: 12))
-        expectFocus(app, "grid_home_recommendations_", "Recommendations take focus when the retry succeeds")
+        expectFocus(app, "grid_home_recommendations_vid_rec_01", "The first recommendation takes focus when the retry succeeds")
         XCTAssertEqual(requestCount("/fixture/recommendations?page=0"), 1)
     }
 

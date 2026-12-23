@@ -24,7 +24,7 @@ struct HomeRootView: View {
 struct HomeView: View {
     private struct DetailSelection: Hashable {
         let video: YouTubeVideo
-        let queue: [YouTubeVideo]
+        let queue: PlaybackQueue
     }
 
     @Bindable var appState: AppState
@@ -251,7 +251,7 @@ struct HomeView: View {
                 progressLookup: { appState.progressByVideoID[$0] },
                 onSelect: { appState.startPlayback(video: $0, queue: continueWatching) },
                 onPlayImmediate: { appState.startPlayback(video: $0, queue: continueWatching) },
-                onOpenDetails: { details = DetailSelection(video: $0, queue: continueWatching) },
+                onOpenDetails: { details = DetailSelection(video: $0, queue: .videos(continueWatching)) },
                 onOpenChannel: { selectedChannel = $0 },
                 onRetry: { Task { await appState.refreshContinueWatchingOnly() } }
             )
@@ -284,7 +284,7 @@ struct HomeView: View {
                 progressLookup: { appState.progressByVideoID[$0] },
                 onSelect: { appState.startPlayback(video: $0, queue: subs.items) },
                 onPlayImmediate: { appState.startPlayback(video: $0, queue: subs.items) },
-                onOpenDetails: { details = DetailSelection(video: $0, queue: subs.items) },
+                onOpenDetails: { details = DetailSelection(video: $0, queue: .videos(subs.items)) },
                 onOpenChannel: { selectedChannel = $0 },
                 onRetry: { Task { await appState.refreshAllShelves() } }
             )
@@ -361,7 +361,7 @@ struct HomeView: View {
                 },
                 onOpenDetails: {
                     chosenFromFeed.insert($0.id)
-                    details = DetailSelection(video: $0, queue: feed)
+                    details = DetailSelection(video: $0, queue: .videos(feed))
                 },
                 onOpenChannel: { selectedChannel = $0 }
             )
@@ -459,9 +459,9 @@ struct HomeView: View {
                 gridID: Self.recommendationsGridID,
                 videos: videos,
                 progressLookup: { appState.progressByVideoID[$0] },
-                onSelect: { appState.startPlayback(video: $0, queue: videos) },
-                onPlayImmediate: { appState.startPlayback(video: $0, queue: videos) },
-                onOpenDetails: { details = DetailSelection(video: $0, queue: videos) },
+                onSelect: { appState.startPlayback(video: $0, queue: .recommended(videos)) },
+                onPlayImmediate: { appState.startPlayback(video: $0, queue: .recommended(videos)) },
+                onOpenDetails: { details = DetailSelection(video: $0, queue: .recommended(videos)) },
                 onOpenChannel: { selectedChannel = $0 },
                 onFocus: { video in
                     guard appState.hasMoreRecommendations, nearEnd.contains(video.id) else { return }
@@ -490,7 +490,7 @@ struct HomeView: View {
                 progressLookup: { appState.progressByVideoID[$0] },
                 onSelect: { appState.startPlayback(video: $0, queue: videos) },
                 onPlayImmediate: { appState.startPlayback(video: $0, queue: videos) },
-                onOpenDetails: { details = DetailSelection(video: $0, queue: videos) },
+                onOpenDetails: { details = DetailSelection(video: $0, queue: .videos(videos)) },
                 onOpenChannel: { selectedChannel = $0 }
             )
         case .empty(let reason):
@@ -659,7 +659,7 @@ struct CustomPlaylistHomeView: View {
             }
         }
         .navigationDestination(item: $selectedVideoForDetails) { video in
-            VideoDetailView(appState: appState, video: video, queue: appState.filterVideos(appState.customHomePlaylistShelf.items))
+            VideoDetailView(appState: appState, video: video, queue: .videos(appState.filterVideos(appState.customHomePlaylistShelf.items)))
         }
         .navigationDestination(item: $selectedChannel) { channel in
             ChannelDetailView(appState: appState, channel: channel)

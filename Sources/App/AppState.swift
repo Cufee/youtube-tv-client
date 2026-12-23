@@ -211,11 +211,12 @@ public struct RecommendationFeed: Equatable, Sendable {
         page.continuation.flatMap { followed.contains($0) ? nil : $0 }
     }
 
+    // Another copy in a different shelf can carry the only movie signal.
+    var movieIDs: Set<String> { Set(page.videos.lazy.filter(\.isMovie).map(\.id)) }
+
     func videos(hidingMovies: Bool, matching isVisible: (YouTubeVideo) -> Bool) -> [YouTubeVideo] {
-        let videos = page.videos
-        // Another copy in a different shelf can carry the only movie signal.
-        var excluded = hidingMovies ? Set(videos.lazy.filter(\.isMovie).map(\.id)) : []
-        return videos.compactMap { item in
+        var excluded = hidingMovies ? movieIDs : []
+        return page.videos.compactMap { item in
             let video = YouTubeTVMapping.video(item)
             guard isVisible(video), excluded.insert(video.id).inserted else { return nil }
             return video
@@ -226,6 +227,12 @@ public struct RecommendationFeed: Equatable, Sendable {
         followed.insert(continuation)
         page = page.appendingUniqueVideos(more)
     }
+}
+
+enum PlaybackQueue: Hashable {
+    case videos([YouTubeVideo])
+    case recommended([YouTubeVideo])
+    case current
 }
 
 /// Top-level app coordinator owning accounts, shelves, playback, Lounge pairing, and preferences.
@@ -348,6 +355,7 @@ public final class AppState {
     /// A phone can control playback before the player appears.
     @ObservationIgnored weak var playerControls: PlayerUIModel?
     public var activeQueue: [YouTubeVideo] = []
+    private var queuedRecommendationIDs: Set<String> = []
     public var activeStream: ResolvedStream?
     /// The Quality menu's choice for a video played one file at a time; nil is Auto.
     public var chosenQualityLabel: String?
@@ -714,6 +722,7 @@ public final class AppState {
     func setHideMovies(_ hide: Bool) {
         hideMovies = hide
         defaults.set(hide, forKey: "filter_hide_movies")
+        removeHiddenMoviesFromQueue()
         recommendationFiltersChanged()
     }
 
@@ -952,6 +961,7 @@ public final class AppState {
         searchCatalog.suggest(using: publicBrowseClient)
         if activeVideo != nil { exitPlayback() }
         activeQueue = []
+        queuedRecommendationIDs = []
         recordedRemoteEvents = []
         #if os(macOS)
         TopShelfPublisher.shared?.clearAccount()
@@ -1243,6 +1253,7 @@ public final class AppState {
             homeRecommendations = page.items.isEmpty && page.continuation == nil
                 ? .empty(reason: "No recommendations right now.")
                 : .loaded([RecommendationFeed(page: page)])
+            removeHiddenMoviesFromQueue()
             if recommendedVideos.isEmpty { await loadMoreRecommendations() }
         } catch {
             guard generation == loadGeneration else { return }
@@ -1309,6 +1320,7 @@ public final class AppState {
                 let shown = Set(recommendedVideos.map(\.id))
                 feed.append(more, after: continuation)
                 homeRecommendations = .loaded([feed])
+                removeHiddenMoviesFromQueue()
                 resetRecommendationPageRetry()
                 if recommendedVideos.contains(where: { !shown.contains($0.id) }) {
                     pagesWithoutNewRecommendations = 0
@@ -1697,7 +1709,22 @@ public final class AppState {
         }
     }
 
+    // Paging can identify a movie after Details opens or playback starts. Keep the current
+    // video in place and leave items added explicitly from a phone alone.
+    private func removeHiddenMoviesFromQueue() {
+        guard hideMovies, !queuedRecommendationIDs.isEmpty, let feed = homeRecommendations.items.first else { return }
+        var hidden = queuedRecommendationIDs.intersection(feed.movieIDs)
+        if let activeVideo { hidden.remove(activeVideo.id) }
+        guard !hidden.isEmpty else { return }
+        activeQueue.removeAll { hidden.contains($0.id) }
+        queuedRecommendationIDs.subtract(hidden)
+    }
+
     public func startPlayback(video: YouTubeVideo, queue: [YouTubeVideo] = [], explicitStartPosition: Double? = nil) {
+        startPlayback(video: video, queue: .videos(queue), explicitStartPosition: explicitStartPosition)
+    }
+
+    func startPlayback(video: YouTubeVideo, queue: PlaybackQueue, explicitStartPosition: Double? = nil) {
         guard !isChangingAccount else { return }
         pauseRequested = false
         if activeVideo == nil {
@@ -1720,8 +1747,18 @@ public final class AppState {
         linkedVideoID = nil
         refreshDisplayOutput()
         playbackOptions = nil
-        activeQueue = queue.filter { $0.id == video.id || isVisible($0) }
+        switch queue {
+        case .videos(let videos):
+            activeQueue = videos
+            queuedRecommendationIDs = []
+        case .recommended(let videos):
+            activeQueue = videos
+            queuedRecommendationIDs = Set(videos.map(\.id))
+        case .current: break
+        }
+        activeQueue = activeQueue.filter { $0.id == video.id || isVisible($0) }
         setPlayingVideo(video)
+        removeHiddenMoviesFromQueue()
         activeStream = nil
         chosenQualityLabel = nil
         activeSponsorSegments = []
@@ -1755,7 +1792,7 @@ public final class AppState {
             @MainActor func isStillThisStart() -> Bool {
                 guard activeVideo?.id == video.id, activePlaybackCPN == cpn else { return false }
                 guard generation == accountGeneration else {
-                    startPlayback(video: video, queue: queue, explicitStartPosition: explicitStartPosition)
+                    startPlayback(video: video, queue: .current, explicitStartPosition: explicitStartPosition)
                     return false
                 }
                 return true
@@ -2026,7 +2063,7 @@ public final class AppState {
     public func retryPlayback(explicitStartPosition: Double? = nil) {
         guard !isChangingAccount, let video = activeVideo else { return }
         Task { await streamResolver.invalidateCache(videoID: video.id) }
-        startPlayback(video: video, queue: activeQueue, explicitStartPosition: explicitStartPosition)
+        startPlayback(video: video, queue: .current, explicitStartPosition: explicitStartPosition)
         debugLog.record(.playback, .retry, attempt: playbackAttempt)
     }
 
@@ -2034,7 +2071,7 @@ public final class AppState {
         guard let current = activeVideo,
               let idx = activeQueue.firstIndex(where: { $0.id == current.id }),
               idx + 1 < activeQueue.count else { return }
-        startPlayback(video: activeQueue[idx + 1], queue: activeQueue, explicitStartPosition: 0)
+        startPlayback(video: activeQueue[idx + 1], queue: .current, explicitStartPosition: 0)
     }
 
     var previousVideoForRestartCommand: YouTubeVideo? {
@@ -2049,7 +2086,7 @@ public final class AppState {
             seekPlayback(to: 0)
             return
         }
-        startPlayback(video: previous, queue: activeQueue, explicitStartPosition: 0)
+        startPlayback(video: previous, queue: .current, explicitStartPosition: 0)
     }
 
     private func undoSponsorSkip(_ notice: SponsorBlockSkipNotice) {
@@ -2520,13 +2557,14 @@ public final class AppState {
             recordRemoteEvent(RecordedRemoteEvent(channel: "Lounge", name: "setPlaylist"))
             loungeListID = listID
             let video = lookupKnownVideo(id: videoID) ?? YouTubeVideo(id: videoID, title: videoID, channelTitle: "YouTube")
-            startPlayback(video: video, queue: activeQueue, explicitStartPosition: currentTime)
+            startPlayback(video: video, queue: .current, explicitStartPosition: currentTime)
 
         case .addVideo(let videoID):
             guard !videoID.isEmpty else { return }
             recordRemoteEvent(RecordedRemoteEvent(channel: "Lounge", name: "addVideo"))
             if !activeQueue.contains(where: { $0.id == videoID }) {
                 let video = lookupKnownVideo(id: videoID) ?? YouTubeVideo(id: videoID, title: videoID, channelTitle: "YouTube")
+                queuedRecommendationIDs.remove(videoID)
                 activeQueue.append(video)
             }
 

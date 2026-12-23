@@ -22,7 +22,7 @@ struct YouTubePlayerPanel: View {
                 model: model, heading: "Queue", items: items,
                 currentID: current?.id, height: 28 + Theme.videoCardSize.height + captionRoom,
                 onSelect: { item in
-                    if item.id != current?.id { appState.startPlayback(video: item, queue: queue) }
+                    if item.id != current?.id { appState.startPlayback(video: item, queue: .current) }
                 }
             ) { item in
                 VideoCardLabel(video: item, progress: appState.progressByVideoID[item.id], nowPlaying: item.id == current?.id)

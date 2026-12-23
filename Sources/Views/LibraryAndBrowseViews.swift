@@ -196,7 +196,7 @@ struct SubscriptionsView: View {
         }
         .navigationDestination(item: $selectedVideo) { video in
             let queue = appState.activeAccount == nil ? appState.allBrowseVideos : appState.subscriptionsShelf.items
-            VideoDetailView(appState: appState, video: video, queue: queue)
+            VideoDetailView(appState: appState, video: video, queue: .videos(queue))
         }
         .navigationDestination(item: $selectedChannel) { channel in
             ChannelDetailView(appState: appState, channel: channel)
@@ -219,7 +219,7 @@ struct LibraryView: View {
     var body: some View {
         PageScroll { shelves }
         .navigationDestination(item: $selectedVideo) { video in
-            VideoDetailView(appState: appState, video: video, queue: appState.likedVideosShelf.items)
+            VideoDetailView(appState: appState, video: video, queue: .videos(appState.likedVideosShelf.items))
         }
         .navigationDestination(item: $selectedChannel) { channel in
             ChannelDetailView(appState: appState, channel: channel)
@@ -400,7 +400,7 @@ struct HistoryView: View {
             await appState.refreshWatchHistory()
         }
         .navigationDestination(item: $selectedVideo) { video in
-            VideoDetailView(appState: appState, video: video, queue: appState.watchHistory.items)
+            VideoDetailView(appState: appState, video: video, queue: .videos(appState.watchHistory.items))
         }
         .navigationDestination(item: $selectedChannel) { channel in
             ChannelDetailView(appState: appState, channel: channel)
@@ -554,7 +554,7 @@ struct PlaylistDetailView: View {
             }
         }
         .navigationDestination(item: $selectedVideo) { video in
-            VideoDetailView(appState: appState, video: video, queue: state.items)
+            VideoDetailView(appState: appState, video: video, queue: .videos(state.items))
         }
         .navigationDestination(item: $selectedChannel) { channel in
             ChannelDetailView(appState: appState, channel: channel)
@@ -728,7 +728,7 @@ struct SearchView: View {
         }
         .navigationDestination(item: $selectedVideo) { video in
             let queue = catalog.results.items.isEmpty ? appState.allBrowseVideos : catalog.results.items
-            VideoDetailView(appState: appState, video: video, queue: queue)
+            VideoDetailView(appState: appState, video: video, queue: .videos(queue))
         }
         .navigationDestination(item: $selectedChannel) { channel in
             ChannelDetailView(appState: appState, channel: channel)
@@ -852,7 +852,7 @@ private struct ChannelDetailPage: View {
             }
         }
         .navigationDestination(item: $selectedVideo) { video in
-            VideoDetailView(appState: appState, video: video, queue: pageState.items)
+            VideoDetailView(appState: appState, video: video, queue: .videos(pageState.items))
         }
         .reportsPushedPage()
         .task {
@@ -972,7 +972,7 @@ private struct WrappingRow: Layout {
 struct VideoDetailView: View {
     let appState: AppState
     let video: YouTubeVideo
-    let queue: [YouTubeVideo]
+    let queue: PlaybackQueue
 
     var body: some View {
         VideoDetailPage(appState: appState, video: video, queue: queue)
@@ -983,7 +983,7 @@ struct VideoDetailView: View {
 private struct VideoDetailPage: View {
     let appState: AppState
     let video: YouTubeVideo
-    let queue: [YouTubeVideo]
+    let queue: PlaybackQueue
     /// The header action with focus, by page item name.
     @FocusState private var focusedAction: String?
     @FocusState private var focusedChapter: VideoChapter.ID?
@@ -1023,9 +1023,9 @@ private struct VideoDetailPage: View {
 
     private var resolvedChannel: YouTubeChannel? { resolvedVideo.channel }
 
-    private var playbackQueue: [YouTubeVideo] {
+    private var playbackQueue: PlaybackQueue {
         let related = relatedState.items
-        return related.isEmpty ? queue : ([resolvedVideo] + related)
+        return related.isEmpty ? queue : .videos([resolvedVideo] + related)
     }
 
     var body: some View {
@@ -1055,7 +1055,7 @@ private struct VideoDetailPage: View {
             )
         }
         .navigationDestination(item: $selectedRelatedVideo) { nextVideo in
-            VideoDetailView(appState: appState, video: nextVideo, queue: relatedState.items)
+            VideoDetailView(appState: appState, video: nextVideo, queue: .videos(relatedState.items))
         }
         .navigationDestination(item: $selectedChannel) { channel in
             ChannelDetailView(appState: appState, channel: channel)

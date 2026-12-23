@@ -639,6 +639,35 @@ final class YouTubeTVTests: XCTestCase {
         await resetFixture()
     }
 
+    @MainActor func testLateMovieSignalsUpdateOnlyTheRecommendedQueue() async throws {
+        let (state, _) = try await recommendationState()
+        state.setSponsorBlockEnabled(false)
+        state.setHideMovies(true)
+        let first = ["current", "film", "next"].map { ["id": $0] }
+        let movies = ["current", "film"].map { ["id": $0, "fixtureContentKind": "movie"] }
+        await injectFault(path: "/fixture/recommendations?page=0", status: 200, body: ["items": first, "nextPage": 1])
+        await injectFault(path: "/fixture/recommendations?page=1", status: 200, body: ["items": movies])
+        await state.switchAccount(to: "acct_a")
+        let snapshot = state.recommendedVideos
+        let selected = try XCTUnwrap(snapshot.first)
+        state.startPlayback(video: selected, queue: .recommended(snapshot))
+        defer { state.exitPlayback() }
+        XCTAssertEqual(state.activeQueue.map(\.id), ["current", "film", "next"])
+        await state.loadMoreRecommendations()
+        XCTAssertEqual(state.recommendedVideos.map(\.id), ["next"])
+        XCTAssertEqual(state.activeQueue.map(\.id), ["current", "next"])
+
+        state.startPlayback(video: selected, queue: .recommended(snapshot), explicitStartPosition: 0)
+        XCTAssertEqual(state.activeQueue.map(\.id), ["current", "next"], "Details opened before the page arrived")
+        state.handleLoungeCommand(.addVideo(videoID: "film"))
+        state.playNextInQueue()
+        XCTAssertEqual(state.activeVideo?.id, "next")
+        XCTAssertEqual(state.activeQueue.map(\.id), ["next", "film"], "Keep an explicit phone addition")
+        state.startPlayback(video: selected, queue: snapshot)
+        XCTAssertEqual(state.activeQueue.map(\.id), ["current", "film", "next"], "The same videos on another shelf stay playable")
+        await resetFixture()
+    }
+
     // MARK: 5. YouTube Lounge Protocol & Bidirectional Player Control
 
     func testLoungeWireFramingAndFormatting() async {

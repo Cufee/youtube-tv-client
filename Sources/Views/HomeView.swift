@@ -22,9 +22,14 @@ struct HomeRootView: View {
 /// YouTube-first Home feed: a topic and Shorts/Live filter bar, then shelves and a 4-column video
 /// grid (Select plays; holding Select offers Details or the channel).
 struct HomeView: View {
+    private struct DetailSelection: Hashable {
+        let video: YouTubeVideo
+        let queue: [YouTubeVideo]
+    }
+
     @Bindable var appState: AppState
     var isHomeTab = false
-    @State private var selectedVideoForDetails: YouTubeVideo?
+    @State private var details: DetailSelection?
     @State private var selectedChannel: YouTubeChannel?
     @FocusState private var allChipFocused: Bool
     @State private var didClaimInitialFocus = false
@@ -150,10 +155,6 @@ struct HomeView: View {
         }
     }
 
-    private var playbackQueue: [YouTubeVideo] {
-        appState.recommendedVideos.isEmpty ? appState.homeFeedVideos : appState.recommendedVideos
-    }
-
     var body: some View {
         let videos = appState.recommendedVideos
         let showTopics = videos.isEmpty && !appState.homeRecommendations.isPending && (!appState.hasMoreRecommendations || showsRecommendationAction)
@@ -193,8 +194,8 @@ struct HomeView: View {
                 recommendationFeed(videos)
             }
         }
-        .navigationDestination(item: $selectedVideoForDetails) { video in
-            VideoDetailView(appState: appState, video: video, queue: playbackQueue)
+        .navigationDestination(item: $details) { selection in
+            VideoDetailView(appState: appState, video: selection.video, queue: selection.queue)
         }
         .navigationDestination(item: $selectedChannel) { channel in
             ChannelDetailView(appState: appState, channel: channel)
@@ -228,14 +229,15 @@ struct HomeView: View {
         .onChange(of: showTopics) { _, showing in
             // An empty response reveals the fallback after Home appeared. Its topic bar must make
             // the same initial focus claim it would have made if it had been visible at launch.
-            if showing && !railHasFocus {
-                allChipFocused = true
-            } else if !showing, railHasFocus, selectedVideoForDetails == nil, selectedChannel == nil,
-                      let id = focusModel?.returnFocus, !controls.contains(id) {
-                // Continue Watching can stay above the grid when the public topics disappear.
-                if isHomeTab, !videos.isEmpty, id.hasPrefix("card_continue_watching_") { return }
-                focusModel?.returnInstead(of: id, to: cards.first ?? fallback)
-            }
+            if showing && !railHasFocus { allChipFocused = true }
+        }
+        .onChange(of: cards.first ?? fallback) { _, entry in
+            guard railHasFocus, details == nil, selectedChannel == nil,
+                  let id = focusModel?.returnFocus, !controls.contains(id) else { return }
+            // Continue Watching appears above both the default recommendations and the All topic.
+            let showsContinueWatching = showTopics ? appState.selectedHomeCategory == nil : isHomeTab && !videos.isEmpty
+            let stays = id.hasPrefix("card_continue_watching_") ? showsContinueWatching : showTopics
+            if !stays { focusModel?.returnInstead(of: id, to: entry) }
         }
     }
 
@@ -249,7 +251,7 @@ struct HomeView: View {
                 progressLookup: { appState.progressByVideoID[$0] },
                 onSelect: { appState.startPlayback(video: $0, queue: continueWatching) },
                 onPlayImmediate: { appState.startPlayback(video: $0, queue: continueWatching) },
-                onOpenDetails: { selectedVideoForDetails = $0 },
+                onOpenDetails: { details = DetailSelection(video: $0, queue: continueWatching) },
                 onOpenChannel: { selectedChannel = $0 },
                 onRetry: { Task { await appState.refreshContinueWatchingOnly() } }
             )
@@ -282,7 +284,7 @@ struct HomeView: View {
                 progressLookup: { appState.progressByVideoID[$0] },
                 onSelect: { appState.startPlayback(video: $0, queue: subs.items) },
                 onPlayImmediate: { appState.startPlayback(video: $0, queue: subs.items) },
-                onOpenDetails: { selectedVideoForDetails = $0 },
+                onOpenDetails: { details = DetailSelection(video: $0, queue: subs.items) },
                 onOpenChannel: { selectedChannel = $0 },
                 onRetry: { Task { await appState.refreshAllShelves() } }
             )
@@ -359,7 +361,7 @@ struct HomeView: View {
                 },
                 onOpenDetails: {
                     chosenFromFeed.insert($0.id)
-                    selectedVideoForDetails = $0
+                    details = DetailSelection(video: $0, queue: feed)
                 },
                 onOpenChannel: { selectedChannel = $0 }
             )
@@ -459,7 +461,7 @@ struct HomeView: View {
                 progressLookup: { appState.progressByVideoID[$0] },
                 onSelect: { appState.startPlayback(video: $0, queue: videos) },
                 onPlayImmediate: { appState.startPlayback(video: $0, queue: videos) },
-                onOpenDetails: { selectedVideoForDetails = $0 },
+                onOpenDetails: { details = DetailSelection(video: $0, queue: videos) },
                 onOpenChannel: { selectedChannel = $0 },
                 onFocus: { video in
                     guard appState.hasMoreRecommendations, nearEnd.contains(video.id) else { return }
@@ -488,7 +490,7 @@ struct HomeView: View {
                 progressLookup: { appState.progressByVideoID[$0] },
                 onSelect: { appState.startPlayback(video: $0, queue: videos) },
                 onPlayImmediate: { appState.startPlayback(video: $0, queue: videos) },
-                onOpenDetails: { selectedVideoForDetails = $0 },
+                onOpenDetails: { details = DetailSelection(video: $0, queue: videos) },
                 onOpenChannel: { selectedChannel = $0 }
             )
         case .empty(let reason):

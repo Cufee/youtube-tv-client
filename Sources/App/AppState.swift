@@ -211,6 +211,17 @@ public struct RecommendationFeed: Equatable, Sendable {
         page.continuation.flatMap { followed.contains($0) ? nil : $0 }
     }
 
+    func videos(hidingMovies: Bool, matching isVisible: (YouTubeVideo) -> Bool) -> [YouTubeVideo] {
+        let videos = page.videos
+        // Another copy in a different shelf can carry the only movie signal.
+        var excluded = hidingMovies ? Set(videos.lazy.filter(\.isMovie).map(\.id)) : []
+        return videos.compactMap { item in
+            let video = YouTubeTVMapping.video(item)
+            guard isVisible(video), excluded.insert(video.id).inserted else { return nil }
+            return video
+        }
+    }
+
     mutating func append(_ more: YouTubeTVPage, after continuation: YouTubeTVContinuation) {
         followed.insert(continuation)
         page = page.appendingUniqueVideos(more)
@@ -806,11 +817,7 @@ public final class AppState {
     }
 
     private func recommendations(hidingMovies: Bool) -> [YouTubeVideo] {
-        guard let page = homeRecommendations.items.first?.page else { return [] }
-        let videos = page.videos
-        // Another copy of the same video in a different shelf can carry the only movie signal.
-        var excluded = hidingMovies ? Set(videos.lazy.filter(\.isMovie).map(\.id)) : []
-        return filterVideos(videos.map(YouTubeTVMapping.video)).filter { excluded.insert($0.id).inserted }
+        homeRecommendations.items.first?.videos(hidingMovies: hidingMovies, matching: isVisible) ?? []
     }
 
     public var hasMoreRecommendations: Bool {

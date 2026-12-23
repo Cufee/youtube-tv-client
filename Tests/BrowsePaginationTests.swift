@@ -197,6 +197,24 @@ final class BrowsePaginationTests: XCTestCase {
         XCTAssertEqual(related.last?.channelTitle, "Creator")
     }
 
+    func testRecommendedUsesMovieSignalsAcrossMixedShelves() {
+        let page = YouTubeTVPage(sections: [
+            YouTubeTVSection(title: "For you", items: [
+                .video(YouTubeTVVideo(id: "film", title: "First listing")),
+                .video(YouTubeTVVideo(id: "live", title: "Live", isLive: true, contentKind: .init(kind: "stream"))),
+            ]),
+            YouTubeTVSection(title: "Movies", items: [
+                .video(YouTubeTVVideo(id: "review", title: "Movie review", contentKind: .init(kind: "video"))),
+                .video(YouTubeTVVideo(id: "film", title: "Another listing", contentKind: .init(kind: "movie"))),
+                .video(YouTubeTVVideo(id: "clip", title: "Clip", isShort: true, contentKind: .init(kind: "short"))),
+            ]),
+        ])
+        let feed = RecommendationFeed(page: page)
+        XCTAssertEqual(feed.videos(hidingMovies: true) { _ in true }.map(\.id), ["live", "review", "clip"])
+        XCTAssertEqual(feed.videos(hidingMovies: true) { !$0.isLive && !$0.isShort }.map(\.id), ["review"])
+        XCTAssertEqual(feed.videos(hidingMovies: false) { _ in true }.map(\.title), ["First listing", "Live", "Movie review", "Clip"])
+    }
+
     /// A video listed under two topics is shown once, as the first copy. Where only the later
     /// copy carried the channel's avatar, Featured Channels dropped it with that copy.
     func testFeaturedChannelsTakeAnAvatarFromAnyTopicsCopyOfAVideo() {

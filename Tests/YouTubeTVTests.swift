@@ -643,8 +643,9 @@ final class YouTubeTVTests: XCTestCase {
         let (state, _) = try await recommendationState()
         state.setSponsorBlockEnabled(false)
         state.setHideMovies(true)
-        let first = ["current", "film", "next"].map { ["id": $0] }
-        let movies = ["current", "film"].map { ["id": $0, "fixtureContentKind": "movie"] }
+        let ids = ["current", "film", "next", "requested"]
+        let first = ids.map { ["id": $0] }
+        let movies = ["current", "film", "requested"].map { ["id": $0, "fixtureContentKind": "movie"] }
         await injectFault(path: "/fixture/recommendations?page=0", status: 200, body: ["items": first, "nextPage": 1])
         await injectFault(path: "/fixture/recommendations?page=1", status: 200, body: ["items": movies])
         await state.switchAccount(to: "acct_a")
@@ -652,10 +653,13 @@ final class YouTubeTVTests: XCTestCase {
         let selected = try XCTUnwrap(snapshot.first)
         state.startPlayback(video: selected, queue: .recommended(snapshot))
         defer { state.exitPlayback() }
-        XCTAssertEqual(state.activeQueue.map(\.id), ["current", "film", "next"])
+        state.handleLoungeCommand(.addVideo(videoID: "requested"))
+        XCTAssertEqual(state.activeQueue.map(\.id), ids)
         await state.loadMoreRecommendations()
         XCTAssertEqual(state.recommendedVideos.map(\.id), ["next"])
-        XCTAssertEqual(state.activeQueue.map(\.id), ["current", "next"])
+        XCTAssertEqual(state.activeQueue.map(\.id), ["current", "next", "requested"])
+        state.retryPlayback()
+        XCTAssertEqual(state.activeQueue.map(\.id), ["current", "next", "requested"])
 
         state.startPlayback(video: selected, queue: .recommended(snapshot), explicitStartPosition: 0)
         XCTAssertEqual(state.activeQueue.map(\.id), ["current", "next"], "Details opened before the page arrived")
@@ -664,7 +668,7 @@ final class YouTubeTVTests: XCTestCase {
         XCTAssertEqual(state.activeVideo?.id, "next")
         XCTAssertEqual(state.activeQueue.map(\.id), ["next", "film"], "Keep an explicit phone addition")
         state.startPlayback(video: selected, queue: snapshot)
-        XCTAssertEqual(state.activeQueue.map(\.id), ["current", "film", "next"], "The same videos on another shelf stay playable")
+        XCTAssertEqual(state.activeQueue.map(\.id), ids, "The same videos on another shelf stay playable")
         await resetFixture()
     }
 

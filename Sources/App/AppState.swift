@@ -2562,9 +2562,9 @@ public final class AppState {
         case .addVideo(let videoID):
             guard !videoID.isEmpty else { return }
             recordRemoteEvent(RecordedRemoteEvent(channel: "Lounge", name: "addVideo"))
+            queuedRecommendationIDs.remove(videoID)
             if !activeQueue.contains(where: { $0.id == videoID }) {
                 let video = lookupKnownVideo(id: videoID) ?? YouTubeVideo(id: videoID, title: videoID, channelTitle: "YouTube")
-                queuedRecommendationIDs.remove(videoID)
                 activeQueue.append(video)
             }
 

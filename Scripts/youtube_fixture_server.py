@@ -2167,12 +2167,15 @@ def make_handler(state: FixtureState):
                         "continuationItems": [video_renderer("vid_rec_16")]}}]})
                     return
                 if bid == VIDEOS["vid_rec_00"]["channelId"]:
-                    items = [video_renderer("vid_rec_16")]
-                    if req.get("params") == "EgZ2aWRlb3PyBgQKAjoA":
-                        items = [video_renderer("vid_rec_00"), video_renderer("vid_rec_08"),
-                                 {"continuationItemRenderer": {"continuationEndpoint": {
-                                     "continuationCommand": {"token": "field-notes-older"}}}}]
-                    self._json(200, {"contents": {"items": items}})
+                    videos_tab = req.get("params") == "EgZ2aWRlb3PyBgQKAjoA"
+                    ids = ["vid_rec_00", "vid_rec_08"] if videos_tab else ["vid_rec_16"]
+                    items = [{"richItemRenderer": {"content": video_renderer(vid)}} for vid in ids]
+                    if videos_tab:
+                        items.append({"continuationItemRenderer": {"continuationEndpoint": {
+                            "continuationCommand": {"token": "field-notes-older"}}}})
+                    tab = {"title": "Videos" if videos_tab else "Home", "selected": True,
+                           "content": {"richGridRenderer": {"contents": items}}}
+                    self._json(200, {"contents": {"twoColumnBrowseResultsRenderer": {"tabs": [{"tabRenderer": tab}]}}})
                     return
 
                 # Public Channel browse (UC_*)

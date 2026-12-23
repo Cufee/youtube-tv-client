@@ -1245,10 +1245,12 @@ def make_handler(state: FixtureState):
                 self._json(200, {"status": "ok", "catalog": state.catalog, "replay": state.replay is not None})
                 return
 
-            if parsed.path == "/watch" and qs.get("v") == ["short_clip1"]:
+            # Both requests get the same watch page. Only the Short owns its chapters.
+            if parsed.path == "/watch" and qs.get("v") in (["short_clip1"], ["plain_clip1"]):
                 self._send_bytes(br"""<head><link rel="canonical" href="https://www.youtube.com/shorts/short_clip1">
                 <script type="application/ld+json">{"@context":"https://schema.org","@graph":[
                   {"@type":"VideoObject","embedUrl":"https://www.youtube.com/embed/other_clip1","uploadDate":"2020-05-07T09:00:00Z"},
+                  {"@type":"VideoObject","url":"https://www.youtube.com/watch?v=third_clip1","uploadDate":"2019-01-03T07:00:00Z"},
                   {"@type":"VideoObject","url":"https://www.youtube.com/watch?v=short_clip1","uploadDate":"2026-11-23T09:00:00Z"}
                 ]}</script></head><script>var ytInitialPlayerResponse = {"videoDetails":{
                   "videoId":"short_clip1","lengthSeconds":"120","shortDescription":"0:00 Opening\n0:20 Bridge\n1:15 Finale"
@@ -2028,9 +2030,11 @@ def make_handler(state: FixtureState):
                 return
 
             if parsed.path == "/youtubei/v1/player":
-                if self._maybe_fault(parsed.path):
+                req = json.loads(body)
+                client = req.get("context", {}).get("client", {}).get("clientName")
+                if (client and self._maybe_fault(f"{parsed.path}/{client}")) or self._maybe_fault(parsed.path):
                     return
-                video = VIDEOS.get(json.loads(body)["videoId"])
+                video = VIDEOS.get(req["videoId"])
                 if not video:
                     self._json(404, {"error": "unknown_video"})
                     return

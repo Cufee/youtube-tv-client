@@ -902,7 +902,7 @@ final class YouTubeTVTests: XCTestCase {
         }
     }
 
-    @MainActor func testDetailsRecoverShortAndChaptersFromTheMatchingWatchPage() async throws {
+    @MainActor func testDetailsOnlyUseDatesAndChaptersForTheRequestedVideo() async throws {
         guard await isFixtureReachable() else { throw XCTSkip("Fixture server not running") }
         let name = "YouTubeTVTests.WatchPage.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
@@ -919,8 +919,6 @@ final class YouTubeTVTests: XCTestCase {
         ])
         await injectFault(path: "/youtubei/v1/next", status: 503)
         let context = try await app.videoContext(for: card)
-        await resetFixture()
-
         XCTAssertEqual(context.video.title, "Session excerpt")
         XCTAssertEqual(context.video.channelTitle, "Studio")
         XCTAssertTrue(context.video.isShort)
@@ -928,6 +926,24 @@ final class YouTubeTVTests: XCTestCase {
         XCTAssertEqual(context.video.chapters.map(\.startSeconds), [0, 20, 75])
         XCTAssertEqual(context.video.chapters.last?.endSeconds, 120)
         XCTAssertNil(context.relatedVideos)
+
+        let plain = YouTubeVideo(id: "plain_clip1", title: "Session", channelTitle: "Studio", publishedLabel: "Yesterday")
+        await injectFault(path: "/youtubei/v1/player", status: 200, body: [
+            "playabilityStatus": ["status": "OK"], "videoDetails": ["videoId": plain.id, "title": "Full session"]
+        ])
+        let date = "2017-02-22T07:00:00Z"
+        for (webID, expected) in [(card.id, plain.publishedLabel), (plain.id, date)] {
+            await injectFault(path: "/youtubei/v1/player/WEB", status: 200, body: [
+                "playabilityStatus": ["status": "LOGIN_REQUIRED"],
+                "microformat": ["playerMicroformatRenderer": ["externalVideoId": webID, "publishDate": date]]
+            ])
+            let full = try await app.videoContext(for: plain)
+            XCTAssertEqual(full.video.title, "Full session")
+            XCTAssertEqual(full.video.publishedLabel, expected)
+            XCTAssertFalse(full.video.isShort)
+            XCTAssertTrue(full.video.chapters.isEmpty)
+        }
+        await resetFixture()
     }
 
     /// Opt-in live verification against real `https://www.youtube.com/youtubei/v1/{browse,search,next}`

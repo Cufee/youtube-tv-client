@@ -18,12 +18,18 @@ public actor YouTubeTVStreamResolver: StreamResolver {
     public func invalidateCache(videoID: String? = nil) {}
 
     public func resolve(videoID: String, preferredMaxHeight: Int = 2160) async throws -> ResolvedStream {
+        try await resolve(videoID: videoID, preferredMaxHeight: preferredMaxHeight) { _ in }
+    }
+
+    public func resolve(videoID: String, preferredMaxHeight: Int,
+                        onFailure: @Sendable (YouTubeTVPlaybackFailure) -> Void) async throws -> ResolvedStream {
         let started = Date()
         await DiagnosticsTrace.shared.addNote("library resolve requested")
         let playback: YouTubeTVPlayback
         do {
-            playback = try await client.playback(videoID: videoID)
+            playback = try await client.playback(videoID: videoID, onFailure: onFailure)
         } catch {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
             throw Self.resolverError(error)
         }
         guard let stream = Self.stream(

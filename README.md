@@ -61,6 +61,8 @@ SponsorBlock is on by default. It sends a four-character SHA-256 prefix of the v
 
 Release builds keep the last 300 debug events and, separately, the last 50 playback failures in the app’s cache. They survive relaunch, but tvOS can reclaim cache space. The debug file contains UTC times, operations, outcomes, safe numeric codes and random playback attempt IDs. Only the private failure file includes failed YouTube video IDs. Neither file is sent anywhere by the app.
 
+When stream lookup fails, `resolution` records the stage and category. Where available it includes playability, the core error code, HTTP status, whether the selected response used an account or contained HLS, and counts of direct, cipher-only and resolved formats. Missing fields mean unknown. The log excludes account details, server messages and media addresses.
+
 On a paired Mac with Xcode, set `TV_DEVICE` and `TV_BUNDLE_ID` to the device and app identifiers. Copy the debug log without launching the app or attaching a debugger:
 
 ```sh
@@ -79,7 +81,7 @@ To identify a failed video, repeat the copy with `file=youtubetv-failures.json`.
 | Dependency | Upstream terms |
 | --- | --- |
 | [TVUIKit and TVPlayerKit 0.3.26](https://github.com/Cufee/tv-kit/tree/0.3.26) | [MIT](https://github.com/Cufee/tv-kit/blob/0.3.26/LICENSE) |
-| [YouTubeTVKit 0.3.2](https://github.com/Cufee/youtube-tv-apple/tree/v0.3.2) | [MIT](https://github.com/Cufee/youtube-tv-apple/blob/v0.3.2/LICENSE). Its manifest fetches the checksum-pinned [YouTubeTVCore 0.8.0](https://github.com/Cufee/youtube-tv-core/releases/tag/v0.8.0) under [its own terms](https://github.com/Cufee/youtube-tv-core/blob/v0.8.0/LICENSE). |
+| [YouTubeTVKit 0.4.0](https://github.com/Cufee/youtube-tv-apple/tree/v0.4.0) | [MIT](https://github.com/Cufee/youtube-tv-apple/blob/v0.4.0/LICENSE). Its manifest fetches the checksum-pinned [YouTubeTVCore 0.9.2](https://github.com/Cufee/youtube-tv-core/releases/tag/v0.9.2) under [its own terms](https://github.com/Cufee/youtube-tv-core/blob/v0.9.2/LICENSE). |
 | [MPVKit 1.1.0-n9.0.2](https://github.com/mpvkit/MPVKit/tree/1.1.0-n9.0.2) | The `MPVKit` product uses [LGPLv3 builds](https://github.com/mpvkit/MPVKit/tree/1.1.0-n9.0.2#license). Its bundled libraries have their own terms. The app does not select `MPVKit-GPL`. |
 
 Before distributing a build, review all upstream notices, source and relinking obligations, platform policies and applicable service terms. The source license grants no rights to third-party media, service data or trademarks. YouTube is a trademark of Google LLC. Google does not sponsor or endorse this project.

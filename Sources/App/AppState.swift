@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import SwiftUI
+import Synchronization
 import class TVPlayerKit.PlayerUIModel
 import YouTubeTVKit
 #if os(tvOS)
@@ -1603,8 +1604,13 @@ public final class AppState {
                 ? await progressEngine.resumeRecord(accountID: accountID, videoID: video.id)
                 : nil
 
+            // Resolution may be shared with a warm-up or another play. Keep this caller's report
+            // until the same attempt check that protects the player and the private failure log.
+            let failure = Mutex<YouTubeTVPlaybackFailure?>(nil)
             do {
-                let resolved = try await streamResolver.resolve(videoID: video.id, preferredMaxHeight: 2160)
+                let resolved = try await streamResolver.resolve(videoID: video.id, preferredMaxHeight: 2160) { report in
+                    failure.withLock { $0 = report }
+                }
                 guard isStillThisStart() else { return }
                 playbackStage = .selectFormat
                 debugLog.record(.selectFormat, .started, attempt: playbackAttempt)
@@ -1683,8 +1689,11 @@ public final class AppState {
             } catch {
                 guard isStillThisStart() else { return }
                 isResolvingPlayback = false
-                let reason = playbackStage == .selectFormat ? .noSDR : LocalDebugLog.resolutionResult(error)
-                debugLog.playbackFailed(playbackStage, reason, attempt: playbackAttempt, videoID: video.id)
+                if !(error is CancellationError), !Task.isCancelled {
+                    let reason = playbackStage == .selectFormat ? .noSDR : LocalDebugLog.resolutionResult(error)
+                    debugLog.playbackFailed(playbackStage, reason, attempt: playbackAttempt, videoID: video.id,
+                                            resolution: failure.withLock { $0 })
+                }
                 playerError = error.localizedDescription
                 ProfileTrace.event("playError")
                 await loungeReceiver.postNowPlaying(.idle)

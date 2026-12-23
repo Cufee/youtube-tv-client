@@ -1,4 +1,5 @@
 import Foundation
+import YouTubeTVKit
 
 public enum StreamResolverError: Error, Equatable, LocalizedError, Sendable {
     case resolverUnavailable(String)
@@ -41,11 +42,18 @@ public enum StreamResolverError: Error, Equatable, LocalizedError, Sendable {
 public protocol StreamResolver: Sendable {
     func prepare(videoID: String) async
     func resolve(videoID: String, preferredMaxHeight: Int) async throws -> ResolvedStream
+    func resolve(videoID: String, preferredMaxHeight: Int,
+                 onFailure: @Sendable (YouTubeTVPlaybackFailure) -> Void) async throws -> ResolvedStream
     func invalidateCache(videoID: String?) async
 }
 
 extension StreamResolver {
     public func prepare(videoID: String) async {}
+
+    public func resolve(videoID: String, preferredMaxHeight: Int,
+                        onFailure: @Sendable (YouTubeTVPlaybackFailure) -> Void) async throws -> ResolvedStream {
+        try await resolve(videoID: videoID, preferredMaxHeight: preferredMaxHeight)
+    }
 }
 
 /// Local fixture playback (`GET /v1/resolve/{videoId}?maxHeight=2160`).

@@ -1038,6 +1038,11 @@ final class YouTubeTVTests: XCTestCase {
         XCTAssertEqual(rows.map(\.event.operation), [.resolve, .resolve])
         XCTAssertEqual(rows.map(\.event.result), [.streamsUnavailable, .streamsUnavailable])
         XCTAssertEqual(Set(rows.compactMap(\.event.attempt)).count, 2)
+        let reported = events.filter { $0.resolution != nil }
+        XCTAssertEqual(reported.map(\.attempt), rows.map(\.event.attempt))
+        XCTAssertEqual(reported.map { $0.resolution?.category }, ["noStreams", "noStreams"])
+        XCTAssertTrue(reported.allSatisfy { $0.resolution?.authenticated == nil && $0.resolution?.formatCount == nil },
+                      "A client without observations must not imply a signed-out response or zero formats")
         XCTAssertEqual(events.first { $0.result == .retry }?.attempt, rows.last?.event.attempt)
         XCTAssertEqual(events.last?.code, 503)
         XCTAssertFalse(String(decoding: debug, as: UTF8.self).contains(id))

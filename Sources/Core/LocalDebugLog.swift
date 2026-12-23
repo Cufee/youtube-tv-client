@@ -31,6 +31,30 @@ struct LocalDebugLog: Sendable {
         let result: Result
         let code: Int?
         let attempt: UUID?
+        var resolution: Resolution?
+    }
+
+    /// Persist only the kit's closed categories, flags and counts, never a server message or URL.
+    struct Resolution: Codable, Sendable {
+        let stage, category: String
+        let playability, coreCode: String?
+        let httpStatus: Int?
+        let authenticated, hasHLS: Bool?
+        let formatCount, directCount, cipherOnlyCount, resolvedCount: Int?
+
+        init(_ report: YouTubeTVPlaybackFailure) {
+            stage = report.stage.rawValue
+            category = report.category.rawValue
+            playability = report.playability?.rawValue
+            coreCode = report.coreCode?.rawValue
+            httpStatus = report.httpStatus
+            authenticated = report.authenticated
+            hasHLS = report.hasHLS
+            formatCount = report.formatCount
+            directCount = report.directCount
+            cipherOnlyCount = report.cipherOnlyCount
+            resolvedCount = report.resolvedCount
+        }
     }
 
     struct Failure: Codable {
@@ -92,9 +116,11 @@ struct LocalDebugLog: Sendable {
         }
     }
 
-    func playbackFailed(_ operation: Operation, _ result: Result, attempt: UUID, videoID: String) {
+    func playbackFailed(_ operation: Operation, _ result: Result, attempt: UUID, videoID: String,
+                        resolution: YouTubeTVPlaybackFailure? = nil) {
         let valid = videoID.utf8.count == 11 && WatchLink.isValidID(videoID)
-        enqueue(Event(timestamp: Date(), operation: operation, result: result, code: nil, attempt: attempt),
+        enqueue(Event(timestamp: Date(), operation: operation, result: result, code: nil, attempt: attempt,
+                      resolution: resolution.map(Resolution.init)),
                 failedID: valid ? videoID : nil)
     }
 

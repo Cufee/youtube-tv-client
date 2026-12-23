@@ -210,7 +210,7 @@ final class YouTubePlayerSession: PlayerSession, PlayerEngine {
         app.stillWatchingLimit == .never ? nil : app.stillWatchingLimit.rawValue
     }
     private var autoplaySuccessor: YouTubeVideo? {
-        guard app.autoplayQueue, app.playerError == nil else { return nil }
+        guard app.autoplayQueue, !app.autoplayInterrupted, app.playerError == nil else { return nil }
         return PlayerUXLogic.upNextVideo(phase: snapshot.phase, currentVideoID: app.activeVideo?.id,
                                         queue: app.activeQueue, isSeekingOrRecovering: isStartingStream)
     }

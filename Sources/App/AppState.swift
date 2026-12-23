@@ -372,7 +372,8 @@ public final class AppState {
     private var lastPublishedLoungePhase: LoungePlaybackState?
     private var lastLoungeTickBroadcastAt: Date = .distantPast
     private var pendingLoungeSeekSeconds: Double?
-    private let resolvingHeadphones = HeadphonePlayback()
+    private let handoffHeadphones = HeadphonePlayback()
+    private(set) var autoplayInterrupted = false
     private var pauseAfterResolution = false
     private var loungeCallbacksConfigured = false
     private var pairingGeneration = 0
@@ -1567,9 +1568,10 @@ public final class AppState {
         lastPublishedLoungePhase = nil
         lastLoungeTickBroadcastAt = .distantPast
         pendingLoungeSeekSeconds = nil
+        autoplayInterrupted = false
         pauseAfterResolution = false
         // Neither engine owns the audio route while we wait for a stream, including auto-next.
-        resolvingHeadphones.startPauseOnly { [weak self] in self?.pauseAfterResolution = true }
+        handoffHeadphones.startPauseOnly { [weak self] in self?.pauseAfterResolution = true }
 
         if sponsorBlockEnabled {
             let targetID = video.id
@@ -1677,6 +1679,7 @@ public final class AppState {
                 (playbackEngine as? AVPlayerPlaybackEngine)?.audioFallbackLanguages = streamToPlay.audioFallbackLanguages
                 (playbackEngine as? MPVPlaybackEngine)?.setSeparateAudio(streamToPlay.separateAudio)
                 notePlayerLoad()
+                handoffHeadphones.stop()
                 playbackEngine.load(
                     url: streamToPlay.primaryFormat.url,
                     headers: streamToPlay.primaryFormat.headers,
@@ -1687,7 +1690,6 @@ public final class AppState {
                     qualityLabel: streamToPlay.primaryFormat.isHLS ? "Auto" : (streamToPlay.primaryFormat.menuLabel ?? streamToPlay.primaryFormat.qualityLabel),
                     asset: streamToPlay.playbackAsset
                 )
-                resolvingHeadphones.stop()
                 if pauseAfterResolution { playbackEngine.pause() }
                 isResolvingPlayback = false
                 playbackEngine.setSidecarCaptionTracks(resolved.captions)
@@ -1697,7 +1699,7 @@ public final class AppState {
                     exitPlayback()
                     return
                 }
-                resolvingHeadphones.stop()
+                handoffHeadphones.stop()
                 isResolvingPlayback = false
                 let reason = playbackStage == .selectFormat ? .noSDR : LocalDebugLog.resolutionResult(error)
                 debugLog.playbackFailed(playbackStage, reason, attempt: playbackAttempt, videoID: video.id,
@@ -1834,7 +1836,7 @@ public final class AppState {
         let pos = playerSnapshot.positionSeconds
         let dur = max(playerSnapshot.durationSeconds, activeStream?.durationSeconds ?? activeVideo?.durationSeconds ?? 0)
         activePlaybackCPN = LoungeWire.makeCPN()
-        resolvingHeadphones.stop()
+        handoffHeadphones.stop()
         playbackEngine.stop()
         playerSnapshot = PlaybackSnapshot()
         activeVideo = nil
@@ -1901,6 +1903,14 @@ public final class AppState {
     private func handlePlaybackSnapshot(_ snap: PlaybackSnapshot) {
         if ProfileTrace.isEnabled, snap.phase != playerSnapshot.phase {
             ProfileTrace.event("phase", ["phase": "\(snap.phase)", "position": snap.positionSeconds])
+        }
+        if snap.phase != playerSnapshot.phase {
+            if snap.phase == .ended(.verifiedAudioVideoEnd) {
+                handoffHeadphones.startPauseOnly { [weak self] in self?.autoplayInterrupted = true }
+            } else if playerSnapshot.phase == .ended(.verifiedAudioVideoEnd) {
+                handoffHeadphones.stop()
+                autoplayInterrupted = false
+            }
         }
         playerSnapshot = snap
         guard let video = activeVideo else { return }

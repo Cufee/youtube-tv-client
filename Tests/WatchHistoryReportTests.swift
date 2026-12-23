@@ -748,15 +748,30 @@ final class WatchHistoryReportTests: XCTestCase {
         await eventually { player.starts.count == 1 }
         XCTAssertFalse(player.paused)
 
+        func disconnect() {
+            NotificationCenter.default.post(name: AVAudioSession.routeChangeNotification, object: AVAudioSession.sharedInstance(),
+                userInfo: [AVAudioSessionRouteChangeReasonKey: AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue])
+        }
+        state.setAutoplayQueue(true)
+        let session = YouTubePlayerSession(app: state, video: queue[0])
+        var ended = PlaybackSnapshot()
+        ended.phase = .ended(.verifiedAudioVideoEnd)
+        player.emit(ended)
+        XCTAssertEqual(session.nextVideo?.id, "second")
+        disconnect()
+        player.emit(ended)
+        XCTAssertNil(session.nextVideo, "A disconnect at EOF must cancel the countdown")
+
         state.playNextInQueue()
         XCTAssertTrue(state.isResolvingPlayback)
-        NotificationCenter.default.post(name: AVAudioSession.routeChangeNotification, object: AVAudioSession.sharedInstance(),
-            userInfo: [AVAudioSessionRouteChangeReasonKey: AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue])
+        disconnect()
         await eventually { player.starts.count == 2 }
+        XCTAssertEqual(player.starts.count, 2)
         XCTAssertTrue(player.paused, "Auto-next must not start on the TV speakers after a disconnect")
 
         state.retryPlayback()
         await eventually { player.starts.count == 3 }
+        XCTAssertEqual(player.starts.count, 3)
         XCTAssertFalse(player.paused, "An explicit retry starts a fresh attempt")
     }
 

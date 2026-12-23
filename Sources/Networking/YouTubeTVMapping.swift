@@ -111,13 +111,13 @@ enum YouTubeTVMapping {
     }
 
     static func channelPage(_ known: YouTubeChannel, header: YouTubeTVChannelMetadata?, uploads: YouTubeTVUploadsPage?) -> ChannelPage {
-        let owner = uploads?.cards.first { $0.channelID == known.id && text($0.channelTitle) != nil }
+        let owners = (uploads?.cards ?? []).filter { $0.channelID == known.id }
         let channel = YouTubeChannel(
             id: known.id,
-            title: text(header?.title, known.title, owner?.channelTitle) ?? "Channel",
+            title: firstText([header?.title, known.title] + owners.map(\.channelTitle)) ?? "Channel",
             handle: text(header?.handle, known.handle),
             subscriberLabel: text(header?.subscriberLabel) ?? known.subscriberLabel,
-            avatarURL: header.flatMap { image($0.thumbnails) } ?? known.avatarURL ?? owner?.ownerAvatar?.url.absoluteString,
+            avatarURL: header.flatMap { image($0.thumbnails) } ?? known.avatarURL ?? owners.compactMap(\.ownerAvatar).first?.url.absoluteString,
             uploadsPlaylistID: known.uploadsPlaylistID, likesPlaylistID: known.likesPlaylistID
         )
         return ChannelPage(

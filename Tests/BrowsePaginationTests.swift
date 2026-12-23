@@ -161,6 +161,13 @@ final class BrowsePaginationTests: XCTestCase {
         XCTAssertEqual(uploads.map(\.channelID), [other, owner.id, owner.id, owner.id, owner.id])
         XCTAssertEqual(uploads.map(\.channelAvatarURL), ["https://yt3.ggpht.com/other", owner.avatarURL, nil, owner.avatarURL, owner.avatarURL])
         XCTAssertEqual(uploads.first { $0.id == "missing" }?.channelTitle, owner.title)
+
+        let later = item("later", "Artist", link: owner.id, avatar: owner.avatarURL)
+        let listing = try await client.parseCards(json: JSONSerialization.data(withJSONObject: ["contents": contents + [later]]))
+        let fallback = YouTubeTVMapping.channelPage(YouTubeChannel(id: owner.id, title: ""), header: nil,
+                                                    uploads: YouTubeTVUploadsPage(channelID: owner.id, cards: listing))
+        XCTAssertEqual(fallback.channel.title, "Artist")
+        XCTAssertEqual(fallback.channel.avatarURL, owner.avatarURL)
     }
 
     func testContinuationUsesTheOwnerFromALaterSectionWithoutReordering() {

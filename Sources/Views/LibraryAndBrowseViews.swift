@@ -840,7 +840,10 @@ private struct ChannelDetailPage: View {
                 }
             case .empty(let reason):
                 PageUnavailableView.empty(reason, retryIdentifier: "channel_retry") {
-                    Task { await loadChannel() }
+                    Task {
+                        if continuation != nil { await loadMoreChannelVideos() }
+                        else { await loadChannel() }
+                    }
                 }
             case .failed(let message, _):
                 PageUnavailableView.failed(message, retryIdentifier: "channel_retry") {

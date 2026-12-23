@@ -409,6 +409,19 @@ final class BrowseTourUITests: XCTestCase {
         expectFocus(app, card, "Back returns to the card the channel was opened from")
         XCTAssertEqual(app.state, .runningForeground, "Back from an empty channel does not leave the app")
 
+        // Only the continuation has a playable video. Retry must keep its place if that request failed.
+        post("/debug/fault", #"{"path":"\#(cinema)","status":200,"body":{"continuationCommand":{"token":"older"}}}"#)
+        post("/debug/fault", #"{"path":"/youtubei/v1/browse/","status":503}"#)
+        openCardMenu(app, item: "Open Channel")
+        press(.select, wait: 1.5)
+        expectFocus(app, "channel_retry", "The empty first page keeps Retry reachable")
+        post("/debug/fault", #"{"path":"\#(cinema)","status":503}"#)
+        post("/debug/fault", #"{"path":"/youtubei/v1/browse/","status":200,"body":{"contents":[{"videoRenderer":{"videoId":"vid_alpine_4k","title":{"simpleText":"Alpine"}}}]}}"#)
+        press(.select)
+        expectFocus(app, "grid_chan_\(cinemaID)_vid_alpine_4k", "Retry follows the retained continuation")
+        press(.menu, wait: 1.5)
+        post("/debug/fault", #"{"clear":true}"#)
+
         // The channel takes three seconds to answer. The placeholder holds focus meanwhile, and
         // the first upload takes it when it comes.
         post("/debug/fault", #"{"path":"\#(cinema)","delayMs":3000}"#)

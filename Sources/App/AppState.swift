@@ -1999,6 +1999,7 @@ public final class AppState {
         // AVPlayer's timing callback can fire at item readiness, before the layer has a picture.
         if playbackStage == .load, currentItemReady,
            let native = playbackEngine as? AVPlayerPlaybackEngine, native.isReadyForDisplay {
+            ProfileTrace.event("displayedFrame")
             noteDisplayedFrame()
         }
 
@@ -2177,7 +2178,6 @@ public final class AppState {
 
     private func noteDisplayedFrame() {
         playbackStage = .playback
-        ProfileTrace.event("displayedFrame")
         debugLog.record(.playback, .firstFrame, attempt: playbackAttempt)
     }
 

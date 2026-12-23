@@ -281,6 +281,7 @@ public actor WatchProgressEngine {
         var duration: Double
         var didReportFinal: Bool
         var lastCheckpointAt: Date?
+        let discardIfUnplayed: Bool
         /// A seek has been recorded and the player has not said where it landed. Until it has,
         /// the place the player gives is the one asked for, and nothing has played from it.
         var awaitingSeekLanding = false
@@ -334,7 +335,8 @@ public actor WatchProgressEngine {
         video: YouTubeVideo,
         startPosition: Double,
         duration: Double,
-        now: Date = Date()
+        now: Date = Date(),
+        discardIfUnplayed: Bool = false
     ) async {
         if let previous = active {
             await flushSession(previous, at: previous.lastPosition, reason: "transition", now: now)
@@ -350,7 +352,8 @@ public actor WatchProgressEngine {
             lastPosition: clampedStart,
             duration: clampedDur,
             didReportFinal: false,
-            lastCheckpointAt: nil
+            lastCheckpointAt: nil,
+            discardIfUnplayed: discardIfUnplayed
         )
     }
 
@@ -463,13 +466,9 @@ public actor WatchProgressEngine {
     }
 
     /// Flush on clean playback end or user exit, clearing active session.
-    public func endSession(position: Double, duration: Double, reason: String, now: Date = Date(),
-                           discardIfUnplayed: Bool = false) async {
+    public func endSession(position: Double, duration: Double, reason: String, now: Date = Date()) async {
         guard let session = active else { return }
         active = nil
-        // A failed open never played the requested starting position. Preserve the
-        // saved place and any manual completion, and don't start a watch report.
-        if discardIfUnplayed, session.lastCheckpointAt == nil, session.seekGeneration == 0 { return }
         let effectiveDuration = max(duration, session.duration)
         await flushSession(session, at: position, overrideDuration: effectiveDuration, reason: reason, now: now)
     }
@@ -556,6 +555,11 @@ public actor WatchProgressEngine {
         reason: String,
         now: Date
     ) async {
+        // The player can be torn down during a retry or implicitly by beginSession.
+        // Before display the app only moves the starting point. Neither teardown
+        // should report that point or replace a saved place or manual completion.
+        if session.discardIfUnplayed, session.lastCheckpointAt == nil,
+           session.seekGeneration == 0, reason != "ended" { return }
         let dur = overrideDuration ?? session.duration
         guard dur > 0 else { return }
         let clampedPos = max(0, min(dur, position))

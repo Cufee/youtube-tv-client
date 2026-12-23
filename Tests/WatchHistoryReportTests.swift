@@ -884,6 +884,54 @@ final class WatchHistoryReportTests: XCTestCase {
         XCTAssertFalse(player.paused, "An explicit retry starts a fresh attempt")
     }
 
+    func testReplacingAnUnplayedSessionDoesNotReportItsStartingPoint() async {
+        let sink = GatedSink()
+        let progress = WatchProgressEngine(localStore: LocalDeviceProgressStore(), remoteSink: sink)
+        let first = YouTubeVideo(id: "first", title: "First", channelTitle: "", durationSeconds: 600)
+        let next = YouTubeVideo(id: "next", title: "Next", channelTitle: "", durationSeconds: 600)
+        await progress.markWatchedLocally(accountID: "guest", video: first)
+        await progress.beginSession(accountID: "guest", video: first, startPosition: 40, duration: 600,
+                                    discardIfUnplayed: true)
+        await progress.moveSessionStart(to: 80)
+        await progress.beginSession(accountID: "guest", video: next, startPosition: 0, duration: 600,
+                                    discardIfUnplayed: true)
+        await progress.tick(position: 10, duration: 600)
+        await progress.endSession(position: 15, duration: 600, reason: "exit")
+        XCTAssertEqual(sink.events.map(\.videoID), [next.id, next.id])
+        let saved = await progress.resumeRecord(accountID: "guest", videoID: first.id)
+        XCTAssertNotNil(saved?.markedWatchedAt)
+    }
+
+    @MainActor
+    func testPlaybackAndEndWithoutADisplayedFrameLeaveManualMarksAlone() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(false, forKey: "sponsorblock_enabled")
+        let player = HandoffPlayer()
+        let state = AppState(defaults: defaults, playbackEngine: player, streamResolver: FoundAtOnce())
+        let sink = GatedSink()
+        await state.progressEngine.setRemoteSink(sink)
+        let video = YouTubeVideo(id: UUID().uuidString, title: "Offscreen", channelTitle: "", durationSeconds: 600)
+        await state.markWatched(state.videoActions(for: video))
+        state.startPlayback(video: video)
+        await eventually { player.starts.count == 1 }
+        XCTAssertEqual(player.starts.count, 1)
+        var snap = PlaybackSnapshot()
+        snap.durationSeconds = 600
+        snap.positionSeconds = 12
+        snap.phase = .playing
+        player.emit(snap)
+        snap.phase = .ended(.verifiedAudioVideoEnd)
+        player.emit(snap)
+        state.exitPlayback()
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertNil(state.lastFirstFrameMs)
+        XCTAssertTrue(sink.events.isEmpty)
+        let saved = await state.progressEngine.resumeRecord(accountID: "guest", videoID: video.id)
+        XCTAssertNotNil(saved?.markedWatchedAt)
+    }
+
     /// A phone's seek that comes while the previous session is closing is where the new video
     /// starts, and where its watching starts: begun at 0:00 and started at 0:48, the first report
     /// said 0:00 to 0:48 had been watched.
@@ -914,6 +962,7 @@ final class WatchHistoryReportTests: XCTestCase {
         state.handleLoungeCommand(.play)
         await eventually { player.starts.count == 1 }
         XCTAssertFalse(player.paused, "Play supersedes Pause while resolving")
+        player.onFirstFrame?(10)
         player.emit(playing(at: 10))
         await eventually { sink.events.count == 1 }
 
@@ -930,6 +979,7 @@ final class WatchHistoryReportTests: XCTestCase {
 
         state.handleLoungeCommand(.play)
         player.emit(playing(at: 53))
+        player.onFirstFrame?(10)
         await eventually { sink.events.contains { $0.videoID == "vid_2" } }
         let stretch = try XCTUnwrap(sink.events.first { $0.videoID == "vid_2" })
         XCTAssertEqual(stretch.segmentStartSeconds, 48, "Nothing before the place it started at was watched")

@@ -87,6 +87,7 @@ final class PlaybackPreparationTests: XCTestCase {
         private var blocked: Bool
         private var firstExpiry: Date?
         private var failingPairs: [ResolvedStream.PrimedFiles] = []
+        private(set) var invalidating = false
 
         init(url: URL, blocked: Bool = false, firstExpiry: Date? = nil) {
             self.url = url
@@ -98,7 +99,12 @@ final class PlaybackPreparationTests: XCTestCase {
         func failOpens(video: URL, audio: URL, count: Int = 1, signedIn: Bool = true) {
             failingPairs = Array(repeating: .init(video: video, audio: audio, signedIn: signedIn), count: count)
         }
-        func invalidateCache(videoID: String?) async {}
+        func holdInvalidation() { blocked = true }
+        func invalidateCache(videoID: String?) async {
+            invalidating = true
+            defer { invalidating = false }
+            while blocked && !Task.isCancelled { try? await Task.sleep(for: .milliseconds(5)) }
+        }
 
         func resolve(videoID: String, preferredMaxHeight: Int) async throws -> ResolvedStream {
             requests.append(videoID)
@@ -412,6 +418,28 @@ final class PlaybackPreparationTests: XCTestCase {
         XCTAssertFalse((view as? PlayerSurfaceView)?.playerLayer.player === prepared.player)
         XCTAssertEqual(app.playerSnapshot.phase, .paused)
         XCTAssertEqual(app.playerSnapshot.positionSeconds, 8, accuracy: 0.2)
+    }
+
+    func testExitingWhileRetryInvalidatesAnUnopenedStreamKeepsTheManualMark() async throws {
+        try await requireFixture()
+        let resolver = Resolver(url: base.appendingPathComponent("media/sample.mp4"))
+        let app = try makeApp(resolver)
+        let sink = GatedSink()
+        await app.progressEngine.setRemoteSink(sink)
+        let picked = video()
+        await app.markWatched(app.videoActions(for: picked))
+        app.startPlayback(video: picked)
+        try await waitFor { app.activeStream != nil && !app.isResolvingPlayback }
+        await resolver.holdInvalidation()
+        defer { Task { await resolver.unblock() } }
+        app.retryPlayback()
+        try await waitFor { await resolver.invalidating }
+        app.exitPlayback()
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertNil(app.lastFirstFrameMs)
+        XCTAssertTrue(sink.events.isEmpty)
+        let saved = await app.progressEngine.resumeRecord(accountID: "guest", videoID: picked.id)
+        XCTAssertNotNil(saved?.markedWatchedAt)
     }
 
     func testStartupRetryKeepsPhoneSeekAndPauseAfterLoad() async throws {

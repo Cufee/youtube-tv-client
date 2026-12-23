@@ -1951,8 +1951,7 @@ public final class AppState {
     func startPlayback(video: YouTubeVideo, queue: PlaybackQueue, explicitStartPosition: Double? = nil,
                        retry: PlaybackRetry? = nil) {
         guard !isChangingAccount, isAvailable(video.id, access: video.access) else { return }
-        let replacingUnopened = awaitingSessionFrame
-        awaitingSessionFrame = false
+        awaitingSessionFrame = true
         playStartedAt = CACurrentMediaTime()
         ProfileTrace.event("play")
         startupRecovery = nil
@@ -2041,8 +2040,7 @@ public final class AppState {
                 guard isStillThisStart() else { return }
             }
             if let (position, duration) = previous {
-                await progressEngine.endSession(position: position, duration: duration, reason: "transition",
-                                                discardIfUnplayed: replacingUnopened)
+                await progressEngine.endSession(position: position, duration: duration, reason: "transition")
                 guard isStillThisStart() else { return }
             }
             let savedPlace = explicitStartPosition == nil
@@ -2111,7 +2109,8 @@ public final class AppState {
                     accountID: accountID,
                     video: named,
                     startPosition: effectiveStart,
-                    duration: duration
+                    duration: duration,
+                    discardIfUnplayed: true
                 )
                 // The session's start is another wait.
                 guard isStillThisStart() else { return }
@@ -2136,7 +2135,6 @@ public final class AppState {
                 Task { [allowHDR] in
                     await DiagnosticsTrace.shared.recordBackend(mpv: mpv, format: streamToPlay.primaryFormat, allowHDR: allowHDR)
                 }
-                awaitingSessionFrame = true
                 notePlayerLoad()
                 let signedPair = streamToPlay.selectedPrimedFiles?.signedIn == true
                 if !video.isLive, streamResolver.supportsDeliveryRecovery, streamToPlay.primaryFormat.url.host == "127.0.0.1",
@@ -2325,7 +2323,6 @@ public final class AppState {
     }
 
     public func exitPlayback() {
-        let leavingUnopened = awaitingSessionFrame
         awaitingSessionFrame = false
         claimedPreparation?.source.cancel()
         discardPlaybackPreparation()
@@ -2357,8 +2354,7 @@ public final class AppState {
 
         Task { await loungeReceiver.postNowPlaying(.idle) }
         Task {
-            await progressEngine.endSession(position: pos, duration: dur, reason: "exit",
-                                            discardIfUnplayed: leavingUnopened)
+            await progressEngine.endSession(position: pos, duration: dur, reason: "exit")
             await refreshContinueWatchingOnly()
         }
     }
@@ -2484,12 +2480,10 @@ public final class AppState {
                 return
             }
 
-            Task {
-                await progressEngine.tick(position: snap.positionSeconds, duration: snap.durationSeconds, isSeeking: snap.isSeeking)
-            }
+            if !awaitingSessionFrame { recordPlayingPosition(snap) }
         } else if case .ended(let reason) = snap.phase {
             if playerControls?.undoSkipTitle != nil { playerControls?.sourceChanged() }
-            if reason == .verifiedAudioVideoEnd {
+            if !awaitingSessionFrame, reason == .verifiedAudioVideoEnd {
                 let dur = max(snap.durationSeconds, activeStream?.durationSeconds ?? video.durationSeconds)
                 Task {
                     await progressEngine.endSession(position: dur, duration: dur, reason: "ended")
@@ -2499,6 +2493,12 @@ public final class AppState {
         }
 
         broadcastLoungeStateIfNeeded(for: video, snap: snap)
+    }
+
+    private func recordPlayingPosition(_ snap: PlaybackSnapshot) {
+        Task {
+            await progressEngine.tick(position: snap.positionSeconds, duration: snap.durationSeconds, isSeeking: snap.isSeeking)
+        }
     }
 
     private func handlePlaybackDidSeek(seconds: Double) {
@@ -2608,6 +2608,11 @@ public final class AppState {
     }
 
     private func handleFirstFrame(ms engineMs: Int) {
+        // A prepared player can already be playing offscreen. Start history at
+        // display even if the engine needs no further phase change.
+        if awaitingSessionFrame, playerSnapshot.phase == .playing {
+            recordPlayingPosition(playerSnapshot)
+        }
         awaitingSessionFrame = false
         startupRecovery = nil
         let ms = playStartedAt.map { max(1, Int((CACurrentMediaTime() - $0) * 1000)) } ?? engineMs

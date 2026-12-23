@@ -14,15 +14,14 @@ public struct VideoStoryboard: Equatable, Codable, Sendable {
 
     init?(_ board: YouTubeTVStoryboard) {
         guard board.count > 0, board.columns > 0, board.rows > 0, board.width > 0, board.height > 0,
-              !board.sheets.isEmpty else { return nil }
+              board.intervalSeconds > 0, !board.sheets.isEmpty else { return nil }
         sheets = board.sheets
         width = board.width
         height = board.height
         columns = board.columns
         rows = board.rows
         count = board.count
-        interval = board.intervalSeconds > 0 ? board.intervalSeconds : board.durationSeconds / Double(board.count)
-        guard interval > 0 else { return nil }
+        interval = board.intervalSeconds
     }
 
     public func frame(at seconds: Double) -> Frame? {

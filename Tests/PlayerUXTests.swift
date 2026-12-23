@@ -352,6 +352,16 @@ final class PlayerUXTests: XCTestCase {
         XCTAssertNil(board.frame(at: .infinity))
     }
 
+    func testSeekUsesTheTimedLevelWhenTheWiderSheetHasNoTiming() async throws {
+        let spec = "https://i.ytimg.com/sb/$L/$N.jpg"
+            + "|80#45#25#5#5#2000#M$M#narrow"
+            + "|160#90#100#10#10#0#default#wide"
+        let board = try await storyboard(spec, duration: 0)
+        let frame = try XCTUnwrap(board?.frame(at: 17))
+        XCTAssertEqual(frame.sheetURL.path, "/sb/0/M0.jpg")
+        XCTAssertEqual([frame.x, frame.y, frame.width, frame.height], [240, 45, 80, 45])
+    }
+
     func testStoryboardWithoutIntervalSpreadsFramesOverTheVideoAndRejectsBadSpecs() async throws {
         // The single-sheet level gives no interval: 100 frames across a 200 s video is one every 2 s.
         let parsed = try await storyboard("https://i.ytimg.com/sb/$L/$N.jpg?a=1|48#27#100#10#10#0#default#rs$A", duration: 200)

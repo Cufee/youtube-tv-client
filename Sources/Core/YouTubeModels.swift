@@ -24,6 +24,9 @@ public struct YouTubeVideo: Identifiable, Hashable, Codable, Sendable {
     public let isLive: Bool
     /// True when the item is a YouTube Short (reel/shorts lockup, `/shorts/` URL, or `#shorts` short-form item).
     public let isShort: Bool
+    /// Preserve unknown or newer core classifications separately from the two display filters.
+    var contentKind: String?
+    var contentKindSource: String?
 
     public init(
         id: String,
@@ -64,6 +67,7 @@ public struct YouTubeVideo: Identifiable, Hashable, Codable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, title, channelID, channelTitle, channelAvatarURL, descriptionText, thumbnailURL, bannerURL
         case durationSeconds, publishedYear, publishedLabel, viewCountLabel, chapters, accentHex, isLive, isShort
+        case contentKind, contentKindSource
     }
 
     /// Decodes payloads persisted before `isLive`, `isShort` or `channelAvatarURL` existed.
@@ -85,6 +89,8 @@ public struct YouTubeVideo: Identifiable, Hashable, Codable, Sendable {
         accentHex = try c.decodeIfPresent(String.self, forKey: .accentHex)
         isLive = try c.decodeIfPresent(Bool.self, forKey: .isLive) ?? false
         isShort = try c.decodeIfPresent(Bool.self, forKey: .isShort) ?? false
+        contentKind = try c.decodeIfPresent(String.self, forKey: .contentKind)
+        contentKindSource = try c.decodeIfPresent(String.self, forKey: .contentKindSource)
     }
 
     /// True if flagged as a Short by the parser or explicitly tagged `#shorts` / `#short`.
@@ -134,6 +140,7 @@ public struct VideoChapter: Identifiable, Hashable, Codable, Sendable {
     public let endSeconds: Double
     /// YouTube's own frame for the chapter, sharper than a storyboard cell.
     public var thumbnailURL: URL? = nil
+    var thumbnailFrame: VideoStoryboard.Frame?
 
     public init(title: String, startSeconds: Double, endSeconds: Double, thumbnailURL: URL? = nil) {
         self.title = title
@@ -146,7 +153,7 @@ public struct VideoChapter: Identifiable, Hashable, Codable, Sendable {
 extension YouTubeVideo {
     /// The uploading channel, when the video identifies one.
     public var channel: YouTubeChannel? {
-        channelID.isEmpty ? nil : YouTubeChannel(id: channelID, title: channelTitle)
+        channelID.isEmpty ? nil : YouTubeChannel(id: channelID, title: channelTitle, avatarURL: channelAvatarURL)
     }
 }
 
@@ -242,20 +249,6 @@ public enum YouTubeBrowseCategory: String, CaseIterable, Identifiable, Hashable,
     }
 }
 
-public struct PublicSearchResult: Equatable, Sendable {
-    public let videos: [YouTubeVideo]
-    public let channels: [YouTubeChannel]
-    /// Token for `PublicYouTubeBrowseClient.fetchContinuation(endpoint: "search", ...)`; it continues
-    /// after the last result on the page, so a `search` limit below the page size skips the rest.
-    public let continuationToken: String?
-
-    public init(videos: [YouTubeVideo], channels: [YouTubeChannel], continuationToken: String? = nil) {
-        self.videos = videos
-        self.channels = channels
-        self.continuationToken = continuationToken
-    }
-}
-
 /// One page of a paginated browse/search feed; `continuationToken` is nil on the last page.
 public struct PublicBrowsePage: Equatable, Sendable {
     public let videos: [YouTubeVideo]
@@ -269,52 +262,21 @@ public struct PublicBrowsePage: Equatable, Sendable {
     }
 }
 
-public struct PublicVideoContext: Equatable, Sendable {
-    public let videoID: String
-    public let title: String
-    public let descriptionText: String
-    public let channel: YouTubeChannel?
-    public let chapters: [VideoChapter]
-    public let relatedVideos: [YouTubeVideo]
-
-    public init(
-        videoID: String,
-        title: String = "",
-        descriptionText: String = "",
-        channel: YouTubeChannel? = nil,
-        chapters: [VideoChapter] = [],
-        relatedVideos: [YouTubeVideo] = []
-    ) {
-        self.videoID = videoID
-        self.title = title
-        self.descriptionText = descriptionText
-        self.channel = channel
-        self.chapters = chapters
-        self.relatedVideos = relatedVideos
-    }
+struct VideoContext {
+    let video: YouTubeVideo
+    let channel: YouTubeChannel?
+    let rating: YouTubeTVRating?
+    let isSubscribed: Bool?
+    /// A failed listing is retryable even if the video itself loaded.
+    let relatedVideos: [YouTubeVideo]?
 }
 
-public struct PublicChannelPage: Equatable, Sendable {
-    public let channel: YouTubeChannel
-    public let bannerURL: String?
-    public let descriptionText: String
-    public let videos: [YouTubeVideo]
-    /// Token for `PublicYouTubeBrowseClient.fetchContinuation(endpoint: "browse", ...)`.
-    public let continuationToken: String?
-
-    public init(
-        channel: YouTubeChannel,
-        bannerURL: String? = nil,
-        descriptionText: String = "",
-        videos: [YouTubeVideo] = [],
-        continuationToken: String? = nil
-    ) {
-        self.channel = channel
-        self.bannerURL = bannerURL
-        self.descriptionText = descriptionText
-        self.videos = videos
-        self.continuationToken = continuationToken
-    }
+struct ChannelPage {
+    let channel: YouTubeChannel
+    let bannerURL: String?
+    let descriptionText: String
+    let videos: [YouTubeVideo]?
+    let continuation: YouTubeTVContinuation?
 }
 
 public struct YouTubePlaylist: Identifiable, Hashable, Codable, Sendable {
@@ -561,6 +523,8 @@ public struct ResolvedStream: Equatable, Codable, Sendable {
     public let expiresAt: Date
     public let resolverEngine: String
     public let resolveLatencyMs: Int
+    /// From the same response as the streams. Do not persist expiring playback metadata.
+    var metadata: YouTubeTVVideoMetadata?
     /// A library-provided AVFoundation transport for this stream, excluded from persistence.
     public var playbackAsset: AVURLAsset? = nil
     /// Original, then provider default, when the app's language is unavailable.

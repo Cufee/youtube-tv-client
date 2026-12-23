@@ -47,6 +47,9 @@ targetTemplates:
       base:
         INFOPLIST_FILE: Info.plist
         INFOPLIST_KEY_CFBundleDisplayName: Scanline TV
+      configs:
+        Release:
+          DEPLOYMENT_POSTPROCESSING: YES
 targets:
   YouTubeTV:
     templates: [Client]

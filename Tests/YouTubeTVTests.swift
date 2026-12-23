@@ -914,6 +914,7 @@ final class YouTubeTVTests: XCTestCase {
         let app = AppState(defaults: defaults, youTubeTV: client)
         let card = YouTubeVideo(id: "short_clip1", title: "Excerpt", channelTitle: "Studio")
         await resetFixture()
+        defer { await resetFixture() }
         await injectFault(path: "/youtubei/v1/player", status: 200, body: [
             "playabilityStatus": ["status": "OK"], "videoDetails": ["videoId": card.id, "title": "Session excerpt"]
         ])
@@ -948,7 +949,6 @@ final class YouTubeTVTests: XCTestCase {
             XCTAssertFalse(full.video.isShort)
             XCTAssertTrue(full.video.chapters.isEmpty)
         }
-        await resetFixture()
     }
 
     /// Opt-in live verification against real `https://www.youtube.com/youtubei/v1/{browse,search,next}`

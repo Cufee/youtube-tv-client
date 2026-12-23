@@ -377,7 +377,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     private var player = AVPlayer()
     private var mediaServicesWereReset = false
     private let hostView = PlayerSurfaceView()
-    var isReadyForDisplay: Bool { hostView.playerLayer.isReadyForDisplay }
+    var nextPreparedPlayer: PreparedAVPlayer?
     /// The last good picture while a replacement item loads, so quality changes never go black.
     private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
@@ -392,7 +392,8 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     /// After a quality change, the playhead stays here until the new item plays past it.
     private var heldPositionSeconds: Double?
 
-    private var loadStartedAt: Date?
+    private var loadStartedAt: CFTimeInterval?
+    private let firstFrameDisplay = FirstFrameDisplay()
     private var didReportFirstFrame = false
     private var displayMatchTask: Task<Void, Never>?
     /// Fails a video that has not started within `startTimeLimit` of `load`.
@@ -462,6 +463,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     }
 
     isolated deinit {
+        firstFrameDisplay.cancel()
         headphones.stop()
         stallWatchTask?.cancel()
         if let mediaResetObserver { NotificationCenter.default.removeObserver(mediaResetObserver) }
@@ -594,30 +596,38 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         if player.currentItem != nil { captureTransitionFrame() }
         #endif
         tearDownItemObservers()
-        if mediaServicesWereReset { rebuildPlayer() }
+        let prepared = mediaServicesWereReset || nextAudioLanguage != nil ? nil : nextPreparedPlayer
+        nextPreparedPlayer = nil
+        let warmed = prepared?.take()
+        if let warmed {
+            replacePlayer(with: warmed)
+        } else if mediaServicesWereReset {
+            replacePlayer(with: AVPlayer())
+            PlaybackPlatform.setPlaybackCategory()
+            mediaServicesWereReset = false
+        }
         activateExclusiveAudioSession()
 
         currentTitle = title
         currentChannel = channel
-        loadStartedAt = Date()
+        loadStartedAt = CACurrentMediaTime()
         didReportFirstFrame = false
         seekGeneration += 1
         isSeekInFlight = false
         let clampedStart = max(0, startPosition)
-        pendingSeekSeconds = clampedStart > 0.5 ? clampedStart : nil
+        let alreadyPositioned = warmed != nil && prepared?.positioned == true
+        pendingSeekSeconds = clampedStart > 0.5 && !alreadyPositioned ? clampedStart : nil
         heldPositionSeconds = nil
 
-        var options: [String: Any] = [:]
-        if !headers.isEmpty {
-            options["AVURLAssetHTTPHeaderFieldsKey"] = headers
+        let item: AVPlayerItem
+        if let current = warmed?.currentItem {
+            item = current
+            ProfileTrace.event("adopt")
+        } else {
+            item = PreparedAVPlayer.makeItem(url: url, headers: headers, asset: asset)
+            PreparedAVPlayer.configureAudio(player, preferred: nextAudioLanguage, fallback: audioFallbackLanguages)
         }
-        let asset = asset ?? AVURLAsset(url: url, options: options)
-        let item = AVPlayerItem(asset: asset)
-        let languages = [nextAudioLanguage, PlaybackAudioTrack.appLanguage].compactMap { $0 } + audioFallbackLanguages
         nextAudioLanguage = nil
-        let criteria = AVPlayerMediaSelectionCriteria(preferredLanguages: languages,
-                                                      preferredMediaCharacteristics: nil)
-        player.setMediaSelectionCriteria(criteria, forMediaCharacteristic: .audible)
 
         snapshot = PlaybackSnapshot()
         snapshot.phase = .loading
@@ -633,8 +643,10 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         snapshot.captionTracks = sidecarTracks.map(PlaybackCaptionTrack.sidecar)
 
         observeItem(item)
-        player.pause()
-        player.replaceCurrentItem(with: item)
+        if warmed == nil {
+            player.pause()
+            player.replaceCurrentItem(with: item)
+        }
         headphones.start(
             isPlaying: { [weak self] in self?.playingIntent },
             setPlaying: { [weak self] playing in
@@ -649,6 +661,10 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         if shouldStartPaused() {
             snapshot.phase = .paused
         } else {
+            if alreadyPositioned, item.status == .readyToPlay {
+                // The first snapshot can show the controls without constructing a loading backdrop.
+                snapshot.phase = .playing
+            }
             player.rate = desiredRate
         }
         emitSnapshot()
@@ -747,6 +763,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
                 }
                 self.refreshCaptionText()
                 self.emitSnapshot()
+                self.scheduleFirstFrame()
                 self.updateNowPlayingInfo()
                 if finished && notifySeekCallback {
                     self.onDidSeek?(self.snapshot.positionSeconds)
@@ -767,6 +784,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
 
     public func stop() {
         startLimitTask?.cancel()
+        loadStartedAt = nil
         headphones.stop()
         tearDownItemObservers()
         seekGeneration += 1
@@ -1094,10 +1112,19 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
 
     private func installObservers() {
         installTimeObserver()
+        hostView.onAttach = { [weak self] in
+            guard let self, let item = player.currentItem, item.status == .readyToPlay else { return }
+            applyDisplayCriteriaIfAvailable(for: item)
+            scheduleFirstFrame()
+        }
+        observeDisplay()
+    }
+
+    private func observeDisplay() {
         readyDisplayObservation = hostView.playerLayer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] layer, _ in
             guard layer.isReadyForDisplay else { return }
             Task { @MainActor in
-                self?.recordFirstFrameIfNeeded()
+                self?.scheduleFirstFrame()
                 self?.clearTransitionFrameIfReady()
             }
         }
@@ -1105,25 +1132,26 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
 
     private func installTimeObserver() {
         let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
-        timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+        timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self, weak player] time in
             Task { @MainActor in
-                self?.handlePeriodicTick(time: time)
+                guard let self, player === self.player else { return }
+                self.handlePeriodicTick(time: time)
             }
         }
     }
 
-    /// A fresh player in place of one the media services reset left behind, with the audio
-    /// session set up again, as Apple asks after a reset.
-    private func rebuildPlayer() {
+    private func replacePlayer(with replacement: AVPlayer) {
         if let timeObserver { player.removeTimeObserver(timeObserver) }
         timeObserver = nil
         player.replaceCurrentItem(with: nil)
-        player = AVPlayer()
+        player = replacement
+        // During a rapid Next the old layer can become unready again after the
+        // replacement starts. Keep the mounted view, give each player its own layer.
+        hostView.resetPlayerLayer()
+        observeDisplay()
         player.automaticallyWaitsToMinimizeStalling = true
         hostView.playerLayer.player = player
         installTimeObserver()
-        PlaybackPlatform.setPlaybackCategory()
-        mediaServicesWereReset = false
     }
 
     private func observeItem(_ item: AVPlayerItem) {
@@ -1144,7 +1172,9 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         item.add(output)
         legibleOutput = (item, output)
         #endif
-        statusObservation = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
+        // A prepared item can already be ready before the engine starts observing it.
+        statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] observed, change in
+            guard change.newValue != .unknown else { return }
             Task { @MainActor in
                 guard let self, self.player.currentItem === observed else { return }
                 switch observed.status {
@@ -1154,7 +1184,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
                     if dur.isFinite, dur > 0 {
                         self.snapshot.durationSeconds = dur
                     }
-                    self.recordFirstFrameIfNeeded()
+                    self.scheduleFirstFrame()
                     self.applyDisplayCriteriaIfAvailable(for: observed)
                     self.discoverEmbeddedCaptions(for: observed)
                     self.discoverQualities(for: observed)
@@ -1240,6 +1270,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     }
 
     private func tearDownItemObservers() {
+        firstFrameDisplay.cancel()
         displayMatchTask?.cancel()
         displayMatchTask = nil
         if let selectionObserver { NotificationCenter.default.removeObserver(selectionObserver) }
@@ -1299,10 +1330,22 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         emitSnapshot()
     }
 
-    private func recordFirstFrameIfNeeded() {
-        guard !didReportFirstFrame, let started = loadStartedAt else { return }
+    /// Item readiness can precede the first picture, the resume seek and the player cover.
+    private var canShowFirstFrame: Bool {
+        !didReportFirstFrame && loadStartedAt != nil && playingIntent != nil
+            && pendingSeekSeconds == nil && !isSeekInFlight && player.currentItem?.status == .readyToPlay
+            && hostView.window != nil && hostView.playerLayer.isReadyForDisplay
+    }
+
+    private func scheduleFirstFrame() {
+        guard canShowFirstFrame else { return }
+        firstFrameDisplay.schedule(in: hostView) { [weak self] in self?.firstRefresh() }
+    }
+
+    private func firstRefresh() {
+        guard canShowFirstFrame, let started = loadStartedAt else { return }
         didReportFirstFrame = true
-        let ms = max(1, Int(Date().timeIntervalSince(started) * 1000))
+        let ms = max(1, Int((CACurrentMediaTime() - started) * 1000))
         snapshot.firstFrameMs = ms
         emitSnapshot()
         onFirstFrame?(ms)

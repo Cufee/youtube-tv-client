@@ -352,6 +352,10 @@ public final class AppState {
 
     // Active Playback Presentation
     public var activeVideo: YouTubeVideo?
+    /// Install a prepared player before constructing the full-screen controls. Otherwise
+    /// rendering a loading screen holds up the handoff even when the picture is ready.
+    private var installingPreparedPlayer = false
+    var presentedVideo: YouTubeVideo? { installingPreparedPlayer && isResolvingPlayback ? nil : activeVideo }
     /// A phone can control playback before the player appears.
     @ObservationIgnored weak var playerControls: PlayerUIModel?
     public var activeQueue: [YouTubeVideo] = []
@@ -394,12 +398,16 @@ public final class AppState {
     @ObservationIgnored var debugLog = LocalDebugLog.shared
     @ObservationIgnored private var playbackAttempt = UUID()
     @ObservationIgnored private var playbackStage: LocalDebugLog.Operation = .resolve
-    @ObservationIgnored private var currentItemReady = false
+    @ObservationIgnored private var playStartedAt: CFTimeInterval?
+    @ObservationIgnored private(set) var preparation: PlaybackPreparation?
+    @ObservationIgnored private weak var claimedPreparation: PlaybackPreparation?
+    @ObservationIgnored private var pendingBrowseFocus: UUID?
+    @ObservationIgnored private var nextBrowsePreparation = ContinuousClock.now
+    @ObservationIgnored private var queueExpiry: Task<Void, Never>?
+    @ObservationIgnored private var renewQueueNearEnd = false
     @ObservationIgnored private var notedPlayerFailure = false
+    @ObservationIgnored private var startupRecovery: (attempt: UUID, generation: Int, position: Double)?
     private var activePlaybackCPN: String = LoungeWire.makeCPN()
-    /// The start whose next video was warmed, so a later first frame of that start (a quality
-    /// change reloads the player) does not warm it again.
-    @ObservationIgnored private var preparedNextForCPN: String?
     private var loungeListID: String?
     private var lastPublishedLoungeVideoID: String?
     private var lastPublishedLoungePhase: LoungePlaybackState?
@@ -433,7 +441,7 @@ public final class AppState {
             let account = args.firstIndex(of: "--auto-account").flatMap { args.indices.contains($0 + 1) ? args[$0 + 1] : nil }
             client = FixtureYouTubeTVClient(baseURL: fixture, signedInAs: account)
         } else {
-            client = YouTubeTV.client(YouTubeTVConfiguration())
+            client = YouTubeTV.client(YouTubeTVConfiguration(playbackAccountPolicy: .accountFirst))
         }
         self.youTubeTV = client
         self.publicBrowseClient = publicBrowseClient ?? PublicYouTubeBrowseClient(
@@ -582,6 +590,7 @@ public final class AppState {
     /// The app is in front again: a report made as it left may not have gone out.
     public func appBecameActive() {
         refreshDisplayOutput()
+        if activeVideo != nil, playbackStage == .playback { prepareNextInQueue() }
         Task { await watchHistorySink?.retry() }
     }
 
@@ -741,6 +750,8 @@ public final class AppState {
     public func setAutoplayQueue(_ enabled: Bool) {
         autoplayQueue = enabled
         defaults.set(enabled, forKey: "autoplay_queue")
+        if !enabled, activeVideo != nil { discardPlaybackPreparation() }
+        if enabled, playbackStage == .playback { prepareNextInQueue() }
     }
 
     func refreshDisplayOutput() {
@@ -862,6 +873,7 @@ public final class AppState {
 
     func finishSignIn(challenge: any YouTubeTVSignIn) async throws -> YouTubeTVAccount {
         guard !isCompletingSignIn, !isChangingAccount else { throw CancellationError() }
+        discardPlaybackPreparation()
         isCompletingSignIn = true
         defer { isCompletingSignIn = false }
         let account = try await youTubeTV.completeSignIn(challenge)
@@ -925,6 +937,7 @@ public final class AppState {
     /// asked for meanwhile waits for the new account.
     private func beginAccountChange() {
         isChangingAccount = true
+        discardPlaybackPreparation()
         invalidateWatchHistory()
     }
 
@@ -1684,6 +1697,65 @@ public final class AppState {
 
     // MARK: - Playback Lifecycle
 
+    /// Cards and details share one limit. Focus changes replace the pending
+    /// request, so a fast scroll never queues work for cards already passed.
+    /// Play and the single autoplay successor do not wait for this timer.
+    func prepareAfterDwell(_ video: YouTubeVideo) async {
+        guard !Task.isCancelled, activeVideo == nil, !video.isLive, video.durationSeconds > 0 else { return }
+        let focus = UUID()
+        pendingBrowseFocus = focus
+        let earliest = max(ContinuousClock.now.advanced(by: .milliseconds(500)), nextBrowsePreparation)
+        do { try await Task.sleep(until: earliest, clock: .continuous) } catch { return }
+        guard pendingBrowseFocus == focus, !Task.isCancelled, activeVideo == nil,
+              !isChangingAccount, !isCompletingSignIn else { return }
+        pendingBrowseFocus = nil
+        nextBrowsePreparation = .now.advanced(by: .seconds(10))
+        await prepareWhileFocused(video)
+    }
+
+    /// Bound the work to the focused card or Details page. A focus task can finish after
+    /// another one took its place, or after Play took ownership of the paused player.
+    func prepareWhileFocused(_ video: YouTubeVideo, start: Double? = nil) async {
+        guard !Task.isCancelled, activeVideo == nil else { return }
+        let owner = UUID()
+        guard beginPreparation(video, owner: owner, start: start) else { return }
+        try? await Task.sleep(for: .seconds(PlaybackPreparation.lifetime))
+        if preparation?.owner == owner { preparation = nil }
+    }
+
+    @discardableResult
+    private func beginPreparation(_ video: YouTubeVideo, owner: UUID, start: Double? = nil) -> Bool {
+        guard !video.isLive, video.durationSeconds > 0, !isChangingAccount, !isCompletingSignIn,
+              nativePlaybackEngine is AVPlayerPlaybackEngine else { return false }
+        preparation = PlaybackPreparation(
+            video: video, accountID: activeAccount?.id, accountGeneration: accountGeneration, owner: owner,
+            resolver: streamResolver, progress: progressEngine,
+            accountPlace: activeAccount == nil ? nil : accountPlaces[video.id],
+            explicitStart: start, allowHDR: allowHDR
+        )
+        ProfileTrace.event("preparing")
+        return true
+    }
+
+    func discardPlaybackPreparation() {
+        pendingBrowseFocus = nil
+        preparation = nil
+        queueExpiry?.cancel()
+        queueExpiry = nil
+        renewQueueNearEnd = false
+    }
+
+    private func takePreparation(for video: YouTubeVideo) -> PlaybackPreparation? {
+        claimedPreparation?.source.cancel()
+        defer { discardPlaybackPreparation() }
+        guard let preparation, preparation.videoID == video.id,
+              preparation.accountID == activeAccount?.id, preparation.accountGeneration == accountGeneration,
+              !isCompletingSignIn, !preparation.failedBeforePlay else { return nil }
+        preparation.claim()
+        claimedPreparation = preparation
+        return preparation
+    }
+
     func recheckPauseRequested() -> Bool {
         handoffHeadphones.recheckRoute()
         return pauseRequested
@@ -1718,14 +1790,22 @@ public final class AppState {
         if let activeVideo { hidden.remove(activeVideo.id) }
         guard !hidden.isEmpty else { return }
         activeQueue.removeAll { hidden.contains($0.id) }
+        if playbackStage == .playback { prepareNextInQueue() }
     }
 
     public func startPlayback(video: YouTubeVideo, queue: [YouTubeVideo] = [], explicitStartPosition: Double? = nil) {
         startPlayback(video: video, queue: .videos(queue), explicitStartPosition: explicitStartPosition)
     }
 
-    func startPlayback(video: YouTubeVideo, queue: PlaybackQueue, explicitStartPosition: Double? = nil) {
+    func startPlayback(video: YouTubeVideo, queue: PlaybackQueue, explicitStartPosition: Double? = nil,
+                       retrying: Bool = false) {
         guard !isChangingAccount else { return }
+        playStartedAt = CACurrentMediaTime()
+        ProfileTrace.event("play")
+        startupRecovery = nil
+        if retrying { discardPlaybackPreparation() }
+        let prepared = takePreparation(for: video)
+        installingPreparedPlayer = activeVideo == nil && prepared?.readyToPlay == true
         pauseRequested = false
         if activeVideo == nil {
             handoffHeadphones.startPauseOnly { [weak self] in self?.routeInterrupted() }
@@ -1743,7 +1823,6 @@ public final class AppState {
         playbackStage = .resolve
         debugLog.record(.resolve, .started, attempt: playbackAttempt)
         playerSnapshot = PlaybackSnapshot()
-        ProfileTrace.event("play")
         linkedVideoID = nil
         refreshDisplayOutput()
         playbackOptions = nil
@@ -1785,9 +1864,9 @@ public final class AppState {
         }
 
         let cpn = activePlaybackCPN
+        let generation = accountGeneration
         Task {
             let accountID = activeAccount?.id ?? "guest"
-            let generation = accountGeneration
             /// Whether this start is still the one in hand, asked after each wait. Not when the
             /// video was left, or started again: the newer start's seek and player are its own,
             /// and an older one that went on took the seek and loaded over it. When the account
@@ -1803,6 +1882,11 @@ public final class AppState {
             }
             // Read before anything is waited for: after that the places may be another account's.
             let accountPlace = activeAccount == nil ? nil : accountPlaces[video.id]
+            if retrying {
+                guard isStillThisStart() else { return }
+                await streamResolver.invalidateCache(videoID: video.id)
+                guard isStillThisStart() else { return }
+            }
             if let (position, duration) = previous {
                 await progressEngine.endSession(position: position, duration: duration, reason: "transition")
                 guard isStillThisStart() else { return }
@@ -1815,9 +1899,21 @@ public final class AppState {
             // until the same attempt check that protects the player and the private failure log.
             let failure = Mutex<YouTubeTVPlaybackFailure?>(nil)
             do {
-                let resolved = try await streamResolver.resolve(videoID: video.id, preferredMaxHeight: 2160) { report in
-                    failure.withLock { $0 = report }
+                let resolving = CACurrentMediaTime()
+                let candidate = try await prepared?.source.value
+                guard isStillThisStart() else { return }
+                let source = candidate?.isCurrent() == true && prepared?.accountID == activeAccount?.id
+                    && !isChangingAccount && !isCompletingSignIn ? candidate : nil
+                let resolved: ResolvedStream
+                if let source {
+                    resolved = source.resolved
+                } else {
+                    installingPreparedPlayer = false
+                    resolved = try await streamResolver.resolve(videoID: video.id, preferredMaxHeight: 2160) { report in
+                        failure.withLock { $0 = report }
+                    }
                 }
+                let resolveMs = Int((CACurrentMediaTime() - resolving) * 1000)
                 guard isStillThisStart() else { return }
                 playbackStage = .selectFormat
                 debugLog.record(.selectFormat, .started, attempt: playbackAttempt)
@@ -1829,13 +1925,15 @@ public final class AppState {
                     duration: video.durationSeconds,
                     streamDuration: resolved.durationSeconds
                 )
-                let options = await resolved.playbackOptions()
+                let options: ResolvedStream.PlaybackOptions
+                if let source { options = source.options }
+                else { options = await resolved.playbackOptions() }
                 guard isStillThisStart() else { return }
                 let streamToPlay = try options.stream(allowHDR: allowHDR)
                 playbackOptions = options
                 activeStream = streamToPlay
-                lastResolveMs = resolved.resolveLatencyMs
-                ProfileTrace.event("resolved", ["ms": resolved.resolveLatencyMs])
+                lastResolveMs = resolveMs
+                ProfileTrace.event("resolved", ["ms": resolveMs])
 
                 // The playback response already has the player metadata. Never wait for a second
                 // lookup before starting an unknown video from a link or phone.
@@ -1853,8 +1951,7 @@ public final class AppState {
                     effectiveStart = resumePos
                 }
 
-                await DiagnosticsTrace.shared.addNote("beginning playback session")
-                guard isStillThisStart() else { return }
+                Task { await DiagnosticsTrace.shared.addNote("beginning playback session") }
                 await progressEngine.beginSession(
                     accountID: accountID,
                     video: named,
@@ -1874,38 +1971,63 @@ public final class AppState {
                     guard isStillThisStart() else { return }
                 }
                 isAwaitingSeekLanding = false
+                let matched = source != nil && prepared?.matches(streamToPlay, startPosition: startPosition) == true
+                    && prepared?.accountID == activeAccount?.id && !isChangingAccount && !isCompletingSignIn
+                let warmedMPV = matched && prepared?.alternate?.canPromote == true ? prepared?.alternate : nil
+                let rate = alternatePlaybackEngine?.snapshot.rate ?? 1
+                if let warmedMPV { alternatePlaybackEngine = warmedMPV }
                 selectPlaybackBackend(for: streamToPlay)
                 let mpv = playbackEngine is MPVPlaybackEngine
                 Task { [allowHDR] in
                     await DiagnosticsTrace.shared.recordBackend(mpv: mpv, format: streamToPlay.primaryFormat, allowHDR: allowHDR)
                 }
-                (playbackEngine as? AVPlayerPlaybackEngine)?.audioFallbackLanguages = streamToPlay.audioFallbackLanguages
-                (playbackEngine as? MPVPlaybackEngine)?.setSeparateAudio(streamToPlay.separateAudio)
                 notePlayerLoad()
-                playbackEngine.load(
-                    url: streamToPlay.primaryFormat.url,
-                    headers: streamToPlay.primaryFormat.headers,
-                    startPosition: startPosition,
-                    title: named.title,
-                    channel: named.channelTitle,
-                    // A playlist's top step is not what plays; its own qualities replace this once read.
-                    qualityLabel: streamToPlay.primaryFormat.isHLS ? "Auto" : (streamToPlay.primaryFormat.menuLabel ?? streamToPlay.primaryFormat.qualityLabel),
-                    asset: streamToPlay.playbackAsset,
-                    shouldStartPaused: recheckPauseRequested
-                )
+                if !retrying, !video.isLive, streamResolver.supportsDeliveryRecovery,
+                   streamToPlay.primaryFormat.url.host == "127.0.0.1" {
+                    startupRecovery = (playbackAttempt, generation, startPosition)
+                }
+                if let warmedMPV {
+                    ProfileTrace.event("adopt")
+                    warmedMPV.promote(title: named.title, channel: named.channelTitle, rate: rate,
+                                      shouldStartPaused: recheckPauseRequested)
+                } else {
+                    if let native = playbackEngine as? AVPlayerPlaybackEngine {
+                        native.audioFallbackLanguages = streamToPlay.audioFallbackLanguages
+                        native.nextPreparedPlayer = matched ? prepared?.native : nil
+                    }
+                    (playbackEngine as? MPVPlaybackEngine)?.setSeparateAudio(streamToPlay.separateAudio)
+                    playbackEngine.load(
+                        url: streamToPlay.primaryFormat.url,
+                        headers: streamToPlay.primaryFormat.headers,
+                        startPosition: startPosition,
+                        title: named.title,
+                        channel: named.channelTitle,
+                        // A playlist's top step is not what plays; its own qualities replace this once read.
+                        qualityLabel: streamToPlay.primaryFormat.isHLS ? "Auto" : (streamToPlay.primaryFormat.menuLabel ?? streamToPlay.primaryFormat.qualityLabel),
+                        asset: streamToPlay.playbackAsset,
+                        shouldStartPaused: recheckPauseRequested
+                    )
+                }
                 if pauseRequested, playerSnapshot.phase != .paused { playbackEngine.pause() }
                 isResolvingPlayback = false
+                installingPreparedPlayer = false
                 playbackEngine.setSidecarCaptionTracks(resolved.captions)
+                if playbackStage == .playback { prepareNextInQueue() }
             } catch {
                 guard isStillThisStart() else { return }
+                // A resolution that failed while Play was waiting is this attempt's result.
+                // Retrying here would silently spend a second full network deadline.
+                let preparedFailure = error as? PlaybackPreparation.ResolutionFailure
+                let error = preparedFailure?.original ?? error
                 if error is CancellationError || Task.isCancelled {
                     exitPlayback()
                     return
                 }
                 isResolvingPlayback = false
+                installingPreparedPlayer = false
                 let reason = playbackStage == .selectFormat ? .noSDR : LocalDebugLog.resolutionResult(error)
                 debugLog.playbackFailed(playbackStage, reason, attempt: playbackAttempt, videoID: video.id,
-                                        resolution: failure.withLock { $0 })
+                                        resolution: preparedFailure?.report ?? failure.withLock { $0 })
                 playerError = error.localizedDescription
                 ProfileTrace.event("playError")
                 await loungeReceiver.postNowPlaying(.idle)
@@ -1918,8 +2040,7 @@ public final class AppState {
     /// the selected stream needs VP9/AV1. This is app policy, not a library assumption.
     private func selectPlaybackBackend(for stream: ResolvedStream) {
         let previous = playbackEngine
-        let codec = stream.primaryFormat.videoCodec?.lowercased() ?? ""
-        let needsAlternate = stream.primaryFormat.isVP9 || codec.hasPrefix("av01")
+        let needsAlternate = stream.needsAlternateBackend
         if needsAlternate, let alternate = alternatePlaybackEngine {
             playbackEngine = alternate
         } else if needsAlternate {
@@ -1969,12 +2090,12 @@ public final class AppState {
 
     private func notePlayerLoad() {
         playbackStage = .load
-        currentItemReady = false
         notedPlayerFailure = false
         debugLog.record(.load, .started, attempt: playbackAttempt)
     }
 
     private func reload(_ format: PlaybackFormat, video: YouTubeVideo, previous: PlaybackSnapshot, asset: AVURLAsset?) {
+        playStartedAt = CACurrentMediaTime()
         playerControls?.sourceChanged()
         let mpv = playbackEngine is MPVPlaybackEngine
         Task { [allowHDR] in await DiagnosticsTrace.shared.recordBackend(mpv: mpv, format: format, allowHDR: allowHDR) }
@@ -2001,6 +2122,7 @@ public final class AppState {
         let from = playerSnapshot.positionSeconds
         let dur = max(playerSnapshot.durationSeconds, activeStream?.durationSeconds ?? activeVideo?.durationSeconds ?? 0)
         let clamped = max(0, dur > 0 ? min(dur, targetSeconds) : targetSeconds)
+        startupRecovery?.position = clamped
         ProfileTrace.event("seek", ["from": from, "to": clamped])
         playbackEngine.seek(to: clamped)
         Task {
@@ -2015,6 +2137,7 @@ public final class AppState {
     }
 
     public func pausePlayback() {
+        if playbackStage == .load { pauseRequested = true }
         let pos = playerSnapshot.positionSeconds
         let dur = max(playerSnapshot.durationSeconds, activeStream?.durationSeconds ?? activeVideo?.durationSeconds ?? 0)
         playbackEngine.pause()
@@ -2036,6 +2159,11 @@ public final class AppState {
     }
 
     public func exitPlayback() {
+        claimedPreparation?.source.cancel()
+        discardPlaybackPreparation()
+        startupRecovery = nil
+        installingPreparedPlayer = false
+        playStartedAt = nil
         // Capture the playhead before stopping the engine resets it.
         let pos = playerSnapshot.positionSeconds
         let dur = max(playerSnapshot.durationSeconds, activeStream?.durationSeconds ?? activeVideo?.durationSeconds ?? 0)
@@ -2069,8 +2197,7 @@ public final class AppState {
     /// Starts again after a failed stream, with a fresh resolution and AVFoundation loader.
     public func retryPlayback(explicitStartPosition: Double? = nil) {
         guard !isChangingAccount, let video = activeVideo else { return }
-        Task { await streamResolver.invalidateCache(videoID: video.id) }
-        startPlayback(video: video, queue: .current, explicitStartPosition: explicitStartPosition)
+        startPlayback(video: video, queue: .current, explicitStartPosition: explicitStartPosition, retrying: true)
         debugLog.record(.playback, .retry, attempt: playbackAttempt)
     }
 
@@ -2114,13 +2241,6 @@ public final class AppState {
         playerSnapshot = snap
         guard let video = activeVideo else { return }
 
-        // AVPlayer's timing callback can fire at item readiness, before the layer has a picture.
-        if playbackStage == .load, currentItemReady,
-           let native = playbackEngine as? AVPlayerPlaybackEngine, native.isReadyForDisplay {
-            ProfileTrace.event("displayedFrame")
-            noteDisplayedFrame()
-        }
-
         // While the player seeks, its place is the one it was asked for. The first place it
         // gives after that is where it landed, and what is watched next counts from there.
         if snap.isSeeking {
@@ -2142,10 +2262,29 @@ public final class AppState {
                 notedPlayerFailure = true
                 debugLog.playbackFailed(playbackStage, failure, attempt: playbackAttempt, videoID: video.id)
                 Task { await DiagnosticsTrace.shared.addNote("player failed") }
+                // A player can reject the selected rendition after the media probe
+                // succeeds. Retry the same position once, only before the first frame.
+                if playbackStage == .load, let recovery = startupRecovery,
+                   recovery.attempt == playbackAttempt, recovery.generation == accountGeneration {
+                    Task { [weak self] in
+                        guard let self, playbackAttempt == recovery.attempt, playbackStage == .load,
+                              accountGeneration == recovery.generation, activeVideo?.id == video.id,
+                              !isChangingAccount, let position = startupRecovery?.position else { return }
+                        let pressedAt = playStartedAt
+                        let keepPaused = pauseRequested
+                        retryPlayback(explicitStartPosition: position)
+                        pauseRequested = keepPaused
+                        playStartedAt = pressedAt
+                    }
+                }
             }
         }
 
         if case .playing = snap.phase, snap.durationSeconds > 0 {
+            if renewQueueNearEnd, !snap.isSeeking,
+               snap.durationSeconds - snap.positionSeconds <= 30 * Double(snap.rate) {
+                prepareNextInQueue()
+            }
             if sponsorBlockEnabled, !isResolvingPlayback, !snap.isSeeking,
                !activeSponsorSegments.isEmpty,
                let seg = SponsorBlockClient.nextSegmentToSkip(
@@ -2294,14 +2433,13 @@ public final class AppState {
         )
     }
 
-    private func noteDisplayedFrame() {
+    private func handleFirstFrame(ms engineMs: Int) {
+        startupRecovery = nil
+        let ms = playStartedAt.map { max(1, Int((CACurrentMediaTime() - $0) * 1000)) } ?? engineMs
+        playStartedAt = nil
+        ProfileTrace.event("displayedFrame", ["ms": ms])
         playbackStage = .playback
         debugLog.record(.playback, .firstFrame, attempt: playbackAttempt)
-    }
-
-    private func handleFirstFrame(ms: Int) {
-        currentItemReady = true
-        if !(playbackEngine is AVPlayerPlaybackEngine) { noteDisplayedFrame() }
         lastFirstFrameMs = ms
         ProfileTrace.event("firstFrame", ["ms": ms])
         let resolveMs = lastResolveMs ?? 0
@@ -2316,20 +2454,27 @@ public final class AppState {
         prepareNextInQueue()
     }
 
-    /// Warms the video that Next or autoplay would start, once this one shows its picture, so
-    /// that start skips most of finding the stream. The library joins a warm-up already in
-    /// flight and decides when a prepared result may still be reused, so nothing here judges expiry.
+    /// Next and autoplay both start at zero, even if this video has a saved place.
     private func prepareNextInQueue() {
         // The frame belongs to the start in hand only once its stream is in the player.
-        guard autoplayQueue, !isResolvingPlayback, preparedNextForCPN != activePlaybackCPN,
-              let current = activeVideo,
+        guard autoplayQueue, !isResolvingPlayback, let current = activeVideo else { return }
+        guard
               let index = activeQueue.firstIndex(where: { $0.id == current.id }),
-              index + 1 < activeQueue.count else { return }
+              index + 1 < activeQueue.count else { discardPlaybackPreparation(); return }
         let next = activeQueue[index + 1]
+        guard preparation?.videoID != next.id else { return }
+        discardPlaybackPreparation()
         // The library reports no length for live and upcoming streams; neither has a stream to warm.
-        guard next.id != current.id, !next.isLive, next.durationSeconds > 0 else { return }
-        preparedNextForCPN = activePlaybackCPN
-        Task { await streamResolver.prepare(videoID: next.id) }
+        let owner = UUID()
+        guard next.id != current.id, beginPreparation(next, owner: owner, start: 0) else { return }
+        // Keep Next responsive early on. On a long video release the paused player,
+        // then warm the successor again with time for a full probe before autoplay.
+        queueExpiry = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(PlaybackPreparation.lifetime))
+            guard !Task.isCancelled, let self, preparation?.owner == owner else { return }
+            preparation = nil
+            renewQueueNearEnd = true
+        }
     }
 
     public func refreshContinueWatchingOnly() async {
@@ -2586,6 +2731,7 @@ public final class AppState {
             if !activeQueue.contains(where: { $0.id == videoID }) {
                 let video = lookupKnownVideo(id: videoID) ?? YouTubeVideo(id: videoID, title: videoID, channelTitle: "YouTube")
                 activeQueue.append(video)
+                if playbackStage == .playback { prepareNextInQueue() }
             }
 
         case .play:

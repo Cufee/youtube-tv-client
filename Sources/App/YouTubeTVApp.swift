@@ -27,7 +27,10 @@ struct YouTubeTVApp: App {
                 .onOpenURL { appState.open($0) }
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active { appState.appBecameActive() }
-                    if phase == .background { appState.debugLog.flushBeforeSuspension() }
+                    if phase == .background {
+                        appState.discardPlaybackPreparation()
+                        appState.debugLog.flushBeforeSuspension()
+                    }
                 }
                 #if os(macOS)
                 // The one window takes every link; without this each would open another window.

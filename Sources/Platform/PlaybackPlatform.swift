@@ -8,12 +8,30 @@ import UIKit
 public typealias PlatformView = UIView
 
 final class PlayerSurfaceView: UIView {
-    override class var layerClass: AnyClass { AVPlayerLayer.self }
-    var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    private(set) var playerLayer = AVPlayerLayer()
+    var onAttach: (() -> Void)?
+
+    func resetPlayerLayer() {
+        playerLayer.removeFromSuperlayer()
+        playerLayer = AVPlayerLayer()
+        playerLayer.frame = bounds
+        layer.addSublayer(playerLayer)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        playerLayer.frame = bounds
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { onAttach?() }
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .black
+        layer.addSublayer(playerLayer)
     }
 
     required init?(coder: NSCoder) {
@@ -25,7 +43,19 @@ import AppKit
 public typealias PlatformView = NSView
 
 final class PlayerSurfaceView: NSView {
-    let playerLayer = AVPlayerLayer()
+    private(set) var playerLayer = AVPlayerLayer()
+    var onAttach: (() -> Void)?
+
+    func resetPlayerLayer() {
+        playerLayer = AVPlayerLayer()
+        playerLayer.backgroundColor = NSColor.black.cgColor
+        layer = playerLayer
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { onAttach?() }
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -39,6 +69,42 @@ final class PlayerSurfaceView: NSView {
     }
 }
 #endif
+
+/// Wait for a refresh with the video surface in a window. A decoder can become ready
+/// offscreen, and SwiftUI can attach the view before giving it its final size.
+@MainActor
+final class FirstFrameDisplay: NSObject {
+    private weak var view: PlatformView?
+    private var link: CADisplayLink?
+    private var action: (() -> Void)?
+
+    func schedule(in view: PlatformView, action: @escaping () -> Void) {
+        guard link == nil, view.window != nil else { return }
+        self.view = view
+        self.action = action
+        #if os(tvOS)
+        let link = CADisplayLink(target: self, selector: #selector(refresh))
+        #else
+        let link = view.displayLink(target: self, selector: #selector(refresh))
+        #endif
+        self.link = link
+        link.add(to: .main, forMode: .common)
+    }
+
+    func cancel() {
+        link?.invalidate()
+        link = nil
+        action = nil
+    }
+
+    @objc private func refresh() {
+        guard let view, view.window != nil else { cancel(); return }
+        guard !view.bounds.isEmpty, !view.isHidden else { return }
+        let deliver = action
+        cancel()
+        deliver?()
+    }
+}
 
 @MainActor
 enum PlaybackPlatform {

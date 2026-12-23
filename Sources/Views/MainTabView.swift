@@ -141,7 +141,7 @@ struct MainTabView: View {
             .environment(\.railHasFocus, isRailExpanded)
             .environment(\.railEntersPageAtTop, isRailExpanded && focusModel.returnFocus == nil && !returningToFallback)
             .environment(\.channelResolver, { [appState] in await appState.channel(for: $0) })
-            .environment(\.playbackResolver, appState.streamResolver)
+            .environment(\.playbackPreparer, appState)
             .environment(\.pushedPageRegistrar, PushedPageRegistrar(
                 show: { id, dismiss, isSettings in pushedPage = (id, dismiss, isSettings) },
                 hide: { id in if pushedPage?.id == id { pushedPage = nil } }
@@ -572,11 +572,14 @@ private struct PlayerCover: ViewModifier {
 
     func body(content: Content) -> some View {
         let presentation = Binding(
-            get: { appState.activeVideo.map(Presentation.init) },
+            get: { appState.presentedVideo.map(Presentation.init) },
             set: { if $0 == nil, appState.activeVideo != nil { appState.exitPlayback() } }
         )
         content.platformFullScreenCover(item: presentation) { item in
             PlayerView(appState: appState, video: item.video)
+        }
+        .transaction(value: presentation.wrappedValue != nil) { transaction in
+            if presentation.wrappedValue != nil { transaction.disablesAnimations = true }
         }
     }
 }

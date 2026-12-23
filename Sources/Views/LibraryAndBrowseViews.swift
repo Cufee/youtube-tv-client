@@ -1073,9 +1073,7 @@ private struct VideoDetailPage: View {
             if let chapter { lastChapter = chapter }
         }
         .reportsPushedPage()
-        .task {
-            if !appState.isChangingAccount { await appState.streamResolver.prepare(videoID: video.id) }
-        }
+        .task(id: video.id) { await appState.prepareAfterDwell(video) }
         .task {
             guard !appState.isChangingAccount else { return }
             // Popping back keeps the related videos, so Back lands on the one it left from. The

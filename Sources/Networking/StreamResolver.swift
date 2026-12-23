@@ -40,6 +40,8 @@ public enum StreamResolverError: Error, Equatable, LocalizedError, Sendable {
 /// Strictly decoupled from account authorization and watch-progress sync:
 /// a resolver only maps `videoID -> ResolvedStream` (URLs, formats, captions, chapters).
 public protocol StreamResolver: Sendable {
+    /// Invalidating a local delivery can select a different transport on the next resolution.
+    var supportsDeliveryRecovery: Bool { get }
     func prepare(videoID: String) async
     func resolve(videoID: String, preferredMaxHeight: Int) async throws -> ResolvedStream
     func resolve(videoID: String, preferredMaxHeight: Int,
@@ -48,6 +50,8 @@ public protocol StreamResolver: Sendable {
 }
 
 extension StreamResolver {
+    public var supportsDeliveryRecovery: Bool { false }
+
     public func prepare(videoID: String) async {}
 
     public func resolve(videoID: String, preferredMaxHeight: Int,

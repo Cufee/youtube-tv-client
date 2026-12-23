@@ -1,0 +1,288 @@
+import AVFoundation
+import UIKit
+import XCTest
+@testable import YouTubeTV
+
+@MainActor
+final class PlaybackPreparationTests: XCTestCase {
+    private actor Resolver: StreamResolver {
+        nonisolated let supportsDeliveryRecovery = true
+        let url: URL
+        private(set) var requests: [String] = []
+        private var blocked: Bool
+        private var firstExpiry: Date?
+
+        init(url: URL, blocked: Bool = false, firstExpiry: Date? = nil) {
+            self.url = url
+            self.blocked = blocked
+            self.firstExpiry = firstExpiry
+        }
+
+        func unblock() { blocked = false }
+        func invalidateCache(videoID: String?) async {}
+
+        func resolve(videoID: String, preferredMaxHeight: Int) async throws -> ResolvedStream {
+            requests.append(videoID)
+            let expiry = firstExpiry ?? Date().addingTimeInterval(3600)
+            firstExpiry = nil
+            while blocked { try await Task.sleep(for: .milliseconds(5)) }
+            return ResolvedStream(
+                videoID: videoID, title: "Test", durationSeconds: 20,
+                primaryFormat: PlaybackFormat(id: "file", url: url, mimeType: "video/mp4", height: 720, videoCodec: "avc1"),
+                expiresAt: expiry, resolverEngine: "fixture"
+            )
+        }
+    }
+
+    private var base: URL {
+        let port = UInt16(ProcessInfo.processInfo.environment["YT_FIXTURE_PORT"] ?? "") ?? 44199
+        return URL(string: "http://127.0.0.1:\(port)")!
+    }
+
+    private func requireFixture() async throws {
+        let health = try? await URLSession.shared.data(from: base.appendingPathComponent("healthz"))
+        guard (health?.1 as? HTTPURLResponse)?.statusCode == 200 else { throw XCTSkip("Fixture server not running") }
+    }
+
+    private func video() -> YouTubeVideo {
+        YouTubeVideo(id: UUID().uuidString, title: "Test", channelTitle: "Test", durationSeconds: 20)
+    }
+
+    private func makeApp(_ resolver: Resolver) throws -> AppState {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        defaults.set(false, forKey: "sponsorblock_enabled")
+        return AppState(defaults: defaults, streamResolver: resolver)
+    }
+
+    private func mount(_ engine: any PlaybackEngine) throws -> UIView {
+        let window = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.windows.first }.first)
+        let view = engine.makePlayerView()
+        view.frame = window.bounds
+        window.addSubview(view)
+        return view
+    }
+
+    private func waitFor(_ condition: () async -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
+        for _ in 0..<500 {
+            if await condition() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("Playback did not reach the expected state", file: file, line: line)
+    }
+
+    func testBrowsingSkipsPassingCardsLimitsDwellAndNeverDelaysPlay() async throws {
+        let resolver = Resolver(url: base, blocked: true)
+        let app = try makeApp(resolver)
+        defer { app.exitPlayback() }
+        for _ in 0..<8 {
+            let item = video()
+            let passing = Task { await app.prepareAfterDwell(item) }
+            try await Task.sleep(for: .milliseconds(20))
+            passing.cancel()
+            await passing.value
+        }
+        let none = await resolver.requests
+        XCTAssertEqual(none, [])
+        let first = video(), second = video()
+        let dwell = Task { await app.prepareAfterDwell(first) }
+        try await waitFor { await resolver.requests.count == 1 }
+        dwell.cancel()
+        await dwell.value
+        let another = Task { await app.prepareAfterDwell(second) }
+        defer { another.cancel() }
+        try await Task.sleep(for: .milliseconds(650))
+        let afterSecondDwell = await resolver.requests
+        XCTAssertEqual(afterSecondDwell, [first.id])
+        app.startPlayback(video: second)
+        try await waitFor { await resolver.requests == [first.id, second.id] }
+        await resolver.unblock()
+    }
+
+    func testFocusLossOnlyCancelsTheCardThatLostFocus() async throws {
+        let resolver = Resolver(url: base, blocked: true)
+        let app = try makeApp(resolver)
+        let first = video(), second = video()
+        let a = Task { await app.prepareWhileFocused(first) }
+        try await waitFor { await resolver.requests.count == 1 }
+        let b = Task { await app.prepareWhileFocused(second) }
+        try await waitFor { await resolver.requests.count == 2 }
+        a.cancel()
+        await a.value
+        XCTAssertEqual(app.preparation?.videoID, second.id)
+        XCTAssertNil(app.activeVideo)
+        XCTAssertEqual(app.playerSnapshot.phase, .idle)
+        b.cancel()
+        await b.value
+        XCTAssertNil(app.preparation)
+        let live = YouTubeVideo(id: first.id, title: "Live", channelTitle: "", durationSeconds: 60, isLive: true)
+        await app.prepareWhileFocused(live)
+        let requests = await resolver.requests
+        XCTAssertEqual(requests, [first.id, second.id])
+    }
+
+    func testPlayClaimsInFlightPreparationBeforeFocusLeaves() async throws {
+        try await requireFixture()
+        let resolver = Resolver(url: base.appendingPathComponent("media/sample.mp4"), blocked: true)
+        let app = try makeApp(resolver)
+        let picked = video()
+        let focus = Task { await app.prepareWhileFocused(picked) }
+        defer { focus.cancel(); app.exitPlayback() }
+        try await waitFor { await resolver.requests.count == 1 }
+        app.startPlayback(video: picked)
+        focus.cancel()
+        await focus.value
+        await resolver.unblock()
+        try await waitFor { app.activeStream != nil && !app.isResolvingPlayback }
+        let requests = await resolver.requests
+        XCTAssertEqual(requests, [picked.id])
+    }
+
+    func testExpiringPreparationIsResolvedAgain() async throws {
+        try await requireFixture()
+        let resolver = Resolver(url: base.appendingPathComponent("media/sample.mp4"), firstExpiry: Date().addingTimeInterval(45))
+        let app = try makeApp(resolver)
+        let picked = video()
+        let focus = Task { await app.prepareWhileFocused(picked) }
+        defer { focus.cancel(); app.exitPlayback() }
+        try await waitFor { await resolver.requests.count == 1 }
+        app.startPlayback(video: picked)
+        try await waitFor { app.activeStream != nil && !app.isResolvingPlayback }
+        let requests = await resolver.requests
+        XCTAssertEqual(requests, [picked.id, picked.id])
+        XCTAssertTrue(app.activeStream?.isFresh() == true)
+    }
+
+    func testReadyPlayerAndItemSurvivePlayAndFirstFrameRequiresAWindow() async throws {
+        try await requireFixture()
+        let resolver = Resolver(url: base.appendingPathComponent("media/sample.mp4"))
+        let app = try makeApp(resolver)
+        let picked = video()
+        let focus = Task { await app.prepareWhileFocused(picked) }
+        defer { focus.cancel(); app.exitPlayback() }
+        try await waitFor { app.preparation?.readyToPlay == true }
+        let prepared = try XCTUnwrap(app.preparation?.native)
+        XCTAssertEqual(prepared.player.rate, 0)
+        XCTAssertNil(app.lastFirstFrameMs)
+        XCTAssertEqual(app.playerSnapshot.phase, .idle)
+        app.startPlayback(video: picked)
+        focus.cancel()
+        try await waitFor { !app.isResolvingPlayback }
+        XCTAssertNil(app.lastFirstFrameMs)
+        let view = try mount(app.playbackEngine)
+        defer { view.removeFromSuperview() }
+        let layer = try XCTUnwrap((view as? PlayerSurfaceView)?.playerLayer)
+        XCTAssertTrue(layer.player === prepared.player)
+        XCTAssertTrue(layer.player?.currentItem === prepared.item)
+        try await waitFor { app.lastFirstFrameMs != nil }
+        XCTAssertTrue(layer.isReadyForDisplay)
+        let requests = await resolver.requests
+        XCTAssertEqual(requests, [picked.id])
+    }
+
+    func testPhoneSeekDuringHandoffOverridesThePreparedPosition() async throws {
+        try await requireFixture()
+        let resolver = Resolver(url: base.appendingPathComponent("media/sample.mp4"))
+        let app = try makeApp(resolver)
+        let picked = video()
+        let focus = Task { await app.prepareWhileFocused(picked) }
+        let view = try mount(app.playbackEngine)
+        defer { focus.cancel(); app.exitPlayback(); view.removeFromSuperview() }
+        try await waitFor { app.preparation?.readyToPlay == true }
+        let prepared = try XCTUnwrap(app.preparation?.native)
+        app.startPlayback(video: picked)
+        app.handleLoungeCommand(.seekTo(seconds: 8))
+        app.handleLoungeCommand(.pause)
+        try await waitFor { app.lastFirstFrameMs != nil }
+        XCTAssertFalse((view as? PlayerSurfaceView)?.playerLayer.player === prepared.player)
+        XCTAssertEqual(app.playerSnapshot.phase, .paused)
+        XCTAssertEqual(app.playerSnapshot.positionSeconds, 8, accuracy: 0.2)
+    }
+
+    func testStartupRetryKeepsPhoneSeekAndPauseAfterLoad() async throws {
+        try await requireFixture()
+        let resolver = Resolver(url: base.appendingPathComponent("media/sample.mp4"))
+        let app = try makeApp(resolver)
+        let picked = video()
+        defer { app.exitPlayback() }
+        app.startPlayback(video: picked)
+        try await waitFor { app.activeStream != nil && !app.isResolvingPlayback }
+        XCTAssertNil(app.lastFirstFrameMs)
+        app.handleLoungeCommand(.seekTo(seconds: 8))
+        app.handleLoungeCommand(.pause)
+        var failed = app.playerSnapshot
+        failed.phase = .failed("First rendition failed before display")
+        app.playbackEngine.onSnapshotChange?(failed)
+        try await waitFor { await resolver.requests.count == 2 && !app.isResolvingPlayback }
+        let view = try mount(app.playbackEngine)
+        defer { view.removeFromSuperview() }
+        try await waitFor { app.lastFirstFrameMs != nil }
+        XCTAssertEqual(app.playerSnapshot.phase, .paused)
+        XCTAssertEqual(app.playerSnapshot.positionSeconds, 8, accuracy: 0.2)
+        let requests = await resolver.requests
+        XCTAssertEqual(requests, [picked.id, picked.id])
+    }
+
+    func testNextAdoptsTheQueuedPlayerWithoutStartingTheNextWatchEarly() async throws {
+        try await requireFixture()
+        let resolver = Resolver(url: base.appendingPathComponent("media/sample.mp4"))
+        let app = try makeApp(resolver)
+        app.setAutoplayQueue(true)
+        let first = video(), second = video()
+        let view = try mount(app.playbackEngine)
+        defer { app.exitPlayback(); view.removeFromSuperview() }
+        app.startPlayback(video: first, queue: [first, second])
+        try await waitFor { app.preparation?.readyToPlay == true }
+        let prepared = try XCTUnwrap(app.preparation?.native)
+        XCTAssertEqual(app.activeVideo?.id, first.id)
+        XCTAssertEqual(app.preparation?.videoID, second.id)
+        XCTAssertEqual(prepared.player.rate, 0)
+        let surface = try XCTUnwrap(view as? PlayerSurfaceView)
+        let initialLayer = surface.playerLayer
+        app.playNextInQueue()
+        try await waitFor { app.playerSnapshot.firstFrameMs != nil }
+        XCTAssertEqual(app.activeVideo?.id, second.id)
+        XCTAssertFalse(surface.playerLayer === initialLayer)
+        XCTAssertTrue(surface.playerLayer.player === prepared.player)
+        XCTAssertTrue(surface.playerLayer.isReadyForDisplay)
+        let requests = await resolver.requests
+        XCTAssertEqual(requests, [first.id, second.id])
+    }
+
+    func testMPVPreparationHoldsTheClockAndSelectsSeparateAudioOnPlay() async throws {
+        try await requireFixture()
+        let engine = MPVPlaybackEngine()
+        var stream = ResolvedStream(
+            videoID: "split", title: "Test", durationSeconds: 20,
+            primaryFormat: PlaybackFormat(id: "split", url: base.appendingPathComponent("media/split-video.mp4"),
+                                          mimeType: "video/mp4", height: 720, videoCodec: "vp9"),
+            resolverEngine: "fixture"
+        )
+        stream.separateAudio = [.init(id: "en", url: base.appendingPathComponent("media/split-audio.mp4"),
+                                      label: "English", languageCode: "en")]
+        var firstFrames = 0, snapshots = 0
+        engine.onFirstFrame = { _ in firstFrames += 1 }
+        engine.onSnapshotChange = { _ in snapshots += 1 }
+        defer { engine.stop(); engine.shutdown() }
+        engine.prepare(stream: stream, startPosition: 0)
+        try await waitFor { engine.hasDecodedFrame }
+        XCTAssertNil(engine.snapshot.firstFrameMs)
+        XCTAssertEqual(firstFrames, 0)
+        XCTAssertEqual(snapshots, 0)
+        XCTAssertTrue(engine.canPromote)
+        XCTAssertLessThan(engine.snapshot.positionSeconds, 0.1)
+        engine.promote(title: "Test", channel: "Test", rate: 1.25, shouldStartPaused: { true })
+        try await waitFor { engine.snapshot.selectedAudioTrackID == "separate:en" }
+        XCTAssertEqual(firstFrames, 0)
+        XCTAssertNil(engine.snapshot.firstFrameMs)
+        let view = try mount(engine)
+        defer { view.removeFromSuperview() }
+        try await waitFor { engine.snapshot.firstFrameMs != nil }
+        XCTAssertEqual(engine.snapshot.phase, .paused)
+        XCTAssertEqual(engine.snapshot.rate, 1.25)
+        engine.play()
+        try await waitFor { engine.snapshot.positionSeconds > 0.25 }
+        XCTAssertEqual(firstFrames, 1)
+    }
+}

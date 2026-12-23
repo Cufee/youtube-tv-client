@@ -21,6 +21,13 @@ struct PlayerView: View {
                 .task(id: session.nextVideo?.id) { await session.countDown() }
         }
         .withYouTubePlayerHost()
+        #if os(tvOS)
+        // The controls live in a separate hosting controller. Reveal the picture on the
+        // first frame instead of fading the opaque loading artwork over it for 400 ms.
+        .environment(\.playerOverlayEnvironment, PlayerOverlayEnvironment { overlay in
+            VideoReveal(session: session, overlay: overlay)
+        })
+        #endif
         .environment(\.tvAccent, Theme.youtubeRed)
         .environment(\.tvArtwork, TVArtworkProvider(id: "youtube") { request in
             AnyView(Artwork(url: request.artwork.url, maxPixelSize: request.maxPixelSize,
@@ -38,6 +45,19 @@ struct PlayerView: View {
         }
     }
 }
+
+#if os(tvOS)
+private struct VideoReveal: View {
+    let session: YouTubePlayerSession
+    let overlay: AnyView
+
+    var body: some View {
+        overlay.transaction(value: session.isStartingStream || session.isAwaitingFirstFrame) {
+            $0.disablesAnimations = true
+        }
+    }
+}
+#endif
 
 /// AppState publishes snapshots for either backend and owns watch progress and SponsorBlock.
 @MainActor @Observable

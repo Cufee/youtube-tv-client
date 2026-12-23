@@ -2,6 +2,7 @@ import AVFoundation
 import CoreMedia
 import Foundation
 import MediaPlayer
+import QuartzCore
 import TVPlayerKit
 import VideoToolbox
 
@@ -57,9 +58,12 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     private var mpv: OpaquePointer?
     private var wakeupBox: Unmanaged<MPVWakeupBox>?
 
-    private var loadStartedAt: Date?
-    private var didReportFirstFrame = false
+    private var loadStartedAt: CFTimeInterval?
+    private let firstFrameDisplay = FirstFrameDisplay()
+    private(set) var hasDecodedFrame = false
     private let headphones = HeadphonePlayback()
+    private var isPreparing = false
+    private var waitingForPreparedAudio = false
     private var isActivePlayback = false
     private var fileLoaded = false
     private var isPaused = false
@@ -127,10 +131,15 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         // Apple TV 4K (AppleTV14,1) can decode VP9 in hardware on tvOS 26.2+, but the decoder
         // must be registered before libmpv/ffmpeg queries VideoToolbox.
         VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9)
+        surfaceView.onAttach = { [weak self] in
+            self?.updateDisplayCriteria()
+            self?.scheduleFirstFrame()
+        }
         initializeMPV()
     }
 
     isolated deinit {
+        firstFrameDisplay.cancel()
         headphones.stop()
         if let mpv {
             mpv_set_wakeup_callback(mpv, nil, nil)
@@ -141,6 +150,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
 
     /// Destroys the mpv instance early when a diagnostic or host wants it gone before deinit.
     public func shutdown() {
+        firstFrameDisplay.cancel()
         headphones.stop()
         guard let mpv else { return }
         self.mpv = nil
@@ -181,6 +191,74 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         }
     }
 
+    /// Only a fresh instance may speculate. Keep its decoder, layer and file together on claim.
+    func prepare(stream: ResolvedStream, startPosition: Double) {
+        guard loadStartedAt == nil, let mpv else { return }
+        isPreparing = true
+        // Pause alone would still open the system audio device. Open the external file
+        // with the picture, but leave its track unselected until we own the audio route.
+        guard mpv_set_property_string(mpv, "options/aid", "no") >= 0,
+              mpv_set_property_string(mpv, "pause", "yes") >= 0,
+              configureCache(preparing: true) else { return }
+        setSeparateAudio(stream.separateAudio)
+        let format = stream.primaryFormat
+        load(url: format.url, headers: format.headers, startPosition: startPosition, title: "", channel: "",
+             qualityLabel: format.isHLS ? "Auto" : (format.menuLabel ?? format.qualityLabel),
+             shouldStartPaused: { true })
+    }
+
+    var canPromote: Bool {
+        isPreparing && isActivePlayback && playingIntent == false
+    }
+
+    func promote(title: String, channel: String, rate: Float, shouldStartPaused: () -> Bool) {
+        guard canPromote, let mpv else { return }
+        loadStartedAt = CACurrentMediaTime()
+        isPreparing = false
+        currentTitle = title
+        currentChannel = channel
+        _ = configureCache(preparing: false)
+        startAudio()
+        // Hold the video clock until FILE_LOADED can select the prepared audio.
+        waitingForPreparedAudio = !fileLoaded
+        if fileLoaded {
+            guard selectLoadedAudio() else { return }
+            refreshTracks()
+            updateDisplayCriteria()
+        }
+        applyRate(rate)
+        isPaused = shouldStartPaused()
+        snapshot.phase = isPaused ? .paused : .loading
+        if !waitingForPreparedAudio && !isPaused { mpv_set_property_string(mpv, "pause", "no") }
+        updatePhaseFromPlayer()
+        emitSnapshot(force: true)
+        updateNowPlaying()
+        // A paused file may have already sent its only PLAYBACK_RESTART offscreen.
+        scheduleFirstFrame()
+    }
+
+    private func configureCache(preparing: Bool) -> Bool {
+        guard let mpv else { return false }
+        return mpv_set_property_string(mpv, "demuxer-max-bytes", preparing ? "12MiB" : "192MiB") >= 0
+            && mpv_set_property_string(mpv, "demuxer-max-back-bytes", preparing ? "1MiB" : "64MiB") >= 0
+            && mpv_set_property_string(mpv, "demuxer-readahead-secs", preparing ? "3" : "30") >= 0
+    }
+
+    private func startAudio() {
+        activateAudioSession()
+        headphones.start(
+            isPlaying: { [weak self] in self?.playingIntent },
+            setPlaying: { [weak self] playing in
+                if playing {
+                    self?.onHeadphoneResume?()
+                    self?.resume()
+                } else {
+                    self?.pause()
+                }
+            }
+        )
+    }
+
     public func load(
         url: URL,
         headers: [String: String] = [:],
@@ -203,13 +281,15 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         audioAddRequest &+= 1
         preferredCaptionID = nil
         startedEntryID = nil
+        waitingForPreparedAudio = false
         loadedHeaders = headers
         loadedStartPosition = max(0, startPosition)
         loadedQualityLabel = qualityLabel
         currentTitle = title
         currentChannel = channel
-        loadStartedAt = Date()
-        didReportFirstFrame = false
+        firstFrameDisplay.cancel()
+        loadStartedAt = CACurrentMediaTime()
+        hasDecodedFrame = false
         isActivePlayback = true
         fileLoaded = false
         isPaused = false
@@ -223,18 +303,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         snapshot.activeQualityLabel = qualityLabel
         snapshot.captionTracks = PlaybackCaptionTrack.merged(embedded: [], sidecars: sidecarTracks)
 
-        activateAudioSession()
-        headphones.start(
-            isPlaying: { [weak self] in self?.playingIntent },
-            setPlaying: { [weak self] playing in
-                if playing {
-                    self?.onHeadphoneResume?()
-                    self?.resume()
-                } else {
-                    self?.pause()
-                }
-            }
-        )
+        if !isPreparing { startAudio() }
 
         if headers.isEmpty {
             mpv_set_property_string(mpv, "http-header-fields", "")
@@ -244,7 +313,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         }
         mpv_set_property_string(mpv, "start", loadedStartPosition > 0.5 ? String(format: "+%.3f", loadedStartPosition) : "none")
         mpv_set_property_string(mpv, "sid", "no")
-        mpv_set_property_string(mpv, "aid", "auto")
+        if !isPreparing { mpv_set_property_string(mpv, "aid", "auto") }
         mpv_set_property_string(mpv, "vid", "auto")
         var speed = Double(desiredRate)
         mpv_set_property(mpv, "speed", MPV_FORMAT_DOUBLE, &speed)
@@ -280,9 +349,9 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         if case .ended = snapshot.phase {
             runCommand(["seek", "0", "absolute+exact"])
         }
-        mpv_set_property_string(mpv, "pause", "no")
+        if !waitingForPreparedAudio { mpv_set_property_string(mpv, "pause", "no") }
         isPaused = false
-        snapshot.phase = !didReportFirstFrame ? .loading : (snapshot.isSeeking ? .buffering : .playing)
+        snapshot.phase = !hasDecodedFrame ? .loading : (snapshot.isSeeking ? .buffering : .playing)
         emitSnapshot(force: true)
         updateNowPlaying()
     }
@@ -317,17 +386,26 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     }
 
     public func setRate(_ rate: Float) {
+        applyRate(rate)
+        emitSnapshot(force: true)
+        updateNowPlaying()
+    }
+
+    private func applyRate(_ rate: Float) {
         desiredRate = max(0.25, min(4, rate))
         snapshot.rate = desiredRate
         if let mpv {
             var speed = Double(desiredRate)
             mpv_set_property(mpv, "speed", MPV_FORMAT_DOUBLE, &speed)
         }
-        emitSnapshot(force: true)
-        updateNowPlaying()
     }
 
     public func stop() {
+        firstFrameDisplay.cancel()
+        if isPreparing {
+            shutdown()
+            return
+        }
         headphones.stop()
         isActivePlayback = false
         PlaybackPlatform.clearDisplayMatch(in: surfaceView)
@@ -523,6 +601,24 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         mpv_set_wakeup_callback(handle, mpvWakeupCallback, box.toOpaque())
     }
 
+    private func selectLoadedAudio() -> Bool {
+        guard let mpv else { return false }
+        let tracks = mpvAudioTracks()
+        let choice: MPVAudioTrack?
+        if let external = separateAudioChoice {
+            choice = tracks.first { $0.externalURL == external.url.absoluteString }
+        } else {
+            choice = preferredEmbeddedAudio(tracks)
+            if choice == nil { return true }
+        }
+        guard let choice, isPreparing || choice.selected || mpv_set_property_string(mpv, "aid", choice.id) >= 0 else {
+            runCommand(["stop"])
+            fail("The audio stream couldn’t load. Try again.")
+            return false
+        }
+        return true
+    }
+
     fileprivate func drainEvents() {
         guard let mpv else { return }
         while self.mpv == mpv, let eventPointer = mpv_wait_event(mpv, 0) {
@@ -536,23 +632,17 @@ public final class MPVPlaybackEngine: PlaybackEngine {
 
             case MPV_EVENT_FILE_LOADED:
                 guard isActivePlayback, startedEntryID == loadedEntryID else { break }
-                Task { await DiagnosticsTrace.shared.addNote("mpv file loaded") }
+                if !isPreparing { Task { await DiagnosticsTrace.shared.addNote("mpv file loaded") } }
                 fileLoaded = true
                 if isPaused { mpv_set_property_string(mpv, "pause", "yes") }
                 updateDisplayCriteria()
                 mpv_set_property_string(mpv, "start", "none")
                 let duration = getDouble("duration")
                 if duration.isFinite, duration > 0 { snapshot.durationSeconds = duration }
-                let audioTracks = mpvAudioTracks()
-                if let choice = separateAudioChoice {
-                    guard let track = audioTracks.first(where: { $0.externalURL == choice.url.absoluteString }) else {
-                        runCommand(["stop"])
-                        fail("The audio stream couldn’t load. Try again.")
-                        break
-                    }
-                    if !track.selected { mpv_set_property_string(mpv, "aid", track.id) }
-                } else if let preferred = preferredEmbeddedAudio(audioTracks), !preferred.selected {
-                    mpv_set_property_string(mpv, "aid", preferred.id)
+                guard selectLoadedAudio() else { break }
+                if waitingForPreparedAudio {
+                    waitingForPreparedAudio = false
+                    if !isPaused { mpv_set_property_string(mpv, "pause", "no") }
                 }
                 refreshTracks()
                 if let pending = pendingSeparateAudio {
@@ -564,7 +654,12 @@ public final class MPVPlaybackEngine: PlaybackEngine {
             case MPV_EVENT_PLAYBACK_RESTART:
                 guard isActivePlayback, fileLoaded else { break }
                 if seekPending { finishSeek() }
-                recordFirstFrameIfNeeded()
+                if !hasDecodedFrame {
+                    hasDecodedFrame = true
+                    let position = getDouble("time-pos")
+                    if position.isFinite, position >= 0 { snapshot.positionSeconds = position }
+                }
+                scheduleFirstFrame()
                 updatePhaseFromPlayer()
                 emitSnapshot(force: true)
 
@@ -578,7 +673,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
                     let message = code < 0
                         ? String(cString: mpv_error_string(code))
                         : "The stream failed to open."
-                    Task { await DiagnosticsTrace.shared.addNote("mpv error") }
+                    if !isPreparing { Task { await DiagnosticsTrace.shared.addNote("mpv error") } }
                     fail(message)
                 } else if end.reason == MPV_END_FILE_REASON_EOF {
                     handleEndOfFile()
@@ -696,7 +791,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     }
 
     private func updateDisplayCriteria() {
-        guard isActivePlayback, fileLoaded else { return }
+        guard !isPreparing, isActivePlayback, fileLoaded else { return }
         let width = Int(getInt64("video-params/w"))
         let height = Int(getInt64("video-params/h"))
         let fps = getDouble("container-fps")
@@ -758,19 +853,20 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         onDidSeek?(snapshot.positionSeconds)
     }
 
-    private func recordFirstFrameIfNeeded() {
-        guard !didReportFirstFrame, let started = loadStartedAt else { return }
-        didReportFirstFrame = true
-        let position = getDouble("time-pos")
-        if position.isFinite, position >= 0 { snapshot.positionSeconds = position }
-        Task { await DiagnosticsTrace.shared.addNote("mpv first frame") }
-        let milliseconds = max(1, Int(Date().timeIntervalSince(started) * 1000))
-        snapshot.firstFrameMs = milliseconds
-        onFirstFrame?(milliseconds)
+    private func scheduleFirstFrame() {
+        guard !isPreparing, hasDecodedFrame, snapshot.firstFrameMs == nil, playingIntent != nil else { return }
+        firstFrameDisplay.schedule(in: surfaceView) { [weak self] in
+            guard let self, playingIntent != nil, !seekPending, let started = loadStartedAt else { return }
+            let milliseconds = max(1, Int((CACurrentMediaTime() - started) * 1000))
+            snapshot.firstFrameMs = milliseconds
+            emitSnapshot(force: true)
+            onFirstFrame?(milliseconds)
+            Task { await DiagnosticsTrace.shared.addNote("mpv first frame") }
+        }
     }
 
     private func updatePhaseFromPlayer() {
-        guard isActivePlayback, fileLoaded, didReportFirstFrame else { return }
+        guard isActivePlayback, fileLoaded, hasDecodedFrame else { return }
         if getFlag("eof-reached") {
             snapshot.phase = .ended(.verifiedAudioVideoEnd)
         } else if isPaused {
@@ -787,7 +883,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         headphones.cancelResume()
         let position = getDouble("time-pos")
         if position.isFinite, position >= 0 { snapshot.positionSeconds = position }
-        if !didReportFirstFrame, snapshot.durationSeconds <= 0 {
+        if !hasDecodedFrame, snapshot.durationSeconds <= 0 {
             fail("The stream ended before playback started.")
             return
         }
@@ -1039,6 +1135,8 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     // MARK: - Errors, audio focus and Now Playing
 
     private func fail(_ message: String) {
+        firstFrameDisplay.cancel()
+        if isActivePlayback && !isPreparing { PlaybackPlatform.releaseAudio() }
         headphones.stop()
         isActivePlayback = false
         fileLoaded = false
@@ -1047,7 +1145,6 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         snapshot.isSeeking = false
         snapshot.phase = .failed(message)
         emitSnapshot(force: true)
-        PlaybackPlatform.releaseAudio()
     }
 
     private func activateAudioSession() {
@@ -1055,6 +1152,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     }
 
     private func updateNowPlaying() {
+        guard !isPreparing else { return }
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: currentTitle,
             MPMediaItemPropertyArtist: currentChannel,
@@ -1068,6 +1166,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     }
 
     private func emitSnapshot(force: Bool = false) {
+        guard !isPreparing else { return }
         let now = Date()
         guard force || now.timeIntervalSince(lastEmitAt) >= 0.05 else { return }
         lastEmitAt = now

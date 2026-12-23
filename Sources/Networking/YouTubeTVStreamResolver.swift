@@ -3,6 +3,7 @@ import YouTubeTVKit
 
 /// Maps the client's playback result for both signed-in and anonymous viewers.
 public actor YouTubeTVStreamResolver: StreamResolver {
+    public nonisolated let supportsDeliveryRecovery = true
     private let client: any YouTubeTVClient
 
     public init(client: any YouTubeTVClient) {
@@ -15,7 +16,9 @@ public actor YouTubeTVStreamResolver: StreamResolver {
     }
 
     // The client owns prepared results. A second cache keyed only by video would survive account changes.
-    public func invalidateCache(videoID: String? = nil) {}
+    public func invalidateCache(videoID: String? = nil) async {
+        if let videoID { await client.invalidatePlayback(videoID: videoID) }
+    }
 
     public func resolve(videoID: String, preferredMaxHeight: Int = 2160) async throws -> ResolvedStream {
         try await resolve(videoID: videoID, preferredMaxHeight: preferredMaxHeight) { _ in }

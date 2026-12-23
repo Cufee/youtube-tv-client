@@ -24,6 +24,13 @@ final class MPVProtectedMetalLayer: CAMetalLayer {
 final class MPVSurfaceView: UIView {
     override class var layerClass: AnyClass { MPVProtectedMetalLayer.self }
 
+    var onAttach: (() -> Void)?
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { onAttach?() }
+    }
+
     var metalLayer: MPVProtectedMetalLayer { layer as! MPVProtectedMetalLayer }
 
     override init(frame: CGRect) {
@@ -44,6 +51,12 @@ final class MPVSurfaceView: UIView {
 @MainActor
 final class MPVSurfaceView: NSView {
     let metalLayer = MPVProtectedMetalLayer()
+    var onAttach: (() -> Void)?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { onAttach?() }
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)

@@ -827,7 +827,7 @@ private struct ChannelResolverKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
-    @Entry var playbackResolver: (any StreamResolver)? = nil
+    @Entry var playbackPreparer: AppState? = nil
 
     var channelResolver: (@MainActor (YouTubeVideo) async -> YouTubeChannel?)? {
         get { self[ChannelResolverKey.self] }
@@ -1328,7 +1328,7 @@ struct VideoCardButton: View {
     var onFocus: ((YouTubeVideo) -> Void)? = nil
 
     @Environment(\.channelResolver) private var resolveChannel
-    @Environment(\.playbackResolver) private var playbackResolver
+    @Environment(\.playbackPreparer) private var playbackPreparer
     @FocusState private var isFocused: Bool
     /// A page chosen from the long-press menu opens once the menu has closed and focus is back on
     /// this card, so Back from that page returns focus here instead of to the page's first control.
@@ -1350,9 +1350,7 @@ struct VideoCardButton: View {
         .remoteFocused($isFocused)
         .task(id: isFocused ? video.id : nil) {
             guard isFocused else { return }
-            try? await Task.sleep(for: .milliseconds(500))
-            guard !Task.isCancelled else { return }
-            await playbackResolver?.prepare(videoID: video.id)
+            await playbackPreparer?.prepareAfterDwell(video)
         }
         .remotePlayPauseCommand {
             onPlayImmediate(video)

@@ -225,11 +225,13 @@ final class BrowseTourUITests: XCTestCase {
         let second = "grid_home_recommendations_vid_synth_lab"
         let feedback = "POST /fixture/not-interested"
         expectFocus(app, first, "Home opens on the first recommendation")
+        capture("card_before_watched")
         openCardMenu(app, item: "Mark watched")
         capture("card_actions")
         press(.select)
         expectFocus(app, first, "Marking watched keeps the card in place")
         XCTAssertTrue(app.buttons[first].label.contains("Watched"))
+        capture("card_watched")
         XCTAssertEqual(requestCounts()?[feedback] ?? 0, 0)
         XCTAssertEqual(requestCounts()?["/api/stats/playback"] ?? 0, 0)
         XCTAssertEqual(requestCounts()?["/api/stats/watchtime"] ?? 0, 0)
@@ -252,6 +254,7 @@ final class BrowseTourUITests: XCTestCase {
         openTab(app, "history")
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier ENDSWITH %@", "vid_alpine_4k"))
             .firstMatch.waitForExistence(timeout: 5))
+        capture("history_watched")
     }
 
     func testSignedInBrowsing() {

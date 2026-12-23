@@ -136,9 +136,8 @@ public enum ResumePoint {
         return end > 0 && place >= end - 5 ? 0 : place
     }
 
-    /// The progress a card shows for the video: none for a video barely started, and none for one
-    /// finished on this device, as before. YouTube's is shown as YouTube draws it, a finished
-    /// video's full bar included.
+    /// Local completions have no resume point. Cards draw their full bar using
+    /// completedVideoIDs. A newer account record can replace a local completion.
     public static func shown(local: WatchProgressRecord?, account: AccountPlace?, accountID: String, videoID: String) -> WatchProgressRecord? {
         if accountIsNewer(local: local, account: account), let account {
             return WatchProgressRecord(
@@ -175,7 +174,7 @@ struct MergedWatchHistory {
         var completed = Set<String>()
         for id in Set(local.keys).union(account.byVideoID.keys) {
             shown[id] = ResumePoint.shown(local: local[id], account: account[id], accountID: viewer, videoID: id)
-            // A completed local record hides its bar. A newer account bar takes precedence.
+            // A newer account record can show a rewatch in progress.
             if (shown[id] ?? local[id])?.isCompleted == true { completed.insert(id) }
         }
         progress = shown

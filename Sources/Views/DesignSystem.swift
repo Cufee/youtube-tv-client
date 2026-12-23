@@ -156,7 +156,15 @@ struct VideoCardLabel: View {
     /// False on a channel's own page, where every card would repeat the channel's name.
     var showsChannel: Bool = true
 
+    /// Local completions have no resume record. Account completions can still be short of the end.
+    var progressFraction: Double? {
+        if watched || progress?.isCompleted == true { return 1 }
+        guard let fraction = progress?.fraction, fraction > 0.01 else { return nil }
+        return fraction
+    }
+
     var body: some View {
+        let fraction = progressFraction
         TVCardLabel(size: Theme.videoCardSize, cornerRadius: Theme.cardRadius, spacing: Theme.captionGap) {
             Artwork(
                 url: video.thumbnailURL,
@@ -166,10 +174,14 @@ struct VideoCardLabel: View {
             )
             .frame(width: Theme.videoCardSize.width, height: Theme.videoCardSize.height)
             .overlay(alignment: .bottom) {
-                if let progress, progress.fraction > 0.01 {
-                    ProgressStrip(fraction: progress.fraction)
+                if let fraction {
+                    ProgressStrip(fraction: fraction)
                         .padding(.horizontal, 10)
                         .padding(.bottom, 6)
+                        // With a progress record, the caption already describes the watch state.
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("Watched")
+                        .accessibilityHidden(progress != nil)
                 }
             }
         } caption: {
@@ -195,8 +207,6 @@ struct VideoCardLabel: View {
         .overlay(alignment: .topLeading) {
             if nowPlaying {
                 ArtworkBadge(text: "Now Playing").padding(10)
-            } else if watched {
-                ArtworkBadge(text: "Watched").padding(10)
             }
         }
         .overlay(alignment: .topTrailing) {
@@ -210,6 +220,7 @@ struct VideoCardLabel: View {
                 }
             }
             .padding(10)
+            .padding(.bottom, fraction == nil ? 0 : 6)
             .frame(height: Theme.videoCardSize.height, alignment: .bottom)
         }
     }

@@ -76,6 +76,45 @@ final class VideoCaptionTests: XCTestCase {
         XCTAssertEqual(VideoCaption.details(for: full, now: now), ["1.4M views", "2 weeks ago"])
     }
 
+    @MainActor
+    func testWatchedCardsFillTheStripEvenWithoutAResumePoint() {
+        let clip = video(views: "", published: "")
+        let marked = WatchProgressRecord(
+            accountID: "guest", videoID: clip.id, positionSeconds: 0, durationSeconds: 0,
+            isCompleted: true, origin: .localDeviceOnly, markedWatchedAt: now
+        )
+        let history = MergedWatchHistory(accountID: nil, saved: [marked], history: [], places: AccountPlaces())
+        let local = VideoCardLabel(
+            video: clip, progress: history.progress[clip.id], watched: history.completedVideoIDs.contains(clip.id)
+        )
+        XCTAssertEqual(local.progressFraction, 1)
+
+        let completed = WatchProgressRecord(
+            accountID: "viewer", videoID: clip.id, positionSeconds: 57, durationSeconds: 60,
+            isCompleted: true, origin: .verifiedRemoteAccount
+        )
+        XCTAssertEqual(VideoCardLabel(video: clip, progress: completed, nowPlaying: true).progressFraction, 1)
+        XCTAssertEqual(completed.fraction, 0.95)
+    }
+
+    @MainActor
+    func testUnfinishedCardsKeepTheirProgressAndVisibilityThreshold() {
+        let clip = video(views: "", published: "")
+        func fraction(_ position: Double, of duration: Double) -> Double? {
+            let progress = WatchProgressRecord(
+                accountID: "guest", videoID: clip.id, positionSeconds: position, durationSeconds: duration,
+                isCompleted: false, origin: .localDeviceOnly
+            )
+            return VideoCardLabel(video: clip, progress: progress).progressFraction
+        }
+
+        XCTAssertNil(VideoCardLabel(video: clip).progressFraction)
+        XCTAssertNil(fraction(5, of: 0))
+        XCTAssertNil(fraction(5, of: 500))
+        XCTAssertEqual(fraction(6, of: 500), 0.012)
+        XCTAssertEqual(fraction(5, of: 20), 0.25)
+    }
+
     func testDescriptionDropsChapterLinesButKeepsOtherTimes() {
         let text = """
         Sunrise over the ridge, shot at 5:30 in the morning.

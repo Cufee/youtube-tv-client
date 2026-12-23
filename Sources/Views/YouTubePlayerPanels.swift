@@ -25,8 +25,11 @@ struct YouTubePlayerPanel: View {
                     if item.id != current?.id { appState.startPlayback(video: item, queue: .current) }
                 }
             ) { item in
-                VideoCardLabel(video: item, progress: appState.progressByVideoID[item.id], nowPlaying: item.id == current?.id)
-                    .accessibilityAddTraits(item.id == current?.id ? .isSelected : [])
+                VideoCardLabel(
+                    video: item, progress: appState.progressByVideoID[item.id],
+                    nowPlaying: item.id == current?.id, watched: appState.completedVideoIDs.contains(item.id)
+                )
+                .accessibilityAddTraits(item.id == current?.id ? .isSelected : [])
             }
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Queue")

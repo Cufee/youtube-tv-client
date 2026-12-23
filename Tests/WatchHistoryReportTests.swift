@@ -718,7 +718,7 @@ final class WatchHistoryReportTests: XCTestCase {
         XCTAssertEqual(shown(nil, later), 0.5, "A video watched only on another device has its bar")
         XCTAssertEqual(shown(saved(at: 120, reportedAfter: 1), later), 0.5)
         XCTAssertEqual(shown(saved(at: 120, reportedAfter: nil), later), 0.2)
-        XCTAssertNil(shown(saved(at: 600, reportedAfter: nil, completed: true), later), "Finished here since: no bar, as before")
+        XCTAssertNil(shown(saved(at: 600, reportedAfter: nil, completed: true), later), "Local completion clears the resume point")
         XCTAssertNil(shown(nil, nil))
     }
 

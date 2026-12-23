@@ -834,8 +834,6 @@ public final class AppState {
         homeRecommendations.items.first?.continuation != nil
     }
 
-    var hasRecommendationPageFailure: Bool { recommendationPageFailures > 0 }
-
     /// Blended, deduplicated YouTube Home feed across visible categories, respecting Hide Shorts / Hide Live.
     public var homeFeedVideos: [YouTubeVideo] {
         if let selected = selectedHomeCategory {
@@ -1304,7 +1302,7 @@ public final class AppState {
               viewerRetry || !recommendationPagingStopped else { return }
         guard var feed = homeRecommendations.items.first, feed.continuation != nil else { return }
         let gen = loadGeneration
-        let isRetry = hasRecommendationPageFailure
+        let isRetry = recommendationPageFailures > 0
         debugLog.record(.recommendationPage, isRetry ? .retry : .started)
         if viewerRetry { pagesWithoutNewRecommendations = 0 }
         if recommendationPageStop == .noNewVideos { recommendationPageStop = nil }

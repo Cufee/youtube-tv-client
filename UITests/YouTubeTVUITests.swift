@@ -833,11 +833,19 @@ final class YouTubeTVUITests: XCTestCase {
         expectFocus(app, "home_chip_all", "The topic bar replaces the empty loading grid")
         press(.right)
         expectFocus(app, "home_chip_news", "Topics remain usable during retry")
+
+        injectFault(#"{"path":"/fixture/recommendations?page=2","status":503,"delayMs":2500}"#)
+        let before = requestCount("/fixture/recommendations")
+        injectFault(#"{"path":"/fixture/recommendations?page=1","status":200,"body":{"items":[],"nextPage":2}}"#)
+        let refilling = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in self.requestCount("/fixture/recommendations") >= before + 2 }, object: nil)
+        XCTAssertEqual(XCTWaiter().wait(for: [refilling], timeout: 12), .completed)
+        expectFocus(app, "home_chip_news", "Another empty page keeps the viewer on News while the next page loads")
         capture("yt_15_browsing_during_retry")
 
         injectFault(#"{"clear":true}"#)
-        XCTAssertTrue(app.buttons["grid_home_recommendations_vid_rec_01"].waitForExistence(timeout: 12))
-        expectFocus(app, "grid_home_recommendations_vid_rec_01", "The first recommendation takes focus when the retry succeeds")
+        XCTAssertTrue(app.buttons["grid_home_recommendations_vid_rec_08"].waitForExistence(timeout: 12))
+        expectFocus(app, "grid_home_recommendations_vid_rec_08", "The first recommendation takes focus when the retry succeeds")
         XCTAssertEqual(requestCount("/fixture/recommendations?page=0"), 1)
     }
 

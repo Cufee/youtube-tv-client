@@ -242,7 +242,7 @@ final class BrowsePaginationTests: XCTestCase {
                           overlays: [["thumbnailOverlayTimeStatusRenderer": ["style": "LIVE", "text": ["simpleText": "LIVE"]]]]),
             ["tileRenderer": ["contentId": "vr_watching_only", "metadata": ["tileMetadataRenderer": ["title": ["simpleText": "First tile"]]]]],
             videoRenderer("vr_watching_only", length: nil, views: "812 watching"),
-            lockup("lvm_live", badge: ["text": "LIVE", "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE"], meta: ["2.1K watching"]),
+            lockup("lvm_live_01", badge: ["text": "LIVE", "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE"], meta: ["2.1K watching"]),
             videoCard("vcr_live", metadata: "Card Channel", badges: [["metadataBadgeRenderer": ["label": "LIVE"]]]),
             videoCard("vcr_watching", metadata: "5.6K watching"),
 
@@ -250,7 +250,7 @@ final class BrowsePaginationTests: XCTestCase {
             videoRenderer("vr_vod", title: "LIVE at Wembley 1986", views: "Streamed 2 days ago",
                           badges: [["metadataBadgeRenderer": ["style": "BADGE_STYLE_TYPE_SIMPLE", "label": "New"]]],
                           overlays: [["thumbnailOverlayTimeStatusRenderer": ["style": "DEFAULT", "text": ["simpleText": "12:34"]]]]),
-            lockup("lvm_vod", badge: ["text": "1:02:05", "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_DEFAULT"], meta: ["98K views", "Streamed 1 day ago"]),
+            lockup("lvm_vod_001", badge: ["text": "1:02:05", "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_DEFAULT"], meta: ["98K views", "Streamed 1 day ago"]),
             videoCard("vcr_vod", metadata: "44K views"),
         ])
 
@@ -259,11 +259,11 @@ final class BrowsePaginationTests: XCTestCase {
             "vr_badge": true,
             "vr_overlay_only": true,
             "vr_watching_only": true,
-            "lvm_live": true,
+            "lvm_live_01": true,
             "vcr_live": true,
             "vcr_watching": true,
             "vr_vod": false,
-            "lvm_vod": false,
+            "lvm_vod_001": false,
             "vcr_vod": false,
         ])
 
@@ -283,7 +283,7 @@ final class BrowsePaginationTests: XCTestCase {
             ["tileRenderer": ["contentId": "fixture_008", "metadata": ["tileMetadataRenderer": ["title": ["simpleText": "No signal"]]]]],
             ["tileRenderer": ["contentId": "UCabcdefghi", "metadata": ["tileMetadataRenderer": ["title": ["simpleText": "Video"]]]]],
             ["tileRenderer": ["contentId": "UC1234567890123456789012", "metadata": ["tileMetadataRenderer": ["title": ["simpleText": "Channel"]]]]],
-            lockup("playlist", contentType: "LOCKUP_CONTENT_TYPE_PLAYLIST", badge: [:], meta: []),
+            lockup("playlist_01", contentType: "LOCKUP_CONTENT_TYPE_PLAYLIST", badge: [:], meta: []),
             ["playlistVideoRenderer": ["videoId": "fixture_009", "title": ["simpleText": "In a list"], "lengthSeconds": "497"]],
         ])
         XCTAssertEqual(items.map(\.id), ["fixture_008", "UCabcdefghi", "fixture_009"])
@@ -536,7 +536,7 @@ final class BrowsePaginationTests: XCTestCase {
             case ("/youtubei/v1/browse", nil, "BROWSE_P2", nil):
                 return ["onResponseReceivedActions": [["appendContinuationItemsAction": ["continuationItems": [
                     self.videoRenderer("p2_0"),
-                    self.lockup("p2_live", badge: ["text": "LIVE", "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE"], meta: ["900 watching"]),
+                    self.lockup("p2_live_001", badge: ["text": "LIVE", "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE"], meta: ["900 watching"]),
                     self.continuationItem("BROWSE_P3"),
                 ]]]]]
             case ("/youtubei/v1/browse", nil, "BROWSE_P3", nil):
@@ -569,7 +569,7 @@ final class BrowsePaginationTests: XCTestCase {
         XCTAssertEqual(StubYouTubeProtocol.requestCount, 1, "Second category call must come from the cache")
 
         let page2 = try await client.fetchContinuation(endpoint: "browse", token: "BROWSE_P2")
-        XCTAssertEqual(page2.videos.map(\.id), ["p2_0", "p2_live"])
+        XCTAssertEqual(page2.videos.map(\.id), ["p2_0", "p2_live_001"])
         XCTAssertEqual(page2.videos.map(\.isLive), [false, true])
         XCTAssertEqual(page2.continuationToken, "BROWSE_P3")
 

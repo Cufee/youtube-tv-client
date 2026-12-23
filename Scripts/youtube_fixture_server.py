@@ -2090,6 +2090,7 @@ def make_handler(state: FixtureState):
                         "lockupViewModel": {
                             "contentId": v["id"],
                             "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                            "rendererContext": {"commandContext": {"onTap": {"innertubeCommand": {"watchEndpoint": {"videoId": v["id"]}}}}},
                             "contentImage": {
                                 "thumbnailViewModel": {
                                     "image": {"sources": [{"url": f"{state.base_url()}/art/{v['id']}.png", "width": 720, "height": 404}]},
@@ -2276,6 +2277,7 @@ def make_handler(state: FixtureState):
                         "lockupViewModel": {
                             "contentId": r["id"],
                             "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                            "rendererContext": {"commandContext": {"onTap": {"innertubeCommand": {"watchEndpoint": {"videoId": r["id"]}}}}},
                             "contentImage": {
                                 "thumbnailViewModel": {
                                     "image": {"sources": [{"url": f"{state.base_url()}/art/{r['id']}.png", "width": 720, "height": 404}]},

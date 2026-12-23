@@ -54,7 +54,7 @@ final class ContentFiltersAndSponsorBlockTests: XCTestCase {
             "contents": [
                 [
                     "shortsLockupViewModel": [
-                        "entityId": "shorts-shelf-item-shortVidA",
+                        "entityId": "shorts-shelf-item-shortVidA-1",
                         "overlayMetadata": [
                             "primaryText": ["content": "Vertical Highlight"],
                             "secondaryText": ["content": "1.2M views"]
@@ -93,7 +93,7 @@ final class ContentFiltersAndSponsorBlockTests: XCTestCase {
         let cards = try await client.parseCards(json: JSONSerialization.data(withJSONObject: json))
         let videos = YouTubeTVMapping.videos(cards)
         let byID = Dictionary(uniqueKeysWithValues: videos.map { ($0.id, $0) })
-        XCTAssertEqual(byID["shortVidA"]?.isShort, true)
+        XCTAssertEqual(byID["shortVidA-1"]?.isShort, true)
         XCTAssertEqual(byID["shortVidB"]?.isShort, true)
         XCTAssertEqual(byID["shortVidC"]?.isShort, true)
         XCTAssertEqual(byID["shortVidC"]?.contentKindSource, "shorts_url")

@@ -152,6 +152,7 @@ public actor HTTPStreamResolver: StreamResolver {
         do {
             (data, response) = try await session.data(for: req, delegate: ProfileTrace.taskDelegate)
         } catch {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
             recordTransportFailure(now: now)
             throw StreamResolverError.resolverUnavailable(error.localizedDescription)
         }

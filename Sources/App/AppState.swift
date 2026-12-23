@@ -1688,12 +1688,14 @@ public final class AppState {
                 playbackEngine.setSidecarCaptionTracks(resolved.captions)
             } catch {
                 guard isStillThisStart() else { return }
-                isResolvingPlayback = false
-                if !(error is CancellationError), !Task.isCancelled {
-                    let reason = playbackStage == .selectFormat ? .noSDR : LocalDebugLog.resolutionResult(error)
-                    debugLog.playbackFailed(playbackStage, reason, attempt: playbackAttempt, videoID: video.id,
-                                            resolution: failure.withLock { $0 })
+                if error is CancellationError || Task.isCancelled {
+                    exitPlayback()
+                    return
                 }
+                isResolvingPlayback = false
+                let reason = playbackStage == .selectFormat ? .noSDR : LocalDebugLog.resolutionResult(error)
+                debugLog.playbackFailed(playbackStage, reason, attempt: playbackAttempt, videoID: video.id,
+                                        resolution: failure.withLock { $0 })
                 playerError = error.localizedDescription
                 ProfileTrace.event("playError")
                 await loungeReceiver.postNowPlaying(.idle)
@@ -1850,7 +1852,7 @@ public final class AppState {
 
     /// Starts again after a failed stream, with a fresh resolution and AVFoundation loader.
     public func retryPlayback(explicitStartPosition: Double? = nil) {
-        guard let video = activeVideo else { return }
+        guard !isChangingAccount, let video = activeVideo else { return }
         Task { await streamResolver.invalidateCache(videoID: video.id) }
         startPlayback(video: video, queue: activeQueue, explicitStartPosition: explicitStartPosition)
         debugLog.record(.playback, .retry, attempt: playbackAttempt)

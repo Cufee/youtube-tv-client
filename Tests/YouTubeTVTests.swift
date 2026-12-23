@@ -1013,7 +1013,15 @@ final class YouTubeTVTests: XCTestCase {
         let app = AppState(defaults: defaults, youTubeTV: FixtureYouTubeTVClient(baseURL: fixtureBaseURL))
         app.debugLog = LocalDebugLog(directory: directory)
         let id = "Ab_123-XyZ9"
-        app.startPlayback(video: YouTubeVideo(id: id, title: "private title", channelTitle: ""))
+        let video = YouTubeVideo(id: id, title: "private title", channelTitle: "")
+        let cancelled = AppState(defaults: defaults, streamResolver: BlockedStreamResolver(error: CancellationError()))
+        cancelled.debugLog = app.debugLog
+        cancelled.startPlayback(video: video)
+        for _ in 0..<100 where cancelled.isResolvingPlayback { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(cancelled.activeVideo)
+        XCTAssertNil(cancelled.playerError)
+
+        app.startPlayback(video: video)
         for attempt in 1...2 {
             if attempt == 2 { app.retryPlayback() }
             for _ in 0..<100 where app.isResolvingPlayback { try await Task.sleep(for: .milliseconds(10)) }
@@ -1257,7 +1265,7 @@ final class YouTubeTVTests: XCTestCase {
 }
 
 private struct BlockedStreamResolver: StreamResolver {
-    let error: StreamResolverError
+    let error: any Error
 
     func resolve(videoID: String, preferredMaxHeight: Int) async throws -> ResolvedStream {
         throw error

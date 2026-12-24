@@ -844,6 +844,7 @@ private struct ChannelResolverKey: EnvironmentKey {
 
 extension EnvironmentValues {
     @Entry var videoCardState: AppState? = nil
+    @Entry var preparesFocusedCards = true
 
     var channelResolver: (@MainActor (YouTubeVideo) async -> YouTubeChannel?)? {
         get { self[ChannelResolverKey.self] }
@@ -1346,6 +1347,7 @@ struct VideoCardButton: View {
 
     @Environment(\.channelResolver) private var resolveChannel
     @Environment(\.videoCardState) private var state
+    @Environment(\.preparesFocusedCards) private var preparesFocusedCards
     @FocusState private var isFocused: Bool
     /// Restore focus before navigating or removing a card. Otherwise the closing
     /// menu can return focus to a card which no longer exists.
@@ -1373,8 +1375,8 @@ struct VideoCardButton: View {
         }
         .tvButtonStyle(.borderless)
         .remoteFocused($isFocused)
-        .task(id: isFocused ? video.id : nil) {
-            guard isFocused else { return }
+        .task(id: isFocused && preparesFocusedCards ? video.id : nil) {
+            guard isFocused, preparesFocusedCards else { return }
             await state?.prepareAfterDwell(video)
         }
         .remotePlayPauseCommand {

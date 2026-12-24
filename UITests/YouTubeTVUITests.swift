@@ -782,6 +782,30 @@ final class YouTubeTVUITests: XCTestCase {
         capture("history_failed_part_asked_again")
     }
 
+    func testSignedInHomeSavesPreparationForTheFirstFocusMove() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--fixture-url", fixtureURL, "--auto-account", "acct_a", "--home-default",
+                               "--reset-progress", "-autoplay_queue", "NO", "-sponsorblock_enabled", "NO"]
+        app.launch()
+
+        let first = "grid_home_recommendations_vid_alpine_4k"
+        let resolves = "/v1/resolve/*"
+        XCTAssertTrue(app.buttons[first].waitForExistence(timeout: 12))
+        expectFocus(app, first, "Home focuses the first recommendation automatically")
+        Thread.sleep(forTimeInterval: 1) // Beyond the 500 ms dwell.
+        XCTAssertEqual(requestCount(resolves), 0, "Launch focus must leave preparation available")
+
+        press(.right)
+        expectFocus(app, "grid_home_recommendations_vid_synth_lab", "Right reaches the next recommendation")
+        let prepared = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in self.requestCount(resolves) == 1 }, object: nil)
+        XCTAssertEqual(XCTWaiter().wait(for: [prepared], timeout: 3), .completed)
+
+        press(.playPause)
+        XCTAssertTrue(app.descendants(matching: .any)["player_screen"].waitForExistence(timeout: 6))
+        XCTAssertEqual(requestCount(resolves), 1, "Play reuses the selected card's stream")
+    }
+
     func testRecommendedHomeLoadsAutomaticallyWithoutDuplicatesOrMovingFocus() {
         let app = XCUIApplication()
         app.launchArguments = ["--fixture-url", fixtureURL, "--auto-account", "acct_a", "--home-default", "--reset-progress"]

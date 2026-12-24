@@ -1,5 +1,8 @@
 import SwiftUI
 import TVUIKit
+#if os(tvOS)
+import UIKit
+#endif
 
 enum MainTab: String, CaseIterable, Hashable, Identifiable {
     case home
@@ -101,6 +104,7 @@ struct MainTabView: View {
     @State private var railYieldsFocus = Self.railYieldsAtLaunch
     @State private var didYieldAtLaunch = false
     #if os(tvOS)
+    @State private var movedFocusSinceLaunch = false
     private static let railYieldsAtLaunch = true
     #else
     private static let railYieldsAtLaunch = false
@@ -223,6 +227,14 @@ struct MainTabView: View {
             #endif
         }
         #if os(tvOS)
+        .onReceive(NotificationCenter.default.publisher(for: UIFocusSystem.didUpdateNotification)) { note in
+            // Installing Home and replacing its placeholders both move focus
+            // without a direction. Neither is a choice made with the remote.
+            guard !movedFocusSinceLaunch,
+                  let update = note.userInfo?[UIFocusSystem.focusUpdateContextUserInfoKey] as? UIFocusUpdateContext,
+                  !update.focusHeading.isEmpty else { return }
+            movedFocusSinceLaunch = true
+        }
         .onAppear {
             // At launch too: tvOS starts focus on the rail, whatever the page has to focus.
             guard !didYieldAtLaunch else { return }
@@ -474,7 +486,12 @@ struct MainTabView: View {
     @ViewBuilder
     private func tabRoot(_ tab: MainTab) -> some View {
         switch tab {
-        case .home: HomeRootView(appState: appState)
+        case .home:
+            HomeRootView(appState: appState)
+                #if os(tvOS)
+                .environment(\.preparesFocusedCards, movedFocusSinceLaunch ||
+                             appState.activeAccount == nil || appState.homeDestination != .defaultHome)
+                #endif
         case .recommended: HomeView(appState: appState)
         case .subscriptions: SubscriptionsView(appState: appState)
         case .library: LibraryView(appState: appState)

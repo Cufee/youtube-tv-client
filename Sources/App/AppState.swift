@@ -2166,6 +2166,8 @@ public final class AppState {
                     pendingLoungeSeekSeconds = nil
                 } else if linkedVideoID == video.id {
                     effectiveStart = WatchLink.startPosition(resumePos, duration: duration)
+                } else if explicitStartPosition == nil, retry == nil, !video.isLive {
+                    effectiveStart = streamToPlay.automaticResumePosition(resumePos)
                 } else {
                     effectiveStart = resumePos
                 }

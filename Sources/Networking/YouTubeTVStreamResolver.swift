@@ -148,6 +148,7 @@ public actor YouTubeTVStreamResolver: StreamResolver {
             resolveLatencyMs: resolveLatencyMs
         )
         stream.metadata = playback.metadata
+        stream.sabrVideoSegment = playback.sabrVideoSegment
         stream.primedFiles = playback.primedFiles.map {
             .init(video: $0.video, audio: $0.audio, signedIn: playback.authorizedAccountID != nil)
         }

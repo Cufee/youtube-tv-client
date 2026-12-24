@@ -1620,6 +1620,9 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         guard canShowFirstFrame, let started = loadStartedAt else { return }
         didReportFirstFrame = true
         let ms = max(1, Int((CACurrentMediaTime() - started) * 1000))
+        // The startup buffer also covers Play taking over a pending preroll.
+        // Restore normal adaptive buffering once the picture is visible.
+        player.currentItem?.preferredForwardBufferDuration = 0
         snapshot.firstFrameMs = ms
         emitSnapshot()
         onFirstFrame?(ms)

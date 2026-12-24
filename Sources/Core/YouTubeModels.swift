@@ -565,6 +565,18 @@ public struct ResolvedStream: Equatable, Codable, Sendable {
     }
     /// A quality change can select a different pair from the one Core primed.
     var primedFiles: PrimedFiles?
+    /// The independent video segment for this resolution, excluded from persisted metadata.
+    var sabrVideoSegment: Range<TimeInterval>?
+
+    func automaticResumePosition(_ saved: TimeInterval) -> TimeInterval {
+        guard primaryFormat.isHLS, saved > 5, saved.isFinite,
+              let segment = sabrVideoSegment, segment.contains(saved) else { return saved }
+        // Starting just inside the segment avoids rounding into the preceding
+        // fragment. Never go forward or replay more than five seconds.
+        let earliest = max(saved - 5, segment.lowerBound, 0.5)
+        return min(saved, earliest + 0.05)
+    }
+
     var selectedPrimedFiles: PrimedFiles? {
         guard let primedFiles, primaryFormat.url == primedFiles.video,
               separateAudio.first?.url == primedFiles.audio else { return nil }

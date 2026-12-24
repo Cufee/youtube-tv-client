@@ -285,6 +285,73 @@ final class HLSQualityTests: XCTestCase {
         XCTAssertEqual(renewals, 1)
     }
 
+    func testAutomaticResumeUsesOnlyTheMatchingSegmentAndReplaysAtMostFiveSeconds() throws {
+        var source = stream(base.appendingPathComponent("d/test/master.m3u8"))
+        XCTAssertEqual(source.automaticResumePosition(55), 55)
+        source.sabrVideoSegment = 52.1..<58
+        XCTAssertEqual(source.automaticResumePosition(55), 52.15, accuracy: 0.001)
+        XCTAssertEqual(source.automaticResumePosition(52.12), 52.12)
+        XCTAssertEqual(source.automaticResumePosition(58), 58)
+        XCTAssertEqual(source.automaticResumePosition(51), 51)
+        source.sabrVideoSegment = 1624.5..<1631.5
+        XCTAssertEqual(source.automaticResumePosition(1630), 1625.05, accuracy: 0.001)
+        source.sabrVideoSegment = 0..<6
+        XCTAssertEqual(source.automaticResumePosition(0), 0)
+        XCTAssertGreaterThan(source.automaticResumePosition(5.1), 0.5)
+        let restored = try JSONDecoder().decode(ResolvedStream.self, from: JSONEncoder().encode(source))
+        XCTAssertNil(restored.sabrVideoSegment)
+    }
+
+    func testOnlyCoreMastersOpenWithTheFirstEligibleVariant() {
+        let core = base.appendingPathComponent("d/test/master.m3u8")
+        let item = PreparedAVPlayer.makeItem(url: core, headers: [:], asset: nil)
+        XCTAssertTrue(item.startsOnFirstEligibleVariant)
+        XCTAssertEqual(item.preferredForwardBufferDuration, 3)
+        for url in [base.appendingPathComponent("media/hls/master.m3u8"),
+                    base.appendingPathComponent("d/test/files/0"),
+                    URL(string: "https://example.com/d/test/master.m3u8")!] {
+            let other = PreparedAVPlayer.makeItem(url: url, headers: [:], asset: nil)
+            XCTAssertFalse(other.startsOnFirstEligibleVariant)
+            XCTAssertEqual(other.preferredForwardBufferDuration, 0)
+        }
+    }
+
+    func testOnlySavedResumesReplayTheSegmentOnColdAndPreparedStarts() async throws {
+        try await requireFixture()
+        let window = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.windows.first }.first)
+        enum Start { case cold, prepared, explicit, phone }
+        for start in [Start.cold, .prepared, .explicit, .phone] {
+            var source = stream(base.appendingPathComponent("media/hls/master.m3u8"))
+            source.sabrVideoSegment = 6..<12
+            let (app, engine, _) = try makeApp(RenewingResolver(source, nil))
+            let surface = try XCTUnwrap(engine.makePlayerView() as? PlayerSurfaceView)
+            surface.frame = window.bounds
+            window.addSubview(surface)
+            let saved = 10.75
+            await app.progressEngine.beginSession(accountID: "guest", video: video, startPosition: 0, duration: 24)
+            await app.progressEngine.endSession(position: saved, duration: 24, reason: "exit")
+            let focus = Task { if start != .cold { await app.prepareWhileFocused(video) } }
+            defer { focus.cancel(); app.exitPlayback(); surface.removeFromSuperview() }
+            if start != .cold {
+                try await waitFor("prepared saved resume") { app.preparation?.readyToPlay == true }
+                let prepared = try XCTUnwrap(app.preparation?.native)
+                XCTAssertEqual(prepared.player.currentTime().seconds, 6.05, accuracy: 0.2)
+                XCTAssertEqual(prepared.item.preferredForwardBufferDuration, 3)
+            }
+            app.startPlayback(video: video, explicitStartPosition: start == .explicit ? saved : nil)
+            if start == .phone { app.handleLoungeCommand(.seekTo(seconds: 9)) }
+            app.handleLoungeCommand(.pause)
+            try await waitFor("visible paused picture") { app.lastFirstFrameMs != nil }
+            let expected = start == .phone ? 9 : start == .explicit ? saved : 6.05
+            let player = try XCTUnwrap(surface.playerLayer.player)
+            XCTAssertEqual(engine.startupTiming?.adopted, start == .prepared)
+            XCTAssertEqual(player.currentTime().seconds, expected, accuracy: 0.2)
+            XCTAssertEqual(app.playerSnapshot.positionSeconds, expected, accuracy: 0.2)
+            XCTAssertEqual(player.currentItem?.preferredForwardBufferDuration, 0)
+            XCTAssertEqual(player.rate, 0)
+        }
+    }
+
     func testResumeStartsAtTheTargetSegmentEvenDuringPreparationHandoff() async throws {
         try await requireFixture()
         let url = base.appendingPathComponent("media/hls/master.m3u8")

@@ -80,10 +80,10 @@ final class PlaybackPreparation {
             let local = explicitStart == nil
                 ? await progress.resumeRecord(accountID: accountID ?? "guest", videoID: video.id) : nil
             guard let self, !Task.isCancelled else { return }
-            let position = explicitStart ?? ResumePoint.seconds(
+            let position = explicitStart ?? stream.automaticResumePosition(ResumePoint.seconds(
                 local: local, account: accountPlace, duration: video.durationSeconds,
                 streamDuration: stream.durationSeconds
-            )
+            ))
             format = stream.primaryFormat
             start = position
             if stream.needsAlternateBackend {
@@ -150,8 +150,7 @@ final class PreparedAVPlayer {
     init(stream: ResolvedStream, startPosition: Double) {
         positioned = startPosition <= 0.5
         let format = stream.primaryFormat
-        item = Self.makeItem(url: format.url, headers: format.headers, asset: stream.playbackAsset)
-        item.preferredForwardBufferDuration = 3
+        item = Self.makeItem(url: format.url, headers: format.headers, asset: stream.playbackAsset, preparing: true)
         Self.configureAudio(player, preferred: nil, fallback: stream.audioFallbackLanguages)
         if !positioned {
             initialSeek = InitialItemSeek(item: item, seconds: startPosition)
@@ -171,9 +170,15 @@ final class PreparedAVPlayer {
         }
     }
 
-    static func makeItem(url: URL, headers: [String: String], asset: AVURLAsset?) -> AVPlayerItem {
+    static func makeItem(url: URL, headers: [String: String], asset: AVURLAsset?, preparing: Bool = false) -> AVPlayerItem {
         let options = headers.isEmpty ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": headers]
-        return AVPlayerItem(asset: asset ?? AVURLAsset(url: url, options: options))
+        let item = AVPlayerItem(asset: asset ?? AVURLAsset(url: url, options: options))
+        // Core places the rendition it just fetched first. Let Auto adapt
+        // after opening that rendition instead of downloading a second one.
+        let coreMaster = url.host == "127.0.0.1" && url.path.hasPrefix("/d/") && url.lastPathComponent == "master.m3u8"
+        if coreMaster { item.startsOnFirstEligibleVariant = true }
+        if preparing || coreMaster { item.preferredForwardBufferDuration = 3 }
+        return item
     }
 
     static func configureAudio(_ player: AVPlayer, preferred: String?, fallback: [String]) {
@@ -198,7 +203,6 @@ final class PreparedAVPlayer {
         itemStatus = nil
         playerStatus = nil
         player.cancelPendingPrerolls()
-        item.preferredForwardBufferDuration = 0
         return player
     }
 

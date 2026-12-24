@@ -81,6 +81,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     private var startedEntryID: Int64?
     private var openDeadline: Task<Void, Never>?
     private var nextPrimedFiles: ResolvedStream.PrimedFiles?
+    private var limitInitialReadAhead = false
     private var loadedHeaders: [String: String] = [:]
     private var loadedStartPosition: Double = 0
     private var loadedQualityLabel = "Auto"
@@ -250,11 +251,22 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         scheduleFirstFrame()
     }
 
+    var readAheadSeconds: Double { getDouble("demuxer-readahead-secs") }
+
     private func configureCache(starting: Bool) -> Bool {
         guard let mpv else { return false }
-        return mpv_set_property_string(mpv, "demuxer-max-bytes", starting ? "12MiB" : "192MiB") >= 0
+        // A full 30 seconds of high-bitrate video can evict both the opening
+        // and resume fragments from Core's 64 MiB cache before a quick reopen.
+        let (bytes, seconds) = if starting {
+            ("12MiB", "3")
+        } else if limitInitialReadAhead {
+            ("24MiB", "12")
+        } else {
+            ("192MiB", "30")
+        }
+        return mpv_set_property_string(mpv, "demuxer-max-bytes", bytes) >= 0
             && mpv_set_property_string(mpv, "demuxer-max-back-bytes", starting ? "1MiB" : "64MiB") >= 0
-            && mpv_set_property_string(mpv, "demuxer-readahead-secs", starting ? "3" : "30") >= 0
+            && mpv_set_property_string(mpv, "demuxer-readahead-secs", seconds) >= 0
     }
 
     private static let reconnect = "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=10"
@@ -297,6 +309,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
                 pair.video.host == "127.0.0.1" && pair.audio.host == "127.0.0.1"
         } ?? false
         nextPrimedFiles = nil
+        limitInitialReadAhead = localPair
         let ranges = localPair ? ",initial_request_size=65536,request_size=524288" : ""
         mpv_set_property_string(mpv, "stream-lavf-o", Self.reconnect + ranges)
         if !configureCache(starting: isPreparing || localPair), isPreparing { return }
@@ -766,6 +779,12 @@ public final class MPVPlaybackEngine: PlaybackEngine {
             guard value.isFinite, value >= 0 else { return }
             guard fileLoaded else { return }
             snapshot.positionSeconds = value
+            // Grow the buffer on playback progress, never while sitting on a
+            // focused card or paused at the opening frame.
+            if limitInitialReadAhead, snapshot.firstFrameMs != nil, abs(value - loadedStartPosition) >= 8 {
+                limitInitialReadAhead = false
+                _ = configureCache(starting: false)
+            }
             refreshSidecarCaption()
             let now = Date()
             if now.timeIntervalSince(lastEmitAt) >= 0.1 {

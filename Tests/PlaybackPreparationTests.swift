@@ -627,6 +627,7 @@ final class PlaybackPreparationTests: XCTestCase {
                         shouldStartPaused: { true })
             try await waitFor { engine.snapshot.firstFrameMs != nil && engine.snapshot.selectedAudioTrackID == "separate:en" }
             XCTAssertEqual(engine.startupTiming.resuming, true)
+            XCTAssertEqual(engine.readAheadSeconds, primed ? 12 : 30)
             XCTAssertEqual(engine.snapshot.positionSeconds, primed ? 6.55 : 11.5, accuracy: 0.2)
             let after = try await counts()
             for url in [video, audio] {
@@ -636,8 +637,10 @@ final class PlaybackPreparationTests: XCTestCase {
         }
         engine.seek(to: 14.25)
         try await waitFor { !engine.snapshot.isSeeking && abs(engine.snapshot.positionSeconds - 14.25) < 0.2 }
+        XCTAssertEqual(engine.readAheadSeconds, 12)
         engine.play()
-        try await waitFor { engine.snapshot.positionSeconds > 14.5 }
+        try await waitFor { engine.snapshot.positionSeconds > 14.8 }
+        XCTAssertEqual(engine.readAheadSeconds, 30)
     }
 
     func testMPVPreparationHoldsTheClockAndSelectsSeparateAudioOnPlay() async throws {
@@ -651,6 +654,7 @@ final class PlaybackPreparationTests: XCTestCase {
         defer { engine.stop(); engine.shutdown() }
         engine.prepare(stream: stream, startPosition: 0)
         try await waitFor { engine.hasDecodedFrame }
+        XCTAssertEqual(engine.readAheadSeconds, 3)
         let loaded = try XCTUnwrap(engine.startupTiming.fileLoadedMs)
         let restart = try XCTUnwrap(engine.startupTiming.firstRestartMs)
         XCTAssertEqual(engine.startupTiming.resuming, false)

@@ -602,8 +602,9 @@ UNSHAPED_PREFIXES = ("/debug/", "/healthz", "/api/lounge/bc/bind")
 
 # Logs and request counters may contain route labels, never arbitrary paths or query values.
 HDR_FILES = {"/media/hlg-tag.mp4", "/media/sdr-tag.mp4", "/media/low-tag.mp4"}
+SPLIT_FILES = {"/media/split-video.mp4", "/media/split-audio.mp4"}
 FIXED_ROUTES = {
-    *HDR_FILES,
+    *HDR_FILES, *SPLIT_FILES,
     "/media/hls/quality_720.m3u8", "/media/hls/quality_1080.m3u8",
     "/media/hls/seg_main_000.ts", "/media/hls/seg_main_010.ts",
     "/healthz", "/fixture/history", "/fixture/recommendations", "/fixture/player", "/fixture/not-interested",
@@ -1271,6 +1272,11 @@ def make_handler(state: FixtureState):
                 if route in HDR_FILES and self.headers.get("Range", "bytes=0-").startswith("bytes=0-"):
                     key = route + "#open"
                     state.request_counts[key] = state.request_counts.get(key, 0) + 1
+                if route in SPLIT_FILES:
+                    span = self.headers.get("Range", "bytes=0-")
+                    if span.startswith("bytes=0-"):
+                        key = route + ("#bounded" if re.fullmatch(r"bytes=0-\d+", span) else "#unbounded")
+                        state.request_counts[key] = state.request_counts.get(key, 0) + 1
                 if page in COUNTED_PAGES:
                     state.request_counts[page] = state.request_counts.get(page, 0) + 1
             # A fault for a path applies to every query; one for `path?query` only to that query.

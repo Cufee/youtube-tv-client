@@ -150,7 +150,8 @@ public actor YouTubeTVStreamResolver: StreamResolver {
         stream.metadata = playback.metadata
         stream.sabrVideoSegment = playback.sabrVideoSegment
         stream.primedFiles = playback.primedFiles.map {
-            .init(video: $0.video, audio: $0.audio, signedIn: playback.authorizedAccountID != nil)
+            .init(video: $0.video, audio: $0.audio, signedIn: playback.authorizedAccountID != nil,
+                  videoSegment: playback.sabrFileSegment)
         }
         stream.playbackAsset = try? playback.makeAVAsset()
         stream.playableAsset = playback.playableAsset

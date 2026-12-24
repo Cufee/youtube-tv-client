@@ -562,6 +562,8 @@ public struct ResolvedStream: Equatable, Codable, Sendable {
         let video: URL
         let audio: URL
         let signedIn: Bool
+        /// The WebM cue belongs to this exact video and audio selection.
+        var videoSegment: Range<TimeInterval>?
     }
     /// A quality change can select a different pair from the one Core primed.
     var primedFiles: PrimedFiles?
@@ -569,8 +571,16 @@ public struct ResolvedStream: Equatable, Codable, Sendable {
     var sabrVideoSegment: Range<TimeInterval>?
 
     func automaticResumePosition(_ saved: TimeInterval) -> TimeInterval {
-        guard primaryFormat.isHLS, saved > 5, saved.isFinite,
-              let segment = sabrVideoSegment, segment.contains(saved) else { return saved }
+        guard saved > 5, saved.isFinite else { return saved }
+        let segment: Range<TimeInterval>?
+        if primaryFormat.isHLS {
+            segment = sabrVideoSegment
+        } else if needsAlternateBackend, let files = selectedPrimedFiles, files.signedIn {
+            segment = files.videoSegment
+        } else {
+            return saved
+        }
+        guard let segment, segment.contains(saved) else { return saved }
         // Starting just inside the segment avoids rounding into the preceding
         // fragment. Never go forward or replay more than five seconds.
         let earliest = max(saved - 5, segment.lowerBound, 0.5)

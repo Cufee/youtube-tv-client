@@ -577,9 +577,7 @@ final class PlaybackPreparationTests: XCTestCase {
         XCTAssertEqual(requests, [first.id, second.id])
     }
 
-    func testMPVPreparationHoldsTheClockAndSelectsSeparateAudioOnPlay() async throws {
-        try await requireFixture()
-        let engine = MPVPlaybackEngine()
+    private func splitStream() -> ResolvedStream {
         var stream = ResolvedStream(
             videoID: "split", title: "Test", durationSeconds: 20,
             primaryFormat: PlaybackFormat(id: "split", url: base.appendingPathComponent("media/split-video.mp4"),
@@ -588,6 +586,65 @@ final class PlaybackPreparationTests: XCTestCase {
         )
         stream.separateAudio = [.init(id: "en", url: base.appendingPathComponent("media/split-audio.mp4"),
                                       label: "English", languageCode: "en")]
+        return stream
+    }
+
+    func testWebMResumeUsesOnlyTheSignedPairAndItsOwnCue() throws {
+        var stream = splitStream()
+        let video = stream.primaryFormat.url, audio = stream.separateAudio[0].url
+        stream.sabrVideoSegment = 176..<182
+        XCTAssertEqual(stream.automaticResumePosition(180), 180)
+        stream.primedFiles = .init(video: video, audio: audio, signedIn: true, videoSegment: 174.133..<181.067)
+        XCTAssertEqual(stream.automaticResumePosition(180), 175.05, accuracy: 0.001)
+        XCTAssertEqual(stream.automaticResumePosition(175), 174.183, accuracy: 0.001)
+        XCTAssertEqual(stream.automaticResumePosition(181.067), 181.067)
+        XCTAssertEqual(stream.automaticResumePosition(174), 174)
+        let restored = try JSONDecoder().decode(ResolvedStream.self, from: JSONEncoder().encode(stream))
+        XCTAssertNil(restored.primedFiles)
+        for pair in [(video, audio, false), (base, audio, true), (video, base, true)] {
+            stream.primedFiles = .init(video: pair.0, audio: pair.1, signedIn: pair.2, videoSegment: 174.133..<181.067)
+            XCTAssertEqual(stream.automaticResumePosition(180), 180)
+        }
+    }
+
+    func testPrimedMPVResumeBoundsBothOpensAndResetsRangesOnReplacement() async throws {
+        try await requireFixture()
+        func counts() async throws -> [String: Int] {
+            let (data, _) = try await URLSession.shared.data(from: base.appendingPathComponent("debug/requests"))
+            return try JSONDecoder().decode([String: Int].self, from: data)
+        }
+        var stream = splitStream()
+        let video = stream.primaryFormat.url, audio = stream.separateAudio[0].url
+        stream.primedFiles = .init(video: video, audio: audio, signedIn: true, videoSegment: 6..<12)
+        let engine = MPVPlaybackEngine()
+        let view = try mount(engine)
+        defer { engine.stop(); engine.shutdown(); view.removeFromSuperview() }
+        for primed in [true, false, true] {
+            let before = try await counts()
+            engine.setSeparateAudio(stream.separateAudio, primedFiles: primed ? stream.selectedPrimedFiles : nil)
+            let start = primed ? stream.automaticResumePosition(11.5) : 11.5
+            engine.load(url: video, startPosition: start, title: "Test", channel: "Test", qualityLabel: "720p",
+                        shouldStartPaused: { true })
+            try await waitFor { engine.snapshot.firstFrameMs != nil && engine.snapshot.selectedAudioTrackID == "separate:en" }
+            XCTAssertEqual(engine.startupTiming.resuming, true)
+            XCTAssertEqual(engine.snapshot.positionSeconds, primed ? 6.55 : 11.5, accuracy: 0.2)
+            let after = try await counts()
+            for url in [video, audio] {
+                let key = url.path + (primed ? "#bounded" : "#unbounded")
+                XCTAssertGreaterThan(after[key, default: 0], before[key, default: 0], key)
+            }
+        }
+        engine.seek(to: 14.25)
+        try await waitFor { !engine.snapshot.isSeeking && abs(engine.snapshot.positionSeconds - 14.25) < 0.2 }
+        engine.play()
+        try await waitFor { engine.snapshot.positionSeconds > 14.5 }
+    }
+
+    func testMPVPreparationHoldsTheClockAndSelectsSeparateAudioOnPlay() async throws {
+        try await requireFixture()
+        let engine = MPVPlaybackEngine()
+        var stream = splitStream()
+        stream.primedFiles = .init(video: stream.primaryFormat.url, audio: stream.separateAudio[0].url, signedIn: true)
         var firstFrames = 0, snapshots = 0
         engine.onFirstFrame = { _ in firstFrames += 1 }
         engine.onSnapshotChange = { _ in snapshots += 1 }
@@ -596,6 +653,7 @@ final class PlaybackPreparationTests: XCTestCase {
         try await waitFor { engine.hasDecodedFrame }
         let loaded = try XCTUnwrap(engine.startupTiming.fileLoadedMs)
         let restart = try XCTUnwrap(engine.startupTiming.firstRestartMs)
+        XCTAssertEqual(engine.startupTiming.resuming, false)
         XCTAssertGreaterThanOrEqual(restart, loaded)
         XCTAssertNil(engine.startupTiming.claimMs)
         XCTAssertNil(engine.startupTiming.visibleMs)

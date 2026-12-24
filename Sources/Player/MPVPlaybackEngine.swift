@@ -211,8 +211,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         // Pause alone would still open the system audio device. Open the external file
         // with the picture, but leave its track unselected until we own the audio route.
         guard mpv_set_property_string(mpv, "options/aid", "no") >= 0,
-              mpv_set_property_string(mpv, "pause", "yes") >= 0,
-              configureCache(preparing: true) else { return }
+              mpv_set_property_string(mpv, "pause", "yes") >= 0 else { return }
         setSeparateAudio(stream.separateAudio, primedFiles: stream.selectedPrimedFiles)
         let format = stream.primaryFormat
         load(url: format.url, headers: format.headers, startPosition: startPosition, title: "", channel: "",
@@ -232,7 +231,6 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         isPreparing = false
         currentTitle = title
         currentChannel = channel
-        _ = configureCache(preparing: false)
         startAudio()
         // Hold the video clock until FILE_LOADED can select the prepared audio.
         waitingForPreparedAudio = !fileLoaded
@@ -252,12 +250,14 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         scheduleFirstFrame()
     }
 
-    private func configureCache(preparing: Bool) -> Bool {
+    private func configureCache(starting: Bool) -> Bool {
         guard let mpv else { return false }
-        return mpv_set_property_string(mpv, "demuxer-max-bytes", preparing ? "12MiB" : "192MiB") >= 0
-            && mpv_set_property_string(mpv, "demuxer-max-back-bytes", preparing ? "1MiB" : "64MiB") >= 0
-            && mpv_set_property_string(mpv, "demuxer-readahead-secs", preparing ? "3" : "30") >= 0
+        return mpv_set_property_string(mpv, "demuxer-max-bytes", starting ? "12MiB" : "192MiB") >= 0
+            && mpv_set_property_string(mpv, "demuxer-max-back-bytes", starting ? "1MiB" : "64MiB") >= 0
+            && mpv_set_property_string(mpv, "demuxer-readahead-secs", starting ? "3" : "30") >= 0
     }
+
+    private static let reconnect = "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=10"
 
     private func startAudio() {
         activateAudioSession()
@@ -288,6 +288,18 @@ public final class MPVPlaybackEngine: PlaybackEngine {
             fail("Failed to initialize libmpv.")
             return
         }
+
+        // FFmpeg opens both files at zero to read their headers, even on a
+        // resume. Limit those local ranges so the server doesn't fetch minutes
+        // of audio while the requested video fragment waits for the same session.
+        let localPair = nextPrimedFiles.map { pair in
+            pair.video == url && pair.audio == separateAudioChoice?.url &&
+                pair.video.host == "127.0.0.1" && pair.audio.host == "127.0.0.1"
+        } ?? false
+        nextPrimedFiles = nil
+        let ranges = localPair ? ",initial_request_size=65536,request_size=524288" : ""
+        mpv_set_property_string(mpv, "stream-lavf-o", Self.reconnect + ranges)
+        if !configureCache(starting: isPreparing || localPair), isPreparing { return }
 
         captionLoadGeneration += 1
         activeSidecarID = nil
@@ -336,13 +348,6 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         if isPaused { snapshot.phase = .paused }
         mpv_set_property_string(mpv, "pause", isPaused ? "yes" : "no")
 
-        // Only the first open of the exact primed pair qualifies. A quality or
-        // language change can need new media from upstream.
-        let localPair = nextPrimedFiles.map { pair in
-            pair.video == url && pair.audio == separateAudioChoice?.url &&
-                pair.video.host == "127.0.0.1" && pair.audio.host == "127.0.0.1"
-        } ?? false
-        nextPrimedFiles = nil
         openDeadline?.cancel()
         openDeadline = nil
         // Open both tracks as one file. A synchronous audio-add after FILE_LOADED
@@ -351,7 +356,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         if let audio = separateAudioChoice?.url.absoluteString {
             command += ["-1", "audio-files-append=%\(audio.utf8.count)%\(audio)"]
         }
-        startupTiming = DiagnosticsTrace.MPVTiming()
+        startupTiming = DiagnosticsTrace.MPVTiming(resuming: loadedStartPosition > 0.5)
         loadfileStartedAt = CACurrentMediaTime()
         guard runCommand(command) else {
             fail("The stream failed to open.")
@@ -593,12 +598,11 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         setOption(handle, "hls-bitrate", "max")
         setOption(handle, "audio-exclusive", "no")
         setOption(handle, "cache", "yes")
-        setOption(handle, "demuxer-max-bytes", "192MiB")
-        setOption(handle, "demuxer-max-back-bytes", "64MiB")
-        setOption(handle, "demuxer-readahead-secs", "30")
+        // mpv uses the larger of cache-secs and demuxer-readahead-secs.
+        // The default cache-secs otherwise defeats both of our time limits.
+        setOption(handle, "cache-secs", "3")
         setOption(handle, "network-timeout", "60")
         setOption(handle, "user-agent", "YouTubeTV/0.1 (Apple TV; tvOS)")
-        setOption(handle, "stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=10")
 
         let status = mpv_initialize(handle)
         guard status >= 0 else {
@@ -912,6 +916,8 @@ public final class MPVPlaybackEngine: PlaybackEngine {
             startupTiming.visibleMs = loadfileElapsedMs(at: now)
             let milliseconds = max(1, Int((now - started) * 1000))
             snapshot.firstFrameMs = milliseconds
+            // Claiming a prepared player can precede the first decoded picture.
+            _ = configureCache(starting: false)
             emitSnapshot(force: true)
             onFirstFrame?(milliseconds)
             Task { await DiagnosticsTrace.shared.addNote("mpv first frame") }

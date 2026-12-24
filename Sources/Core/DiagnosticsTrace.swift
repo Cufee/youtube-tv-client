@@ -99,6 +99,8 @@ public actor DiagnosticsTrace {
     /// Offsets from this file's loadfile command. A prepared file can finish loading
     /// or restart before claimMs. A direct start has no claim checkpoint.
     public struct MPVTiming: Codable, Sendable {
+        /// Distinguish a seek on open without recording the position.
+        public internal(set) var resuming: Bool?
         public internal(set) var fileLoadedMs: Int?
         public internal(set) var firstRestartMs: Int?
         public internal(set) var claimMs: Int?

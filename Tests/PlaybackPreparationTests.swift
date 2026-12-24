@@ -5,6 +5,35 @@ import XCTest
 
 @MainActor
 final class PlaybackPreparationTests: XCTestCase {
+    func testPlayerScriptAnnotatesOnlyTheCurrentPlayerOnce() throws {
+        let timing = ResolutionTiming()
+        ResolutionTiming.$current.withValue(timing) {
+            ResolutionTiming.observe("player script: cached")
+            ResolutionTiming.observe("player URLs: direct=1")
+            ResolutionTiming.observe("player script: private-marker")
+            ResolutionTiming.observe("player script: cached private-marker")
+            ResolutionTiming.observe("playback source: core hls=false")
+            ResolutionTiming.observe("player script: expired")
+            for state in ["cached", "changed", "expired", "cold", "legacy", "unused"] {
+                ResolutionTiming.observe("player URLs: direct=1")
+                ResolutionTiming.observe("player script: \(state)")
+                ResolutionTiming.observe("player script: changed")
+            }
+        }
+        let data = try JSONEncoder().encode(timing.sample())
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("private-marker"))
+        let points = try JSONDecoder().decode(ResolutionTiming.Sample.self, from: data).checkpoints
+        XCTAssertEqual(points.map(\.stage), [.player, .source, .player, .player, .player, .player, .player, .player])
+        XCTAssertEqual(points.map(\.playerScript), [nil, nil, .cached, .changed, .expired, .cold, .legacy, .unused])
+    }
+
+    func testPlayerCheckpointDecodesWithoutScriptState() throws {
+        let data = Data(#"{"stage":"player","elapsedMs":123}"#.utf8)
+        let point = try JSONDecoder().decode(ResolutionTiming.Checkpoint.self, from: data)
+        XCTAssertEqual(point.elapsedMs, 123)
+        XCTAssertNil(point.playerScript)
+    }
+
     func testSABRFailureRemainsVisibleAfterRecoveryWithoutSavingServerText() throws {
         let timing = ResolutionTiming()
         ResolutionTiming.$current.withValue(timing) {

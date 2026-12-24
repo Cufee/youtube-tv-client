@@ -10,8 +10,10 @@ final class ResolutionTiming: Sendable {
     struct Checkpoint: Codable, Sendable {
         enum Stage: String, Codable, Sendable { case player, source, probe }
         enum Delivery: String, Codable, Sendable { case sabr, direct }
+        enum PlayerScript: String, Codable, Sendable { case cached, changed, expired, cold, legacy, unused }
         let stage: Stage
         let elapsedMs: Int
+        var playerScript: PlayerScript?
         var attempts: Int?
         var served: Bool?
         var delivery: Delivery?
@@ -49,6 +51,13 @@ final class ResolutionTiming: Sendable {
             return
         } else if message.hasPrefix("player URLs: ") {
             point = Checkpoint(stage: .player, elapsedMs: timer.elapsedMs)
+        } else if message.hasPrefix("player script: ") {
+            guard let script = Checkpoint.PlayerScript(rawValue: String(message.dropFirst("player script: ".count))) else { return }
+            timer.checkpoints.withLock { points in
+                guard points.last?.stage == .player, points.last?.playerScript == nil else { return }
+                points[points.count - 1].playerScript = script
+            }
+            return
         } else if message.hasPrefix("playback source: core ") {
             point = Checkpoint(stage: .source, elapsedMs: timer.elapsedMs)
         } else if message.hasPrefix("delivery: ") {

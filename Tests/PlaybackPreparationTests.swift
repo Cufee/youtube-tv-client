@@ -5,6 +5,29 @@ import XCTest
 
 @MainActor
 final class PlaybackPreparationTests: XCTestCase {
+    func testSABRFailureRemainsVisibleAfterRecoveryWithoutSavingServerText() throws {
+        let timing = ResolutionTiming()
+        ResolutionTiming.$current.withValue(timing) {
+            ResolutionTiming.observe("SABR probe failed: transport network 0")
+            ResolutionTiming.observe("SABR probe failed: private-marker network 0")
+            ResolutionTiming.observe("SABR probe failed: http request_failed 500 private-marker")
+            ResolutionTiming.observe("SABR probe failed: http private-marker 400")
+            ResolutionTiming.observe("SABR probe failed: http request_failed 730")
+            ResolutionTiming.observe("SABR probe failed: http request_failed 503")
+            ResolutionTiming.observe("SABR probe failed: invalidResponse - 0")
+            ResolutionTiming.observe("media probe: served=true attempts=1")
+        }
+        let sample = timing.sample()
+        XCTAssertEqual(sample.checkpoints.map(\.stage), [.probe, .probe, .probe, .probe])
+        XCTAssertEqual(sample.checkpoints.compactMap(\.served), [false, false, false, true])
+        XCTAssertEqual(sample.checkpoints.compactMap(\.category), ["transport", "http", "invalidResponse"])
+        XCTAssertEqual(sample.checkpoints.compactMap(\.coreCode), ["network", "request_failed"])
+        XCTAssertEqual(sample.checkpoints.compactMap(\.httpStatus), [503])
+        XCTAssertEqual(sample.checkpoints.compactMap(\.attempts), [1])
+        let trace = String(decoding: try JSONEncoder().encode(sample), as: UTF8.self)
+        XCTAssertFalse(trace.contains("private-marker"))
+    }
+
     func testResolutionTimingSeparatesTasksAndRedactsLibraryMessages() async throws {
         let first = ResolutionTiming(), second = ResolutionTiming()
         let worker = ResolutionTiming.$current.withValue(first) {

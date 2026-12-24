@@ -1,5 +1,6 @@
 import Foundation
 import Synchronization
+import YouTubeTVKit
 
 /// A Kit playback task inherits the calling resolution's timer. Concurrent preparations
 /// must never contribute markers to another video's timeline.
@@ -14,6 +15,9 @@ final class ResolutionTiming: Sendable {
         var attempts: Int?
         var served: Bool?
         var delivery: Delivery?
+        var category: String?
+        var coreCode: String?
+        var httpStatus: Int?
     }
 
     struct Sample: Codable, Sendable {
@@ -54,6 +58,16 @@ final class ResolutionTiming: Sendable {
                 points[points.count - 1].delivery = delivery
             }
             return
+        } else if message.hasPrefix("SABR probe failed: ") {
+            let fields = message.split(separator: " ")
+            guard fields.count == 6,
+                  let category = YouTubeTVPlaybackFailure.Category(rawValue: String(fields[3])),
+                  let status = Int(fields[5]), status == 0 || (100...599).contains(status) else { return }
+            let code = YouTubeTVPlaybackFailure.CoreCode(rawValue: String(fields[4]))
+            guard code != nil || fields[4] == "-" else { return }
+            point = Checkpoint(stage: .probe, elapsedMs: timer.elapsedMs, served: false,
+                               category: category.rawValue, coreCode: code?.rawValue,
+                               httpStatus: status == 0 ? nil : status)
         } else if message.hasPrefix("media probe: served=") {
             let fields = message.split(separator: " ")
             guard fields.count == 4, let served = Bool(String(fields[2].dropFirst("served=".count))),

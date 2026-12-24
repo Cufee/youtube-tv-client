@@ -429,6 +429,9 @@ public final class AppState {
     @ObservationIgnored private(set) var preparation: PlaybackPreparation?
     @ObservationIgnored private weak var claimedPreparation: PlaybackPreparation?
     @ObservationIgnored private var pendingBrowseFocus: UUID?
+    private static let browsePreparationInterval: Duration = .seconds(10)
+    @ObservationIgnored private var playbackOriginID: String?
+    @ObservationIgnored private var returnedCard: (id: String, until: ContinuousClock.Instant)?
     @ObservationIgnored private var nextBrowsePreparation = ContinuousClock.now
     @ObservationIgnored private var queueExpiry: Task<Void, Never>?
     @ObservationIgnored private var renewQueueNearEnd = false
@@ -1053,6 +1056,7 @@ public final class AppState {
         searchCatalog.search(using: publicBrowseClient)
         searchCatalog.suggest(using: publicBrowseClient)
         if activeVideo != nil { exitPlayback() }
+        returnedCard = nil
         activeQueue = []
         phoneQueueIDs = []
         recordedRemoteEvents = []
@@ -1860,6 +1864,12 @@ public final class AppState {
     /// Play and the single autoplay successor do not wait for this timer.
     func prepareAfterDwell(_ video: YouTubeVideo) async {
         guard !Task.isCancelled, activeVideo == nil, !video.isLive, video.durationSeconds > 0 else { return }
+        // Dismissing the player restores focus to its card. Reopening it would
+        // spend the next preparation on the video the viewer just left.
+        if let returnedCard, returnedCard.id == video.id, .now < returnedCard.until {
+            pendingBrowseFocus = nil
+            return
+        }
         let focus = UUID()
         pendingBrowseFocus = focus
         let earliest = max(ContinuousClock.now.advanced(by: .milliseconds(500)), nextBrowsePreparation)
@@ -1867,7 +1877,8 @@ public final class AppState {
         guard pendingBrowseFocus == focus, !Task.isCancelled, activeVideo == nil,
               !isChangingAccount, !isCompletingSignIn else { return }
         pendingBrowseFocus = nil
-        nextBrowsePreparation = .now.advanced(by: .seconds(10))
+        returnedCard = nil
+        nextBrowsePreparation = .now.advanced(by: Self.browsePreparationInterval)
         await prepareWhileFocused(video)
     }
 
@@ -1890,7 +1901,7 @@ public final class AppState {
             video: video, accountID: activeAccount?.id, accountGeneration: accountGeneration, owner: owner,
             resolver: streamResolver, progress: progressEngine,
             accountPlace: activeAccount == nil ? nil : accountPlaces[video.id],
-            explicitStart: start, allowHDR: allowHDR
+            explicitStart: start, displayedProgress: progressByVideoID[video.id], allowHDR: allowHDR
         )
         ProfileTrace.event("preparing")
         return true
@@ -1975,6 +1986,7 @@ public final class AppState {
         installingPreparedPlayer = activeVideo == nil && prepared?.readyToPlay == true
         pauseRequested = retryPaused
         if activeVideo == nil {
+            playbackOriginID = video.id
             handoffHeadphones.startPauseOnly { [weak self] in self?.routeInterrupted() }
         }
         playerControls?.cancelScrub()
@@ -2046,6 +2058,11 @@ public final class AppState {
             /// its name: the player takes a video only for the account it was started for.
             @MainActor func isStillThisStart() -> Bool {
                 guard activeVideo?.id == video.id, activePlaybackCPN == cpn else { return false }
+                // Kit can already be serving the new viewer before the UI publishes it.
+                guard !isChangingAccount else {
+                    exitPlayback()
+                    return false
+                }
                 guard generation == accountGeneration else {
                     startPlayback(video: video, queue: .current, explicitStartPosition: explicitStartPosition)
                     return false
@@ -2066,6 +2083,12 @@ public final class AppState {
             let savedPlace = explicitStartPosition == nil
                 ? await progressEngine.resumeRecord(accountID: accountID, videoID: video.id)
                 : nil
+            @MainActor func startupPosition() -> Double {
+                guard !isCompletingSignIn else { return 0 }
+                return pendingLoungeSeekSeconds ?? explicitStartPosition ?? ResumePoint.seconds(
+                    local: savedPlace, account: accountPlace, duration: video.durationSeconds
+                )
+            }
 
             // Resolution may be shared with a warm-up or another play. Keep this caller's report
             // until the same attempt check that protects the player and the private failure log.
@@ -2083,7 +2106,9 @@ public final class AppState {
                     options = source.options
                 } else {
                     installingPreparedPlayer = false
-                    resolved = try await streamResolver.resolve(videoID: video.id, allowHDR: allowHDR) { report in
+                    resolved = try await streamResolver.resolve(
+                        videoID: video.id, allowHDR: allowHDR, startingAt: startupPosition()
+                    ) { report in
                         failure.withLock { $0 = report }
                     }
                     guard isStillThisStart() else { return }
@@ -2097,7 +2122,9 @@ public final class AppState {
                     installingPreparedPlayer = false
                     await streamResolver.invalidateCache(videoID: video.id)
                     guard isStillThisStart() else { return }
-                    resolved = try await streamResolver.resolve(videoID: video.id, allowHDR: allowHDR) { report in
+                    resolved = try await streamResolver.resolve(
+                        videoID: video.id, allowHDR: allowHDR, startingAt: startupPosition()
+                    ) { report in
                         failure.withLock { $0 = report }
                     }
                     guard isStillThisStart() else { return }
@@ -2276,7 +2303,10 @@ public final class AppState {
         }
         guard current() else { return false }
         await streamResolver.invalidateCache(videoID: video.id)
-        guard current(), let resolved = try? await streamResolver.resolve(videoID: video.id, allowHDR: hdr, onFailure: { _ in }),
+        guard current(), let resolved = try? await streamResolver.resolve(
+            videoID: video.id, allowHDR: hdr, startingAt: isCompletingSignIn ? 0 : playerSnapshot.positionSeconds,
+            onFailure: { _ in }
+        ),
               current(), resolved.videoID == video.id else { return false }
         let options = await resolved.playbackOptions()
         guard current(), var stream = try? options.stream(allowHDR: hdr) else { return false }
@@ -2408,6 +2438,10 @@ public final class AppState {
     }
 
     public func exitPlayback() {
+        if let playbackOriginID {
+            returnedCard = (playbackOriginID, .now.advanced(by: Self.browsePreparationInterval))
+            self.playbackOriginID = nil
+        }
         awaitingSessionFrame = false
         claimedPreparation?.source.cancel()
         discardPlaybackPreparation()
@@ -2715,6 +2749,7 @@ public final class AppState {
         let resolveMs = lastResolveMs ?? 0
         let libraryMs = activeStream?.resolveLatencyMs
         let mpvTiming = (playbackEngine as? MPVPlaybackEngine)?.startupTiming
+        let avTiming = (playbackEngine as? AVPlayerPlaybackEngine)?.startupTiming
         let engineName = mpvTiming == nil ? "avplayer" : "mpv"
         Task {
             await DiagnosticsTrace.shared.recordPlayback(
@@ -2723,7 +2758,8 @@ public final class AppState {
                 firstFrameMs: ms,
                 engine: engineName,
                 engineMs: engineMs,
-                mpv: mpvTiming
+                mpv: mpvTiming,
+                avPlayer: avTiming
             )
         }
         prepareNextInQueue()

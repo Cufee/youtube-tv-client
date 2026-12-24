@@ -417,6 +417,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     private var heldPositionSeconds: Double?
 
     private var loadStartedAt: CFTimeInterval?
+    private(set) var startupTiming: DiagnosticsTrace.AVPlayerTiming?
     private let firstFrameDisplay = FirstFrameDisplay()
     private var didReportFirstFrame = false
     private var displayMatchTask: Task<Void, Never>?
@@ -642,6 +643,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         seekGeneration += 1
         isSeekInFlight = false
         let clampedStart = max(0, startPosition)
+        startupTiming = .init(adopted: warmed != nil, resuming: clampedStart > 0.5)
         let alreadyPositioned = warmed != nil && prepared?.positioned == true
         pendingSeekSeconds = clampedStart > 0.5 && !alreadyPositioned ? clampedStart : nil
         heldPositionSeconds = nil
@@ -679,6 +681,13 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
             applyQuality(fixed)
         } else {
             observeItem(item)
+            if let target = pendingSeekSeconds {
+                if warmed == nil {
+                    startAt(target, item: item)
+                } else if let seek = prepared?.initialSeek {
+                    startAt(target, item: item, seek: seek)
+                }
+            }
             if warmed == nil {
                 player.pause()
                 player.replaceCurrentItem(with: item)
@@ -766,12 +775,48 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         emitSnapshot()
 
         guard let item = player.currentItem, item.status == .readyToPlay else {
-            // Queue seek until AVPlayerItem becomes ready so pre-ready Lounge seeks are never dropped.
-            pendingSeekSeconds = clamped
+            // A phone seek can replace a resume while the playlist is still loading.
+            // Only a missing item (e.g. while selecting fixed quality) has to wait.
+            seekGeneration += 1
+            isSeekInFlight = false
+            if let item = player.currentItem, item.status == .unknown {
+                startAt(clamped, item: item)
+            } else {
+                pendingSeekSeconds = clamped
+            }
             return
         }
 
+        pendingSeekSeconds = nil
         performPlayerSeek(to: clamped, notifySeekCallback: true)
+    }
+
+    private func startAt(_ position: Double, item: AVPlayerItem, seek: InitialItemSeek? = nil) {
+        let generation = seekGeneration
+        let seek = seek ?? InitialItemSeek(item: item, seconds: position)
+        pendingSeekSeconds = nil
+        heldPositionSeconds = nil
+        isSeekInFlight = true
+        seek.onFinish = { [weak self, weak item] finished in
+            guard let self, let item, player.currentItem === item, seekGeneration == generation else { return }
+            isSeekInFlight = false
+            if !finished {
+                // A canceled initial seek still needs the normal ready-time seek.
+                if item.status == .readyToPlay {
+                    let end = item.duration.seconds
+                    performPlayerSeek(to: end.isFinite && end > 0 ? min(position, end) : position, notifySeekCallback: true)
+                } else {
+                    pendingSeekSeconds = position
+                }
+                return
+            }
+            snapshot.isSeeking = false
+            heldPositionSeconds = position
+            emitSnapshot()
+            guard player.currentItem === item, seekGeneration == generation else { return }
+            scheduleFirstFrame()
+            onDidSeek?(position)
+        }
     }
 
     private func performPlayerSeek(to seconds: Double, notifySeekCallback: Bool) {
@@ -1220,6 +1265,9 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         }
         observeItem(item)
         player.pause()
+        if let target = pendingSeekSeconds {
+            startAt(target, item: item)
+        }
         player.replaceCurrentItem(with: item)
         awaitingFixedItem = false
         fixedAsset = handle
@@ -1558,7 +1606,13 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     }
 
     private func scheduleFirstFrame() {
+        guard !didReportFirstFrame, let started = loadStartedAt else { return }
+        let elapsed = max(0, Int((CACurrentMediaTime() - started) * 1000))
+        if startupTiming?.itemReadyMs == nil, player.currentItem?.status == .readyToPlay {
+            startupTiming?.itemReadyMs = elapsed
+        }
         guard canShowFirstFrame else { return }
+        if startupTiming?.displayReadyMs == nil { startupTiming?.displayReadyMs = elapsed }
         firstFrameDisplay.schedule(in: hostView) { [weak self] in self?.firstRefresh() }
     }
 

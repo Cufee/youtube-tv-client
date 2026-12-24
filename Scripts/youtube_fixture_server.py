@@ -605,6 +605,7 @@ HDR_FILES = {"/media/hlg-tag.mp4", "/media/sdr-tag.mp4", "/media/low-tag.mp4"}
 FIXED_ROUTES = {
     *HDR_FILES,
     "/media/hls/quality_720.m3u8", "/media/hls/quality_1080.m3u8",
+    "/media/hls/seg_main_000.ts", "/media/hls/seg_main_010.ts",
     "/healthz", "/fixture/history", "/fixture/recommendations", "/fixture/player", "/fixture/not-interested",
     "/api/stats/playback", "/api/stats/watchtime", "/complete/search", "/v1/test-progress",
     "/youtube/v3/channels", "/youtube/v3/subscriptions", "/youtube/v3/playlists", "/youtube/v3/playlistItems",

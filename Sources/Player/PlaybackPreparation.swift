@@ -44,7 +44,7 @@ final class PlaybackPreparation {
 
     init(video: YouTubeVideo, accountID: String?, accountGeneration: Int, owner: UUID,
          resolver: any StreamResolver, progress: WatchProgressEngine, accountPlace: AccountPlace?,
-         explicitStart: Double?, allowHDR: Bool) {
+         explicitStart: Double?, displayedProgress: WatchProgressRecord?, allowHDR: Bool) {
         videoID = video.id
         self.accountID = accountID
         self.accountGeneration = accountGeneration
@@ -54,7 +54,12 @@ final class PlaybackPreparation {
             let failure = Mutex<YouTubeTVPlaybackFailure?>(nil)
             let stream: ResolvedStream
             do {
-                stream = try await resolver.resolve(videoID: video.id, allowHDR: allowHDR) { report in
+                // The card already has the merged place. Avoid another account lookup
+                // for this hint. The player still checks the latest record below.
+                let hint = explicitStart ?? ResumePoint.seconds(
+                    local: displayedProgress, account: nil, duration: video.durationSeconds
+                )
+                stream = try await resolver.resolve(videoID: video.id, allowHDR: allowHDR, startingAt: hint) { report in
                     failure.withLock { $0 = report }
                 }
             } catch {
@@ -113,25 +118,50 @@ extension ResolvedStream {
     }
 }
 
+/// Set the initial time before installing an item so HLS opens at the resume
+/// segment. Play can take over the pending seek without restarting it.
+@MainActor
+final class InitialItemSeek {
+    var onFinish: ((Bool) -> Void)?
+
+    init(item: AVPlayerItem, seconds: Double) {
+        let time = CMTime(seconds: seconds, preferredTimescale: 600)
+        item.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [self] finished in
+            Task { @MainActor in
+                onFinish?(finished)
+                onFinish = nil
+            }
+        }
+    }
+}
+
 /// A paused player has no playback callbacks, audio-session ownership or Now Playing entry.
 /// Keep the item installed when the engine takes it, including an unfinished media request.
 @MainActor
 final class PreparedAVPlayer {
     let player = AVPlayer()
     let item: AVPlayerItem
-    private let startPosition: Double
+    private(set) var initialSeek: InitialItemSeek?
     private var itemStatus: NSKeyValueObservation?
     private var playerStatus: NSKeyValueObservation?
     private var claimed = false
     private(set) var positioned: Bool
 
     init(stream: ResolvedStream, startPosition: Double) {
-        self.startPosition = startPosition
         positioned = startPosition <= 0.5
         let format = stream.primaryFormat
         item = Self.makeItem(url: format.url, headers: format.headers, asset: stream.playbackAsset)
         item.preferredForwardBufferDuration = 3
         Self.configureAudio(player, preferred: nil, fallback: stream.audioFallbackLanguages)
+        if !positioned {
+            initialSeek = InitialItemSeek(item: item, seconds: startPosition)
+            initialSeek?.onFinish = { [weak self] finished in
+                guard let self, !claimed else { return }
+                initialSeek = nil
+                positioned = finished
+                prepareIfReady()
+            }
+        }
         player.replaceCurrentItem(with: item)
         playerStatus = player.observe(\.status, options: [.initial, .new]) { [weak self] _, _ in
             Task { @MainActor in self?.prepareIfReady() }
@@ -153,25 +183,10 @@ final class PreparedAVPlayer {
     }
 
     private func prepareIfReady() {
-        guard !claimed, itemStatus != nil, item.status == .readyToPlay, player.status == .readyToPlay else { return }
+        guard !claimed, positioned, itemStatus != nil, item.status == .readyToPlay, player.status == .readyToPlay else { return }
         itemStatus = nil
         playerStatus = nil
-        if positioned {
-            preroll()
-        } else {
-            let time = CMTime(seconds: startPosition, preferredTimescale: 600)
-            player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
-                Task { @MainActor in
-                    guard let self, !self.claimed, finished else { return }
-                    self.positioned = true
-                    self.preroll()
-                }
-            }
-        }
-    }
-
-    private func preroll() {
-        guard player.status == .readyToPlay, player.rate == 0 else { return }
+        guard player.rate == 0 else { return }
         player.preroll(atRate: 1) { finished in
             if finished { ProfileTrace.event("prepared") }
         }
@@ -183,7 +198,6 @@ final class PreparedAVPlayer {
         itemStatus = nil
         playerStatus = nil
         player.cancelPendingPrerolls()
-        if !positioned { item.cancelPendingSeeks() }
         item.preferredForwardBufferDuration = 0
         return player
     }

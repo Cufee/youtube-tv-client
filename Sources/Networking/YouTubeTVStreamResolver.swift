@@ -30,7 +30,7 @@ public actor YouTubeTVStreamResolver: StreamResolver {
         let playback: YouTubeTVPlayback
         do {
             playback = try await ResolutionTiming.$current.withValue(timing) {
-                try await client.playback(videoID: videoID, onFailure: onFailure)
+                try await client.playback(videoID: videoID, startingAt: Self.startupPosition, onFailure: onFailure)
             }
         } catch {
             let sample = timing.sample()
@@ -51,6 +51,7 @@ public actor YouTubeTVStreamResolver: StreamResolver {
 
     /// The Kit task which probes this delivery inherits the same display preference as Play.
     @TaskLocal static var startupAllowsHDR = false
+    @TaskLocal static var startupPosition: Double = 0
 
     /// When a separate file wins without inspecting the HLS variants, use it and the
     /// selected language for the existing media check. Leave ambiguous ties to HLS.

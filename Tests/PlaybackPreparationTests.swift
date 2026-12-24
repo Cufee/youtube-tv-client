@@ -107,6 +107,7 @@ final class PlaybackPreparationTests: XCTestCase {
         let url: URL
         private(set) var requests: [String] = []
         private(set) var hdrByVideo: [String: Bool] = [:]
+        private(set) var positionByVideo: [String: Double] = [:]
         private var blocked: Bool
         private var firstExpiry: Date?
         private var failingPairs: [ResolvedStream.PrimedFiles] = []
@@ -132,6 +133,7 @@ final class PlaybackPreparationTests: XCTestCase {
         func resolve(videoID: String, preferredMaxHeight: Int) async throws -> ResolvedStream {
             requests.append(videoID)
             hdrByVideo[videoID] = YouTubeTVStreamResolver.startupAllowsHDR
+            positionByVideo[videoID] = YouTubeTVStreamResolver.startupPosition
             let expiry = firstExpiry ?? Date().addingTimeInterval(3600)
             firstExpiry = nil
             while blocked { try await Task.sleep(for: .milliseconds(5)) }
@@ -195,12 +197,44 @@ final class PlaybackPreparationTests: XCTestCase {
 
     func testProbePreferenceIsScopedToEachResolution() async throws {
         let resolver = Resolver(url: base)
-        async let hdr = resolver.resolve(videoID: "hdr", allowHDR: true) { _ in }
+        async let hdr = resolver.resolve(videoID: "hdr", allowHDR: true, startingAt: 8.5) { _ in }
         async let sdr = resolver.resolve(videoID: "sdr", allowHDR: false) { _ in }
         _ = try await (hdr, sdr)
         let selections = await resolver.hdrByVideo
         XCTAssertEqual(selections, ["hdr": true, "sdr": false])
+        let positions = await resolver.positionByVideo
+        XCTAssertEqual(positions, ["hdr": 8.5, "sdr": 0])
+        XCTAssertEqual(YouTubeTVStreamResolver.startupPosition, 0)
         XCTAssertFalse(YouTubeTVStreamResolver.startupAllowsHDR)
+    }
+
+    func testResumeHintUsesSavedProgressOnPlayAndCardProgressOnFocus() async throws {
+        try await requireFixture()
+        let resolver = Resolver(url: base.appendingPathComponent("media/sample.mp4"))
+        let app = try makeApp(resolver)
+        let cold = video(), focused = video(), queued = video()
+        await app.progressEngine.beginSession(accountID: "guest", video: cold, startPosition: 0, duration: 20)
+        await app.progressEngine.endSession(position: 9, duration: 20, reason: "exit")
+        for item in [focused, queued] {
+            app.progressByVideoID[item.id] = WatchProgressRecord(
+                accountID: "guest", videoID: item.id, positionSeconds: 12, durationSeconds: 20,
+                isCompleted: false, origin: .localDeviceOnly
+            )
+        }
+        let focus = Task { await app.prepareWhileFocused(focused) }
+        defer { focus.cancel() }
+        try await waitFor { await resolver.positionByVideo[focused.id] == 12 }
+        focus.cancel()
+        await focus.value
+        app.setAutoplayQueue(true)
+        let view = try mount(app.playbackEngine)
+        defer { app.exitPlayback(); view.removeFromSuperview() }
+        app.startPlayback(video: cold, queue: [cold, queued])
+        try await waitFor { app.lastFirstFrameMs != nil && app.preparation?.videoID == queued.id }
+        try await waitFor { await resolver.positionByVideo[queued.id] != nil }
+        let positions = await resolver.positionByVideo
+        XCTAssertEqual(positions, [cold.id: 9, focused.id: 12, queued.id: 0])
+        XCTAssertGreaterThanOrEqual(app.playerSnapshot.positionSeconds, 9)
     }
 
     private func failingFile(delayMs: Int) async throws -> URL {
@@ -341,6 +375,34 @@ final class PlaybackPreparationTests: XCTestCase {
         app.startPlayback(video: second)
         try await waitFor { await resolver.requests == [first.id, second.id] }
         await resolver.unblock()
+    }
+
+    func testReturningToTheClosedVideoLeavesPreparationForTheNextCard() async throws {
+        try await requireFixture()
+        let resolver = Resolver(url: base.appendingPathComponent("media/sample.mp4"))
+        let app = try makeApp(resolver)
+        let closed = video(), next = video()
+        defer { app.exitPlayback() }
+        app.startPlayback(video: closed)
+        try await waitFor { app.activeStream != nil && !app.isResolvingPlayback }
+        app.exitPlayback()
+
+        let restored = Task { await app.prepareAfterDwell(closed) }
+        defer { restored.cancel() }
+        try await Task.sleep(for: .milliseconds(650))
+        let onReturn = await resolver.requests
+        XCTAssertEqual(onReturn, [closed.id])
+        XCTAssertNil(app.preparation)
+        restored.cancel()
+        await restored.value
+
+        let focus = Task { await app.prepareAfterDwell(next) }
+        defer { focus.cancel() }
+        try await waitFor { app.preparation?.videoID == next.id }
+        app.startPlayback(video: next)
+        try await waitFor { app.activeStream?.videoID == next.id }
+        let afterPlay = await resolver.requests
+        XCTAssertEqual(afterPlay, [closed.id, next.id])
     }
 
     func testFocusLossOnlyCancelsTheCardThatLostFocus() async throws {

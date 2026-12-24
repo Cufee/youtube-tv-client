@@ -105,6 +105,14 @@ public actor DiagnosticsTrace {
         public internal(set) var visibleMs: Int?
     }
 
+    /// Relative to the engine load. A resume records no position or video identity.
+    public struct AVPlayerTiming: Codable, Sendable {
+        public let adopted: Bool
+        public let resuming: Bool
+        public internal(set) var itemReadyMs: Int?
+        public internal(set) var displayReadyMs: Int?
+    }
+
     struct OpenFailure: Codable, Sendable {
         enum Reason: String, Codable, Sendable { case deadline, reconnect, audio, player }
         let timestamp: Date
@@ -122,6 +130,7 @@ public actor DiagnosticsTrace {
         /// Engine load or promotion to the first visible refresh.
         public let engineMs: Int?
         public let mpv: MPVTiming?
+        public let avPlayer: AVPlayerTiming?
         public let engine: String
         public let timestamp: Date
     }
@@ -217,7 +226,7 @@ public actor DiagnosticsTrace {
     }
 
     public func recordPlayback(resolveMs: Int, libraryMs: Int? = nil, firstFrameMs: Int, engine: String,
-                               engineMs: Int? = nil, mpv: MPVTiming? = nil) {
+                               engineMs: Int? = nil, mpv: MPVTiming? = nil, avPlayer: AVPlayerTiming? = nil) {
         doc.recentPlayback.append(
             PlaybackSample(
                 resolveMs: resolveMs,
@@ -225,6 +234,7 @@ public actor DiagnosticsTrace {
                 firstFrameMs: firstFrameMs,
                 engineMs: engineMs,
                 mpv: engine == "mpv" ? mpv : nil,
+                avPlayer: engine == "avplayer" ? avPlayer : nil,
                 engine: ["avplayer", "mpv", "youtubetvkit", "on-device-hls"].contains(engine) ? engine : "other",
                 timestamp: Date()
             )

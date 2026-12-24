@@ -47,10 +47,13 @@ final class HLSQualityTests: XCTestCase {
         XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
     }
 
-    private func videoRequests(_ height: Int) async throws -> Int {
+    private func mediaRequests() async throws -> [String: Int] {
         let (data, _) = try await URLSession.shared.data(from: base.appendingPathComponent("debug/requests"))
-        let counts = try JSONDecoder().decode([String: Int].self, from: data)
-        return counts["/media/hls/quality_\(height).m3u8", default: 0]
+        return try JSONDecoder().decode([String: Int].self, from: data)
+    }
+
+    private func videoRequests(_ height: Int) async throws -> Int {
+        try await mediaRequests()["/media/hls/quality_\(height).m3u8", default: 0]
     }
 
     private func waitFor(_ state: String, _ condition: () -> Bool) async throws {
@@ -280,6 +283,72 @@ final class HLSQualityTests: XCTestCase {
         XCTAssertNil(engine.snapshot.selectedQualityLabel)
         let renewals = await resolver.renewals
         XCTAssertEqual(renewals, 1)
+    }
+
+    func testResumeStartsAtTheTargetSegmentEvenDuringPreparationHandoff() async throws {
+        try await requireFixture()
+        let url = base.appendingPathComponent("media/hls/master.m3u8")
+        let window = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.windows.first }.first)
+        for preparing in [false, true] {
+            let engine = AVPlayerPlaybackEngine()
+            let surface = try XCTUnwrap(engine.makePlayerView() as? PlayerSurfaceView)
+            surface.frame = window.bounds
+            window.addSubview(surface)
+            defer { engine.stop(); surface.removeFromSuperview() }
+            let before = try await mediaRequests()
+            if preparing {
+                engine.nextPreparedPlayer = PreparedAVPlayer(stream: stream(url), startPosition: 61)
+            }
+            engine.load(url: url, startPosition: 61, title: "Resume", channel: "Test", qualityLabel: "Auto",
+                        shouldStartPaused: { true })
+            try await waitFor("paused resume frame") { engine.snapshot.firstFrameMs != nil }
+            let player = try XCTUnwrap(surface.playerLayer.player)
+            XCTAssertTrue(surface.playerLayer.isReadyForDisplay)
+            XCTAssertEqual(engine.snapshot.phase, .paused)
+            XCTAssertEqual(player.currentTime().seconds, 61, accuracy: 0.2)
+            XCTAssertEqual(player.rate, 0)
+            let timing = try XCTUnwrap(engine.startupTiming)
+            XCTAssertTrue(timing.resuming)
+            XCTAssertEqual(timing.adopted, preparing)
+            let ready = try XCTUnwrap(timing.itemReadyMs)
+            let display = try XCTUnwrap(timing.displayReadyMs)
+            XCTAssertLessThanOrEqual(ready, display)
+            XCTAssertLessThanOrEqual(display, try XCTUnwrap(engine.snapshot.firstFrameMs))
+            let after = try await mediaRequests()
+            let first = "/media/hls/seg_main_000.ts", target = "/media/hls/seg_main_010.ts"
+            XCTAssertEqual(after[first, default: 0], before[first, default: 0])
+            XCTAssertGreaterThan(after[target, default: 0], before[target, default: 0])
+        }
+    }
+
+    func testPreReadySeekOverridesResumeBeforeTheFirstDisplayedFrame() async throws {
+        try await requireFixture()
+        let engine = AVPlayerPlaybackEngine()
+        let surface = try XCTUnwrap(engine.makePlayerView() as? PlayerSurfaceView)
+        let window = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.windows.first }.first)
+        surface.frame = window.bounds
+        window.addSubview(surface)
+        defer { engine.stop(); surface.removeFromSuperview() }
+        let player = try XCTUnwrap(surface.playerLayer.player)
+        var landed: [Double] = []
+        engine.onDidSeek = { landed.append($0) }
+        let url = base.appendingPathComponent("media/hls/master.m3u8").appending(queryItems: [
+            .init(name: "seeking", value: UUID().uuidString)
+        ])
+        try await fault(url, delay: 150)
+        let old = "/media/hls/seg_main_010.ts"
+        let before = try await mediaRequests()
+        engine.load(url: url, startPosition: 61, title: "Resume", channel: "Test", qualityLabel: "Auto")
+        engine.seek(to: 90)
+        engine.pause()
+        try await waitFor("the phone's position") { engine.snapshot.firstFrameMs != nil }
+        XCTAssertEqual(landed.count, 1)
+        XCTAssertEqual(try XCTUnwrap(landed.last), 90, accuracy: 0.2)
+        XCTAssertEqual(player.currentTime().seconds, 90, accuracy: 0.2)
+        let after = try await mediaRequests()
+        XCTAssertEqual(after[old, default: 0], before[old, default: 0])
+        XCTAssertFalse(engine.snapshot.isSeeking)
+        XCTAssertEqual(engine.snapshot.phase, .paused)
     }
 
     func testQualitySwitchCarriesEmbeddedSubtitlesRateAndSeekTarget() async throws {

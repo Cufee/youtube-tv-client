@@ -783,20 +783,33 @@ final class YouTubeTVUITests: XCTestCase {
     }
 
     func testSignedInHomeSavesPreparationForTheFirstFocusMove() {
+        checkHomePreparation(
+            home: ["--home-default"],
+            first: "grid_home_recommendations_vid_alpine_4k", next: "grid_home_recommendations_vid_synth_lab"
+        )
+    }
+
+    func testPlaylistHomeSavesPreparationForTheFirstFocusMove() {
+        checkHomePreparation(
+            home: ["--home-playlist", "PL_weekend"],
+            first: "grid_home_pl_PL_weekend_vid_alpine_4k", next: "grid_home_pl_PL_weekend_vid_tokyo_night"
+        )
+    }
+
+    private func checkHomePreparation(home: [String], first: String, next: String) {
         let app = XCUIApplication()
-        app.launchArguments = ["--fixture-url", fixtureURL, "--auto-account", "acct_a", "--home-default",
-                               "--reset-progress", "-autoplay_queue", "NO", "-sponsorblock_enabled", "NO"]
+        app.launchArguments = ["--fixture-url", fixtureURL, "--auto-account", "acct_a",
+                               "--reset-progress", "-autoplay_queue", "NO", "-sponsorblock_enabled", "NO"] + home
         app.launch()
 
-        let first = "grid_home_recommendations_vid_alpine_4k"
         let resolves = "/v1/resolve/*"
         XCTAssertTrue(app.buttons[first].waitForExistence(timeout: 12))
-        expectFocus(app, first, "Home focuses the first recommendation automatically")
+        expectFocus(app, first, "Home focuses the first video automatically")
         Thread.sleep(forTimeInterval: 1) // Beyond the 500 ms dwell.
         XCTAssertEqual(requestCount(resolves), 0, "Launch focus must leave preparation available")
 
         press(.right)
-        expectFocus(app, "grid_home_recommendations_vid_synth_lab", "Right reaches the next recommendation")
+        expectFocus(app, next, "Right reaches the next video")
         let prepared = XCTNSPredicateExpectation(
             predicate: NSPredicate { _, _ in self.requestCount(resolves) == 1 }, object: nil)
         XCTAssertEqual(XCTWaiter().wait(for: [prepared], timeout: 3), .completed)

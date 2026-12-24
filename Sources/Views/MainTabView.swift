@@ -489,8 +489,7 @@ struct MainTabView: View {
         case .home:
             HomeRootView(appState: appState)
                 #if os(tvOS)
-                .environment(\.preparesFocusedCards, movedFocusSinceLaunch ||
-                             appState.activeAccount == nil || appState.homeDestination != .defaultHome)
+                .environment(\.preparesFocusedCards, movedFocusSinceLaunch || appState.activeAccount == nil)
                 #endif
         case .recommended: HomeView(appState: appState)
         case .subscriptions: SubscriptionsView(appState: appState)

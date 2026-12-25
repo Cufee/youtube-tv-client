@@ -617,6 +617,14 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         setOption(handle, "network-timeout", "60")
         setOption(handle, "user-agent", "YouTubeTV/0.1 (Apple TV; tvOS)")
 
+        #if os(macOS)
+        // mpv's own scripts run on LuaJIT, whose generated code the hardened runtime kills the app for.
+        for script in ["ytdl", "load-stats-overlay", "load-console", "load-auto-profiles", "load-select",
+                       "load-positioning", "load-commands", "load-context-menu"] {
+            setOption(handle, script, "no")
+        }
+        #endif
+
         let status = mpv_initialize(handle)
         guard status >= 0 else {
             let message = "mpv_initialize failed: \(String(cString: mpv_error_string(status)))"

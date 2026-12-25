@@ -959,7 +959,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
             if let group {
                 var unlisted: [AVMediaCharacteristic] = [.containsOnlyForcedSubtitles]
                 #if os(macOS)
-                // macOS adds a transcription of its own to every video and turns it on.
+                // macOS adds a transcription of its own to a video without subtitles and turns it on.
                 unlisted.append(AVMediaCharacteristic(rawValue: "com.apple.machine-generated"))
                 #endif
                 let options = AVMediaSelectionGroup.mediaSelectionOptions(

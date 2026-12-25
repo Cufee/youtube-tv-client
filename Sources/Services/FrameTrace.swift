@@ -66,10 +66,4 @@ final class FrameTrace: NSObject {
         }
     }
 }
-#else
-/// The scrolling benchmark drives the tvOS Simulator only.
-@MainActor
-enum FrameTrace {
-    static func startIfRequested() {}
-}
 #endif

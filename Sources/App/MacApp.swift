@@ -9,6 +9,7 @@ final class MacApp: NSObject, NSApplicationDelegate {
     private let appState = AppState()
 
     static func main() {
+        ProfileTrace.startIfRequested()
         let delegate = MacApp()
         NSApplication.shared.delegate = delegate
         withExtendedLifetime(delegate) { NSApplication.shared.run() }

@@ -957,9 +957,13 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
                 snapshot.selectedAudioTrackID = nil
             }
             if let group {
+                var unlisted: [AVMediaCharacteristic] = [.containsOnlyForcedSubtitles]
+                #if os(macOS)
+                // macOS adds a transcription of its own to every video and turns it on.
+                unlisted.append(AVMediaCharacteristic(rawValue: "com.apple.machine-generated"))
+                #endif
                 let options = AVMediaSelectionGroup.mediaSelectionOptions(
-                    from: group.options,
-                    withoutMediaCharacteristics: [.containsOnlyForcedSubtitles]
+                    from: group.options, withoutMediaCharacteristics: unlisted
                 )
                 var tracks: [PlaybackCaptionTrack] = []
                 var map: [String: AVMediaSelectionOption] = [:]
@@ -1429,15 +1433,11 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
                 self.refreshAudioSelection()
             }
         }
-        // Only where the player draws the bar and the panels over the picture. The Mac's player
-        // leaves its subtitles to the video layer.
-        #if os(tvOS)
         let output = AVPlayerItemLegibleOutput()
         output.suppressesPlayerRendering = true
         output.setDelegate(self, queue: .main)
         item.add(output)
         legibleOutput = (item, output)
-        #endif
         // A prepared item can already be ready before the engine starts observing it.
         statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] observed, change in
             guard change.newValue != .unknown else { return }
@@ -1731,7 +1731,12 @@ extension PlaybackCaptionRun {
                     run.relativeSize = percent / 100
                 }
                 if let percent = (value(kCMTextMarkupAttribute_BaseFontSizePercentageRelativeToVideoHeight) as? NSNumber)?.doubleValue, percent > 0 {
+                    #if os(macOS)
+                    // macOS sizes subtitles for a desk: 3.06% of the picture against tvOS's 4.31%.
+                    run.baseSizeFraction = percent / 100 * 155 / 110
+                    #else
                     run.baseSizeFraction = percent / 100
+                    #endif
                 }
                 run.fontFamily = value(kCMTextMarkupAttribute_FontFamilyName) as? String
                 if let generic = value(kCMTextMarkupAttribute_GenericFontFamilyName) as? String {

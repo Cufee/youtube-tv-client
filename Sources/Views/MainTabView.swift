@@ -579,11 +579,17 @@ private struct VideoActionAlert: ViewModifier {
     @Bindable var appState: AppState
 
     func body(content: Content) -> some View {
+        #if os(tvOS)
+        content.alert(item: $appState.videoActionError) { error in
+            Alert(title: Text(error.rawValue), dismissButton: .default(Text("OK")))
+        }
+        #else
         let isPresented = Binding(
             get: { appState.videoActionError != nil },
             set: { if !$0 { appState.videoActionError = nil } }
         )
         content.tvAlert(appState.videoActionError?.rawValue ?? "", isPresented: isPresented)
+        #endif
     }
 }
 

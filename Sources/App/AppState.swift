@@ -3004,13 +3004,13 @@ public final class AppState {
         }
     }
 
-    public func startLoungeListening(screenName: String = "Apple TV") async throws {
+    public func startLoungeListening() async throws {
         let generation = pairingGeneration
         await ensureLoungeCallbacksWired()
         guard generation == pairingGeneration else { return }
         debugLog.record(.listen, .started)
         do {
-            try await loungeReceiver.startListening(screenName: screenName)
+            try await loungeReceiver.startListening(screenName: PlaybackPlatform.deviceName)
         } catch {
             debugLog.failed(.listen, error)
             throw error
@@ -3024,7 +3024,7 @@ public final class AppState {
         loungeState = .connecting
         debugLog.record(.pairing, .started)
         do {
-            let code = try await loungeReceiver.requestPairingCode(screenName: "Apple TV")
+            let code = try await loungeReceiver.requestPairingCode(screenName: PlaybackPlatform.deviceName)
             guard generation == pairingGeneration else { return }
             debugLog.record(.pairing, .succeeded)
             loungePairingCode = code

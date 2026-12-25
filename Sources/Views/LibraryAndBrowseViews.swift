@@ -645,7 +645,7 @@ struct SearchView: View {
             VStack(alignment: .leading, spacing: Theme.sectionGap) { results(catalog) }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, Theme.safeAreaSide)
-                .padding(.top, 55)
+                .padding(.top, 27)
                 .tvSearchable(text: $catalog.query, prompt: Self.prompt, suggestions: catalog.suggestions)
                 .padding(.top, -1)
                 .padding(.horizontal, -Theme.safeAreaSide)

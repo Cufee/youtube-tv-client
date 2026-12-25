@@ -16,7 +16,8 @@ settings:
     CURRENT_PROJECT_VERSION: "1"
 packages:
   TVUIKit:
-    path: ../tv-kit-mac
+    url: https://github.com/Cufee/tv-kit.git
+    revision: f93d87bbba0a95455a1c768b0d260b38f45d7354
   YouTubeTVKit:
     url: https://github.com/Cufee/youtube-tv-apple.git
     exactVersion: "0.14.0"

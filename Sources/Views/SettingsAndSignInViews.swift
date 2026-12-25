@@ -1,4 +1,5 @@
 import SwiftUI
+import TVUIKit
 import YouTubeTVKit
 
 // MARK: - Settings (the tvOS Settings layout: system grouped list beside what the focused row does)
@@ -31,10 +32,7 @@ struct SettingsPage<Aside: View, Rows: View>: View {
             .padding(.top, Theme.pageTop)
             .padding(.horizontal, 40)
 
-            List {
-                rows
-            }
-            .groupedListStyle()
+            TVList { rows }
             // The system list's width: rows end on the trailing safe-area edge.
             .frame(width: 780)
             // The focused row grows past the list's edges, which would cut its leading end flat.
@@ -63,14 +61,6 @@ private struct PushedSettingsPage: ViewModifier {
     }
 }
 
-extension View {
-    /// A switch in a settings list. The system gives switches taller rows than links (79 pt against
-    /// 66); these insets bring a switch to the links' height and its label to their leading edge.
-    func settingsSwitchRow() -> some View {
-        listRowInsets(EdgeInsets(top: -0.5, leading: 17, bottom: -0.5, trailing: 20))
-    }
-}
-
 /// The side of a settings screen: a symbol or the brand mark, a headline, and a few lines of help.
 struct SettingsAside<Icon: View>: View {
     let headline: String
@@ -82,9 +72,9 @@ struct SettingsAside<Icon: View>: View {
             icon
             VStack(spacing: 12) {
                 Text(headline)
-                    .font(.headline)
+                    .font(.tv(.headline))
                 Text(detail)
-                    .font(.body)
+                    .font(.tv(.body))
                     .foregroundStyle(.secondary)
             }
             .multilineTextAlignment(.center)
@@ -131,12 +121,12 @@ struct SettingsCodeAside: View {
             QRCodeView(payload: payload, size: 260)
             VStack(spacing: 6) {
                 Text(instruction)
-                    .font(.body)
+                    .font(.tv(.body))
                     .foregroundStyle(.secondary)
                 Text(address)
-                    .font(.headline)
+                    .font(.tv(.headline))
                 Text("and enter")
-                    .font(.body)
+                    .font(.tv(.body))
                     .foregroundStyle(.secondary)
                 Text(code)
                     .font(.system(size: 64, weight: .bold).monospaced())
@@ -147,7 +137,7 @@ struct SettingsCodeAside: View {
             .multilineTextAlignment(.center)
             if let status {
                 Text(status)
-                    .font(.body)
+                    .font(.tv(.body))
                     .foregroundStyle(.secondary)
             }
         }
@@ -165,14 +155,14 @@ struct CheckmarkRowLabel: View {
     var body: some View {
         HStack(spacing: 16) {
             Image(systemName: "checkmark")
-                .font(.body.weight(.semibold))
+                .font(.tv(.body).weight(.semibold))
                 .opacity(isChosen ? 1 : 0)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                 if let subtitle {
                     Text(subtitle)
-                        .font(.caption)
+                        .font(.tv(.caption1))
                         .foregroundStyle(.secondary)
                 }
             }
@@ -202,21 +192,23 @@ struct SettingsView: View {
             }
         } rows: {
             Section {
-                NavigationLink {
+                PageLink {
                     AccountSignInView(appState: appState)
                 } label: {
                     LabeledContent("Account", value: appState.activeAccount?.name ?? "Not Signed In")
                 }
-                .remoteFocused($focusedRow, equals: .account)
+                .tvFocused($focusedRow, equals: .account)
                 .pageItem("settings_account")
+                .tvListChevron()
 
-                NavigationLink {
+                PageLink {
                     HomePagePickerView(appState: appState)
                 } label: {
                     LabeledContent("Home Opens", value: appState.homeDestination.displayTitle)
                 }
-                .remoteFocused($focusedRow, equals: .home)
+                .tvFocused($focusedRow, equals: .home)
                 .pageItem("settings_home_page")
+                .tvListChevron()
             }
 
             // Each switch carries a glyph beside its name that changes with it, so its state does
@@ -233,8 +225,8 @@ struct SettingsView: View {
                         SettingGlyph(on: "eye.slash.fill", off: "eye", isOn: appState.hideShorts)
                     }
                 }
-                .remoteFocused($focusedRow, equals: .hideShorts)
-                .settingsSwitchRow()
+                .tvFocused($focusedRow, equals: .hideShorts)
+                .tvListCompactToggle()
                 .pageItem("settings_toggle_hide_shorts")
 
                 Toggle(isOn: Binding(
@@ -247,8 +239,8 @@ struct SettingsView: View {
                         SettingGlyph(on: "eye.slash.fill", off: "eye", isOn: appState.hideLiveContent)
                     }
                 }
-                .remoteFocused($focusedRow, equals: .hideLive)
-                .settingsSwitchRow()
+                .tvFocused($focusedRow, equals: .hideLive)
+                .tvListCompactToggle()
                 .pageItem("settings_toggle_hide_live")
 
                 Toggle(isOn: Binding(
@@ -261,8 +253,8 @@ struct SettingsView: View {
                         SettingGlyph(on: "eye.slash.fill", off: "eye", isOn: appState.hideMovies)
                     }
                 }
-                .remoteFocused($focusedRow, equals: .hideMovies)
-                .settingsSwitchRow()
+                .tvFocused($focusedRow, equals: .hideMovies)
+                .tvListCompactToggle()
                 .pageItem("settings_toggle_hide_movies")
             }
 
@@ -279,11 +271,11 @@ struct SettingsView: View {
                             .opacity(appState.sponsorBlockEnabled ? 1 : 0.5)
                     }
                 }
-                .remoteFocused($focusedRow, equals: .sponsorBlock)
-                .settingsSwitchRow()
+                .tvFocused($focusedRow, equals: .sponsorBlock)
+                .tvListCompactToggle()
                 .pageItem("settings_toggle_sponsorblock")
 
-                NavigationLink {
+                PageLink {
                     SponsorBlockSettingsView(appState: appState)
                 } label: {
                     LabeledContent(
@@ -291,8 +283,9 @@ struct SettingsView: View {
                         value: "\(appState.sponsorBlockCategories.count) of \(SponsorBlockCategory.allCases.count)"
                     )
                 }
-                .remoteFocused($focusedRow, equals: .sponsorBlockCategories)
+                .tvFocused($focusedRow, equals: .sponsorBlockCategories)
                 .pageItem("settings_sponsorblock_categories")
+                .tvListChevron()
             }
 
             Section("Playback & Remote") {
@@ -306,39 +299,45 @@ struct SettingsView: View {
                         SettingGlyph(on: "play.circle.fill", off: "play.circle", isOn: appState.autoplayQueue)
                     }
                 }
-                .remoteFocused($focusedRow, equals: .autoplay)
-                .settingsSwitchRow()
+                .tvFocused($focusedRow, equals: .autoplay)
+                .tvListCompactToggle()
                 .pageItem("settings_toggle_autoplay")
 
-                NavigationLink {
+                PageLink {
                     StillWatchingPicker(appState: appState)
                 } label: {
                     LabeledContent("Ask “Still Watching?” after", value: appState.stillWatchingLimit.title)
                 }
-                .remoteFocused($focusedRow, equals: .stillWatching)
+                .tvFocused($focusedRow, equals: .stillWatching)
                 .pageItem("settings_still_watching")
+                .tvListChevron()
 
-                NavigationLink {
+                PageLink {
                     HDRPicker(appState: appState)
                 } label: {
                     LabeledContent("HDR", value: appState.hdrPreference.rawValue)
                 }
-                .remoteFocused($focusedRow, equals: .allowHDR)
+                .tvFocused($focusedRow, equals: .allowHDR)
                 .pageItem("settings_hdr")
+                .tvListChevron()
 
-                NavigationLink {
+                PageLink {
                     TVRemotePairingView(appState: appState)
                 } label: {
                     LabeledContent("Phone as Remote", value: appState.loungeState.settingsLabel)
                 }
-                .remoteFocused($focusedRow, equals: .tvCode)
+                .tvFocused($focusedRow, equals: .tvCode)
                 .pageItem("settings_tv_remote")
+                .tvListChevron()
 
-                NavigationLink("Diagnostics") {
+                PageLink {
                     DiagnosticsView(appState: appState)
+                } label: {
+                    Text("Diagnostics")
                 }
-                .remoteFocused($focusedRow, equals: .diagnostics)
+                .tvFocused($focusedRow, equals: .diagnostics)
                 .pageItem("settings_diagnostics")
+                .tvListChevron()
             }
         }
         // Right from the rail enters a fresh page at the top of the list, not at whichever row is
@@ -415,12 +414,13 @@ private struct HDRPicker: View {
                     Button { appState.setHDRPreference(mode) } label: {
                         CheckmarkRowLabel(title: mode.rawValue, isChosen: mode == appState.hdrPreference)
                     }
-                    .remoteFocused($focusedMode, equals: mode)
+                    .tvFocused($focusedMode, equals: mode)
                     .pageItem("hdr_\(mode.rawValue)")
+                    .tvDefaultFocus(mode == appState.hdrPreference)
                 }
             }
         }
-        .defaultFocus($focusedMode, appState.hdrPreference)
+        .systemDefaultFocus($focusedMode, appState.hdrPreference)
     }
 }
 
@@ -438,12 +438,13 @@ private struct StillWatchingPicker: View {
                     Button { appState.setStillWatchingLimit(limit) } label: {
                         CheckmarkRowLabel(title: limit.title, isChosen: limit == appState.stillWatchingLimit)
                     }
-                    .remoteFocused($focusedLimit, equals: limit)
+                    .tvFocused($focusedLimit, equals: limit)
                     .pageItem("still_watching_\(limit.rawValue)")
+                    .tvDefaultFocus(limit == appState.stillWatchingLimit)
                 }
             }
         }
-        .defaultFocus($focusedLimit, appState.stillWatchingLimit)
+        .systemDefaultFocus($focusedLimit, appState.stillWatchingLimit)
     }
 }
 
@@ -485,7 +486,7 @@ struct HomePagePickerView: View {
             }
         }
         // The page opens on the choice in effect.
-        .defaultFocus($focusedDestination, appState.homeDestination)
+        .systemDefaultFocus($focusedDestination, appState.homeDestination)
         .onChange(of: focusedDestination) { _, destination in
             if let destination { describedDestination = destination }
         }
@@ -512,8 +513,9 @@ struct HomePagePickerView: View {
         } label: {
             CheckmarkRowLabel(title: dest.displayTitle, isChosen: appState.homeDestination == dest)
         }
-        .remoteFocused($focusedDestination, equals: dest)
+        .tvFocused($focusedDestination, equals: dest)
         .pageItem("home_dest_\(dest.displayTitle)")
+        .tvDefaultFocus(dest == appState.homeDestination)
     }
 }
 
@@ -561,7 +563,7 @@ struct AccountSignInView: View {
             }
         } rows: {
             if !appState.savedAccounts.isEmpty {
-                Section("Accounts on This Apple TV") {
+                Section("Accounts on This \(PlaybackPlatform.deviceName)") {
                     ForEach(appState.savedAccounts) { acct in
                         let isActive = appState.activeAccount?.id == acct.id
                         Button {
@@ -575,8 +577,9 @@ struct AccountSignInView: View {
                                 chosenLabel: "In use"
                             )
                         }
-                        .remoteFocused($focusedControl, equals: .account(acct.id))
+                        .tvFocused($focusedControl, equals: .account(acct.id))
                         .pageItem("account_\(acct.id)")
+                        .tvDefaultFocus(isActive)
                     }
 
                     if let active = appState.activeAccount {
@@ -600,13 +603,13 @@ struct AccountSignInView: View {
                         startDeviceFlow()
                     }
                 }
-                .remoteFocused($focusedControl, equals: .signIn)
+                .tvFocused($focusedControl, equals: .signIn)
                 .pageItem("tv_sign_in", identifier: isWaiting ? "cancel_tv_sign_in" : "start_tv_sign_in")
             } header: {
                 Text("Sign In")
             }
         }
-        .defaultFocus($focusedControl, initialFocus)
+        .systemDefaultFocus($focusedControl, initialFocus)
         .onChange(of: appState.activeAccount?.id) { _, accountID in
             // After approval the row under focus turns back into "Add Another Account"; the account
             // now in use is the neutral place to rest.
@@ -665,7 +668,11 @@ struct AccountSignInView: View {
 
 struct TVRemotePairingView: View {
     @Bindable var appState: AppState
+    #if os(tvOS)
     @Environment(\.dismiss) private var dismiss
+    #else
+    @Environment(\.pushedPages) private var pages
+    #endif
     @FocusState private var focusedControl: FocusedControl?
 
     private enum FocusedControl: Hashable { case generate, done }
@@ -698,7 +705,7 @@ struct TVRemotePairingView: View {
                 SettingsAside(
                     symbol: "iphone.and.arrow.forward",
                     headline: "Use Your Phone as a Remote",
-                    detail: "Pick videos in the YouTube app on a phone and play them here. Pairing does not sign this Apple TV in to your account."
+                    detail: "Pick videos in the YouTube app on a phone and play them here. Pairing does not sign this \(PlaybackPlatform.deviceName) in to your account."
                 )
             }
         } rows: {
@@ -707,16 +714,21 @@ struct TVRemotePairingView: View {
                     // With a code on screen the viewer is busy typing it on a phone: focus rests on
                     // Done, where a stray Select cannot replace the code.
                     Button("Done") {
+                        #if os(tvOS)
                         dismiss()
+                        #else
+                        pages?.pop()
+                        #endif
                     }
-                    .remoteFocused($focusedControl, equals: .done)
+                    .tvFocused($focusedControl, equals: .done)
                     .pageItem("lounge_done")
+                    .tvDefaultFocus()
                 }
 
                 Button(appState.loungePairingCode == nil ? "Get a Pairing Code" : "Get a New Code") {
                     Task { await appState.requestLoungePairingCode() }
                 }
-                .remoteFocused($focusedControl, equals: .generate)
+                .tvFocused($focusedControl, equals: .generate)
                 .pageItem("lounge_generate_code")
 
                 Button("Unpair All Phones") {
@@ -737,7 +749,7 @@ struct TVRemotePairingView: View {
                 }
             }
         }
-        .defaultFocus($focusedControl, appState.loungePairingCode == nil ? .generate : .done)
+        .systemDefaultFocus($focusedControl, appState.loungePairingCode == nil ? .generate : .done)
         .onChange(of: appState.loungePairingCode != nil) { _, hasCode in
             if hasCode, focusedControl == .generate { focusedControl = .done }
         }
@@ -777,8 +789,8 @@ struct SponsorBlockSettingsView: View {
                                 .opacity(enabled ? 1 : 0.6)
                         }
                     }
-                    .remoteFocused($focusedCategory, equals: category)
-                    .settingsSwitchRow()
+                    .tvFocused($focusedCategory, equals: category)
+                    .tvListCompactToggle()
                     .pageItem("sb_cat_\(category.rawValue)")
                 }
             }
@@ -861,7 +873,7 @@ struct DiagnosticsView: View {
                 } else {
                     ForEach(Array(recentErrors.enumerated()), id: \.offset) { _, line in
                         Text(line)
-                            .font(.caption)
+                            .font(.tv(.caption1))
                             .lineLimit(4)
                     }
                 }

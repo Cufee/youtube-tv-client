@@ -108,6 +108,12 @@ final class FirstFrameDisplay: NSObject {
 
 @MainActor
 enum PlaybackPlatform {
+    #if os(tvOS)
+    nonisolated static let deviceName = "Apple TV"
+    #else
+    nonisolated static let deviceName = "Mac"
+    #endif
+
     nonisolated static func setPlaybackCategory() {
         #if os(tvOS)
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, policy: .longFormAudio, options: [])

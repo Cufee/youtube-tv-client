@@ -210,10 +210,10 @@ struct HomeView: View {
                 recommendationFeed(videos)
             }
         }
-        .navigationDestination(item: $details) { selection in
+        .pageDestination(item: $details) { selection in
             VideoDetailView(appState: appState, video: selection.video, queue: selection.queue)
         }
-        .navigationDestination(item: $selectedChannel) { channel in
+        .pageDestination(item: $selectedChannel) { channel in
             ChannelDetailView(appState: appState, channel: channel)
         }
         .onAppear {
@@ -520,7 +520,7 @@ private struct HomeTopTopicAndFilterBar: View {
             GlassEffectContainer(spacing: Theme.controlGap / 2) {
                 HStack(spacing: Theme.controlGap) {
                     topicChip("All", category: nil)
-                        .remoteFocused(allChipFocused)
+                        .tvFocused(allChipFocused)
                         .pageItem("home_chip_all")
 
                     ForEach(categories) { category in
@@ -537,7 +537,7 @@ private struct HomeTopTopicAndFilterBar: View {
             }
         }
         .pageRowScroll()
-        .focusSection()
+        .tvFocusSection()
         // Up from the videos lands on the topic being shown, not on the chip above the card.
         .pageEntryFocus("home_chip_\(selectedCategory?.rawValue ?? "all")")
     }
@@ -597,7 +597,7 @@ struct BrowseEmptyOrOfflineState: View {
                 .pageItem(retryIdentifier)
         }
         .frame(maxWidth: .infinity)
-        .focusSection()
+        .tvFocusSection()
     }
 }
 
@@ -609,7 +609,7 @@ struct PlaylistShelfRow: View {
     var body: some View {
         PageShelf(title: title) {
             ForEach(playlists) { playlist in
-                NavigationLink {
+                PageLink {
                     PlaylistDetailView(appState: appState, playlist: playlist)
                 } label: {
                     PlaylistCardLabel(playlist: playlist)
@@ -657,10 +657,10 @@ struct CustomPlaylistHomeView: View {
                 }
             }
         }
-        .navigationDestination(item: $selectedVideoForDetails) { video in
+        .pageDestination(item: $selectedVideoForDetails) { video in
             VideoDetailView(appState: appState, video: video, queue: .videos(appState.filterVideos(appState.customHomePlaylistShelf.items)))
         }
-        .navigationDestination(item: $selectedChannel) { channel in
+        .pageDestination(item: $selectedChannel) { channel in
             ChannelDetailView(appState: appState, channel: channel)
         }
         .task(id: playlistID) {

@@ -1,6 +1,6 @@
 # Scanline TV
 
-An independent YouTube client for Apple TV and Mac. Browse without an account or sign in for subscriptions, playlists, ratings and watch history. Hold Select on a video to open its details. Press Back to return to the navigation rail. On Mac use the arrow keys, Return, Escape and Space.
+An independent YouTube client for Apple TV and Mac. Browse without an account or sign in for subscriptions, playlists, ratings and watch history. Hold Select on a video to open its details. Press Back to return to the navigation rail. The Mac app fills the display and looks and works like the Apple TV app. Use the arrow keys, Return for Select, Escape for Back, Space for Play/Pause and the Menu key to hold Select, or a game controller. Back at the start of Home quits it.
 
 | Playback | Settings |
 | --- | --- |
@@ -23,7 +23,7 @@ Select **YouTubeTV** and a tvOS simulator, or **YouTubeTVMac** and My Mac, then 
 
 For a physical device, copy `Local.xcconfig.example` to `Local.xcconfig`, set `DEVELOPMENT_TEAM` and a unique `TV_BUNDLE_ID` or `MAC_BUNDLE_ID`, and select your device. The [defaults](Defaults.xcconfig) include this optional, ignored file. An automated app build can instead supply `CODE_SIGN_STYLE=Automatic`, `DEVELOPMENT_TEAM` and `PRODUCT_BUNDLE_IDENTIFIER` to `xcodebuild`. Keep your team, bundle ID and signing identity stable for updates and Keychain access. Keep certificates, keys and account credentials outside the checkout. Build settings and Info.plist values are **not secret storage**.
 
-Mac launcher integration is optional. Set `LAUNCHER_FEED_PATH` to a trusted directory to enable borderless presentation, `<bundle id>.ready` and `.quit` notifications, and a local JSON feed with titles, artwork, progress and watch links. Both apps open `youtubetv://watch?v=VIDEO_ID&t=SECONDS`.
+Mac launcher integration is optional. Set `LAUNCHER_FEED_PATH` to a trusted directory to write a local JSON feed with titles, artwork, progress and watch links. The app posts the Darwin notification `<bundle id>.ready` once it fills the display and quits on `<bundle id>.quit`. Both apps open `youtubetv://watch?v=VIDEO_ID&t=SECONDS`.
 
 On Apple TV, **Settings → HDR → Auto** follows the active display output before playback. An HDR-capable TV set to SDR stays on SDR. You can also change this preference in the player when a video offers HDR. An explicit On or Off choice survives updates.
 

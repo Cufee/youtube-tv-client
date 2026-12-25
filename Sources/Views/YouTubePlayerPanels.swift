@@ -141,7 +141,7 @@ private struct ChapterCardLabel: View {
                 }
                 // Two lines of room at any text size, so cards line up and titles aren't cut to one line.
                 Text(chapter.title)
-                    .font(.caption2.weight(.semibold))
+                    .font(.tv(.caption2).weight(.semibold))
                     .foregroundStyle(.white)
                     .lineLimit(2, reservesSpace: true)
                     .multilineTextAlignment(.leading)
@@ -149,7 +149,7 @@ private struct ChapterCardLabel: View {
         }
         .overlay(alignment: .topLeading) {
             Text(YouTubeVideo.formatDuration(chapter.startSeconds))
-                .font(.caption2.weight(.bold).monospacedDigit())
+                .font(.tv(.caption2).weight(.bold).monospacedDigit())
                 .foregroundStyle(.white)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
@@ -271,7 +271,7 @@ struct YouTubePlayerOverlay: View {
                     let text = captionText(caption, runs: runs, pictureHeight: picture.size.height)
                     captionEdge(Text(text), runs.first?.edge ?? .none)
                         // A text style (38 pt by default), so subtitles grow with the viewer's text size.
-                        .font(.headline.weight(.semibold))
+                        .font(.tv(.headline).weight(.semibold))
                         .foregroundStyle(.white)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 20)

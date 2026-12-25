@@ -194,11 +194,11 @@ struct SubscriptionsView: View {
             focusAfterRetry = nil
             pageFocus?.wrappedValue = id
         }
-        .navigationDestination(item: $selectedVideo) { video in
+        .pageDestination(item: $selectedVideo) { video in
             let queue = appState.activeAccount == nil ? appState.allBrowseVideos : appState.subscriptionsShelf.items
             VideoDetailView(appState: appState, video: video, queue: .videos(queue))
         }
-        .navigationDestination(item: $selectedChannel) { channel in
+        .pageDestination(item: $selectedChannel) { channel in
             ChannelDetailView(appState: appState, channel: channel)
         }
     }
@@ -218,10 +218,10 @@ struct LibraryView: View {
 
     var body: some View {
         PageScroll { shelves }
-        .navigationDestination(item: $selectedVideo) { video in
+        .pageDestination(item: $selectedVideo) { video in
             VideoDetailView(appState: appState, video: video, queue: .videos(appState.likedVideosShelf.items))
         }
-        .navigationDestination(item: $selectedChannel) { channel in
+        .pageDestination(item: $selectedChannel) { channel in
             ChannelDetailView(appState: appState, channel: channel)
         }
     }
@@ -245,7 +245,7 @@ struct LibraryView: View {
         if appState.activeAccount == nil {
             SignInPrompt(
                 title: "Sign in for playlists and Liked Videos",
-                detail: "Sign-in is optional. What you watch here resumes on this Apple TV either way.",
+                detail: "Sign-in is optional. What you watch here resumes on this \(PlaybackPlatform.deviceName) either way.",
                 appState: appState
             )
         }
@@ -311,20 +311,6 @@ struct LibraryView: View {
                 .padding(.top, Theme.sectionGap)
                 .accessibilityIdentifier("library_sync_note")
         }
-    }
-}
-
-/// Takes the controls inside out of focus's reach while `isOn`. tvOS only: the Mac's arrows are
-/// routed by `SpatialFocus`, which enters a page from the rail at the control it last left.
-private struct OutOfTheRailsReach: ViewModifier {
-    let isOn: Bool
-
-    func body(content: Content) -> some View {
-        #if os(tvOS)
-        content.disabled(isOn)
-        #else
-        content
-        #endif
     }
 }
 
@@ -399,10 +385,10 @@ struct HistoryView: View {
             loadedAccountID = accountID
             await appState.refreshWatchHistory()
         }
-        .navigationDestination(item: $selectedVideo) { video in
+        .pageDestination(item: $selectedVideo) { video in
             VideoDetailView(appState: appState, video: video, queue: .videos(appState.watchHistory.items))
         }
-        .navigationDestination(item: $selectedChannel) { channel in
+        .pageDestination(item: $selectedChannel) { channel in
             ChannelDetailView(appState: appState, channel: channel)
         }
     }
@@ -427,7 +413,7 @@ private struct SignInPrompt: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 28) {
-            NavigationLink {
+            PageLink {
                 AccountSignInView(appState: appState)
             } label: {
                 Label("Sign In", systemImage: "person.crop.circle")
@@ -446,7 +432,7 @@ private struct SignInPrompt: View {
             .lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .focusSection()
+        .tvFocusSection()
     }
 }
 
@@ -509,8 +495,9 @@ struct PlaylistDetailView: View {
                         }
                         .tvButtonStyle(TVPillButtonStyle(isPrimary: true))
                         .disabled(visible.items.isEmpty)
-                        .remoteFocused($focusedAction, equals: .playAll)
+                        .tvFocused($focusedAction, equals: .playAll)
                         .pageItem("playlist_play_all")
+                        .tvDefaultFocus()
 
                         Button {
                             appState.setHomeDestination(
@@ -523,13 +510,13 @@ struct PlaylistDetailView: View {
                             )
                         }
                         .tvButtonStyle(TVPillButtonStyle(isPrimary: isHomeDestination))
-                        .remoteFocused($focusedAction, equals: .setHome)
+                        .tvFocused($focusedAction, equals: .setHome)
                         .pageItem("playlist_set_home")
                     }
                 }
             }
             .frame(maxWidth: .infinity, minHeight: 300, alignment: .bottomLeading)
-            .focusSection()
+            .tvFocusSection()
 
             switch visible {
             case .pending:
@@ -553,10 +540,10 @@ struct PlaylistDetailView: View {
                 }
             }
         }
-        .navigationDestination(item: $selectedVideo) { video in
+        .pageDestination(item: $selectedVideo) { video in
             VideoDetailView(appState: appState, video: video, queue: .videos(state.items))
         }
-        .navigationDestination(item: $selectedChannel) { channel in
+        .pageDestination(item: $selectedChannel) { channel in
             ChannelDetailView(appState: appState, channel: channel)
         }
         .reportsPushedPage()
@@ -591,10 +578,12 @@ struct SearchView: View {
     @Bindable var appState: AppState
     @State private var selectedVideo: YouTubeVideo?
     @State private var selectedChannel: YouTubeChannel?
+    #if os(tvOS)
     @State private var isScrolled = false
+    @Environment(\.railEntersPageAtTop) private var railEntersAtKeyboard
+    #endif
     @Environment(\.pageFocus) private var pageFocus
     @Environment(\.pageFocusModel) private var focusModel
-    @Environment(\.railEntersPageAtTop) private var railEntersAtKeyboard
 
     private static let clearID = "search_clear"
     private static let showPopularID = "search_show_popular"
@@ -609,107 +598,32 @@ struct SearchView: View {
 
     var body: some View {
         @Bindable var catalog = appState.searchCatalog
+        page
+            .onChange(of: catalog.query) { _, _ in
+                appState.searchCatalog.search(using: appState.publicBrowseClient, visible: appState.filterVideos)
+                appState.searchCatalog.suggest(using: appState.publicBrowseClient)
+            }
+            .pageDestination(item: $selectedVideo) { video in
+                let queue = catalog.results.items.isEmpty ? appState.allBrowseVideos : catalog.results.items
+                VideoDetailView(appState: appState, video: video, queue: .videos(queue))
+            }
+            .pageDestination(item: $selectedChannel) { channel in
+                ChannelDetailView(appState: appState, channel: channel)
+            }
+    }
+
+    #if os(tvOS)
+    @ViewBuilder
+    private var page: some View {
+        @Bindable var catalog = appState.searchCatalog
         // The search field clears the rail's pill; the results follow it directly.
         PageScroll(clearsPill: false, scrolled: $isScrolled) {
             // Right from the rail enters Search at its keyboard, whichever rail row it is pressed
             // on: until then nothing under the keyboard takes focus.
-            Group {
-                if catalog.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    let popular = appState.filterVideos(appState.allBrowseVideos)
-                    if !popular.isEmpty {
-                        PageSection(title: "Popular Right Now") {
-                            RowGroupedVideoGrid(
-                                gridID: "search_popular",
-                                videos: Array(popular.prefix(16)),
-                                progressLookup: { appState.progressByVideoID[$0] },
-                                onSelect: { appState.startPlayback(video: $0, queue: popular) },
-                                onPlayImmediate: { appState.startPlayback(video: $0, queue: popular) },
-                                onOpenDetails: { selectedVideo = $0 },
-                                onOpenChannel: { selectedChannel = $0 }
-                            )
-                        }
-                    } else {
-                        VStack(spacing: 32) {
-                            TVStateMessage(
-                                symbol: "magnifyingglass", title: "Search YouTube",
-                                message: "Find videos, channels, or topics."
-                            )
-                            Button {
-                                Task { await appState.refreshAllShelves() }
-                            } label: {
-                                Label("Show Popular Videos", systemImage: "arrow.clockwise")
-                            }
-                            .tvButtonStyle(TVPillButtonStyle(isPrimary: true))
-                            .pageItem(Self.showPopularID)
-                        }
-                        .frame(maxWidth: .infinity)
-                    }
-                } else {
-                    Button {
-                        // The button goes with the query, so focus moves to what replaces it.
-                        catalog.query = ""
-                        let next = keyboardFallback(catalog)
-                        focusModel?.request(next)
-                        Task { @MainActor in
-                            try? await Task.sleep(for: .milliseconds(50))
-                            pageFocus?.wrappedValue = next
-                        }
-                    } label: {
-                        Label("Clear Search", systemImage: "xmark.circle")
-                    }
-                    .tvButtonStyle(TVPillButtonStyle())
-                    .pageItem(Self.clearID)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .focusSection()
-
-                    if !catalog.channels.isEmpty {
-                        ChannelShelf(channels: catalog.channels, idPrefix: "search_channel_") {
-                            selectedChannel = $0
-                        }
-                    }
-
-                    switch appState.filterShelf(catalog.results) {
-                    case .pending:
-                        PageSection(title: "Videos") {
-                            ShelfSkeleton()
-                        }
-                    case .loaded(let videos):
-                        // Focus on the last row loads the next page, as on Home: a Load More
-                        // button kept focus under the new videos, so Up reached the last of them.
-                        let nearEnd = Set(videos.suffix(4).map(\.id))
-                        PageSection(title: "Videos") {
-                            RowGroupedVideoGrid(
-                                gridID: "search",
-                                videos: videos,
-                                progressLookup: { appState.progressByVideoID[$0] },
-                                onSelect: { appState.startPlayback(video: $0, queue: videos) },
-                                onPlayImmediate: { appState.startPlayback(video: $0, queue: videos) },
-                                onOpenDetails: { selectedVideo = $0 },
-                                onOpenChannel: { selectedChannel = $0 },
-                                onFocus: { video in
-                                    guard catalog.continuationToken != nil, nearEnd.contains(video.id) else { return }
-                                    Task { await appState.searchCatalog.loadMore(using: appState.publicBrowseClient, visible: appState.filterVideos) }
-                                }
-                            )
-                        }
-                    case .empty(let reason):
-                        if case .empty = catalog.results, catalog.channels.isEmpty {
-                            TVStateMessage(symbol: "magnifyingglass", title: "No Results",
-                                           message: "No videos or channels found for “\(catalog.query)”.")
-                        } else {
-                            // Only channels matched, or Hide Shorts / Hide Live removed every video.
-                            PageUnavailableView.empty(reason)
-                        }
-                    case .failed:
-                        PageUnavailableView.failed(LoadFailure.message("search results"), retryIdentifier: "search_retry") {
-                            appState.searchCatalog.search(using: appState.publicBrowseClient, visible: appState.filterVideos)
-                        }
-                    }
-                }
-            }
-            .modifier(OutOfTheRailsReach(isOn: railEntersAtKeyboard))
+            Group { results(catalog) }
+                .disabled(railEntersAtKeyboard)
         }
-        .searchable(text: $catalog.query, prompt: "Videos, channels, or topics")
+        .searchable(text: $catalog.query, prompt: Self.prompt)
         // The system's own row of suggestions under the field: Select on one makes it the query.
         .searchSuggestions {
             ForEach(catalog.suggestions, id: \.self) { suggestion in
@@ -722,16 +636,118 @@ struct SearchView: View {
         .safeAreaPadding(.top, Theme.pageTop)
         // The keyboard scrolls away with the results, so it fades under the pill with them.
         .pageTopFade(isOn: isScrolled)
-        .onChange(of: catalog.query) { _, _ in
-            appState.searchCatalog.search(using: appState.publicBrowseClient, visible: appState.filterVideos)
-            appState.searchCatalog.suggest(using: appState.publicBrowseClient)
+    }
+    #else
+    private var page: some View {
+        @Bindable var catalog = appState.searchCatalog
+        // The field is part of the page, so it scrolls away with it as tvOS's does.
+        return PageScroll {
+            VStack(alignment: .leading, spacing: Theme.sectionGap) { results(catalog) }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, Theme.safeAreaSide)
+                .padding(.top, 55)
+                .tvSearchable(text: $catalog.query, prompt: Self.prompt, suggestions: catalog.suggestions)
+                .padding(.top, -1)
+                .padding(.horizontal, -Theme.safeAreaSide)
         }
-        .navigationDestination(item: $selectedVideo) { video in
-            let queue = catalog.results.items.isEmpty ? appState.allBrowseVideos : catalog.results.items
-            VideoDetailView(appState: appState, video: video, queue: .videos(queue))
-        }
-        .navigationDestination(item: $selectedChannel) { channel in
-            ChannelDetailView(appState: appState, channel: channel)
+    }
+    #endif
+
+    private static let prompt = "Videos, channels, or topics"
+
+    @ViewBuilder
+    private func results(_ catalog: SearchCatalog) -> some View {
+        if catalog.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let popular = appState.filterVideos(appState.allBrowseVideos)
+            if !popular.isEmpty {
+                PageSection(title: "Popular Right Now") {
+                    RowGroupedVideoGrid(
+                        gridID: "search_popular",
+                        videos: Array(popular.prefix(16)),
+                        progressLookup: { appState.progressByVideoID[$0] },
+                        onSelect: { appState.startPlayback(video: $0, queue: popular) },
+                        onPlayImmediate: { appState.startPlayback(video: $0, queue: popular) },
+                        onOpenDetails: { selectedVideo = $0 },
+                        onOpenChannel: { selectedChannel = $0 }
+                    )
+                }
+            } else {
+                VStack(spacing: 32) {
+                    TVStateMessage(
+                        symbol: "magnifyingglass", title: "Search YouTube",
+                        message: "Find videos, channels, or topics."
+                    )
+                    Button {
+                        Task { await appState.refreshAllShelves() }
+                    } label: {
+                        Label("Show Popular Videos", systemImage: "arrow.clockwise")
+                    }
+                    .tvButtonStyle(TVPillButtonStyle(isPrimary: true))
+                    .pageItem(Self.showPopularID)
+                }
+                .frame(maxWidth: .infinity)
+            }
+        } else {
+            Button {
+                // The button goes with the query, so focus moves to what replaces it.
+                catalog.query = ""
+                let next = keyboardFallback(catalog)
+                focusModel?.request(next)
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(50))
+                    pageFocus?.wrappedValue = next
+                }
+            } label: {
+                Label("Clear Search", systemImage: "xmark.circle")
+            }
+            .tvButtonStyle(TVPillButtonStyle())
+            .pageItem(Self.clearID)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .tvFocusSection()
+
+            if !catalog.channels.isEmpty {
+                ChannelShelf(channels: catalog.channels, idPrefix: "search_channel_") {
+                    selectedChannel = $0
+                }
+            }
+
+            switch appState.filterShelf(catalog.results) {
+            case .pending:
+                PageSection(title: "Videos") {
+                    ShelfSkeleton()
+                }
+            case .loaded(let videos):
+                // Focus on the last row loads the next page, as on Home: a Load More
+                // button kept focus under the new videos, so Up reached the last of them.
+                let nearEnd = Set(videos.suffix(4).map(\.id))
+                PageSection(title: "Videos") {
+                    RowGroupedVideoGrid(
+                        gridID: "search",
+                        videos: videos,
+                        progressLookup: { appState.progressByVideoID[$0] },
+                        onSelect: { appState.startPlayback(video: $0, queue: videos) },
+                        onPlayImmediate: { appState.startPlayback(video: $0, queue: videos) },
+                        onOpenDetails: { selectedVideo = $0 },
+                        onOpenChannel: { selectedChannel = $0 },
+                        onFocus: { video in
+                            guard catalog.continuationToken != nil, nearEnd.contains(video.id) else { return }
+                            Task { await appState.searchCatalog.loadMore(using: appState.publicBrowseClient, visible: appState.filterVideos) }
+                        }
+                    )
+                }
+            case .empty(let reason):
+                if case .empty = catalog.results, catalog.channels.isEmpty {
+                    TVStateMessage(symbol: "magnifyingglass", title: "No Results",
+                                   message: "No videos or channels found for “\(catalog.query)”.")
+                } else {
+                    // Only channels matched, or Hide Shorts / Hide Live removed every video.
+                    PageUnavailableView.empty(reason)
+                }
+            case .failed:
+                PageUnavailableView.failed(LoadFailure.message("search results"), retryIdentifier: "search_retry") {
+                    appState.searchCatalog.search(using: appState.publicBrowseClient, visible: appState.filterVideos)
+                }
+            }
         }
     }
 }
@@ -851,7 +867,7 @@ private struct ChannelDetailPage: View {
                 }
             }
         }
-        .navigationDestination(item: $selectedVideo) { video in
+        .pageDestination(item: $selectedVideo) { video in
             VideoDetailView(appState: appState, video: video, queue: .videos(pageState.items))
         }
         .reportsPushedPage()
@@ -1052,10 +1068,10 @@ private struct VideoDetailPage: View {
                 onRetry: { Task { await loadVideoContext() } }
             )
         }
-        .navigationDestination(item: $selectedRelatedVideo) { nextVideo in
+        .pageDestination(item: $selectedRelatedVideo) { nextVideo in
             VideoDetailView(appState: appState, video: nextVideo, queue: .videos(relatedState.items))
         }
-        .navigationDestination(item: $selectedChannel) { channel in
+        .pageDestination(item: $selectedChannel) { channel in
             ChannelDetailView(appState: appState, channel: channel)
         }
         .onAppear {
@@ -1129,7 +1145,7 @@ private struct VideoDetailPage: View {
                 .padding(.top, 12)
         }
         .frame(maxWidth: .infinity, minHeight: 500, alignment: .bottomLeading)
-        .focusSection()
+        .tvFocusSection()
         // Up from the chapters or the related videos returns to the action focus left from.
         .pageEntryFocus(lastAction)
     }
@@ -1146,7 +1162,7 @@ private struct VideoDetailPage: View {
                     Label(progress != nil ? "Resume" : "Play", systemImage: "play.fill")
                 }
                 .tvButtonStyle(TVPillButtonStyle(isPrimary: true))
-                .remoteFocused($focusedAction, equals: "detail_play")
+                .tvFocused($focusedAction, equals: "detail_play")
                 .pageItem("detail_play")
 
                 if progress != nil {
@@ -1156,7 +1172,7 @@ private struct VideoDetailPage: View {
                         Label("Start Over", systemImage: "arrow.counterclockwise")
                     }
                     .tvButtonStyle(TVPillButtonStyle())
-                    .remoteFocused($focusedAction, equals: "detail_start_over")
+                    .tvFocused($focusedAction, equals: "detail_start_over")
                     .pageItem("detail_start_over")
                 }
 
@@ -1179,7 +1195,7 @@ private struct VideoDetailPage: View {
                             .frame(maxWidth: 560)
                     }
                     .tvButtonStyle(TVPillButtonStyle())
-                    .remoteFocused($focusedAction, equals: "detail_channel")
+                    .tvFocused($focusedAction, equals: "detail_channel")
                     .pageItem("detail_channel")
                 }
 
@@ -1198,7 +1214,7 @@ private struct VideoDetailPage: View {
                         }
                         .tvButtonStyle(TVPillButtonStyle(isPrimary: rating == .like))
                         .disabled(isUpdatingRating)
-                        .remoteFocused($focusedAction, equals: "detail_like")
+                        .tvFocused($focusedAction, equals: "detail_like")
                         .pageItem("detail_like")
 
                         Button {
@@ -1211,11 +1227,11 @@ private struct VideoDetailPage: View {
                         }
                         .tvButtonStyle(TVPillButtonStyle(isPrimary: rating == .dislike))
                         .disabled(isUpdatingRating)
-                        .remoteFocused($focusedAction, equals: "detail_dislike")
+                        .tvFocused($focusedAction, equals: "detail_dislike")
                         .pageItem("detail_dislike")
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .focusSection()
+                    .tvFocusSection()
                 }
             }
         }
@@ -1242,18 +1258,23 @@ private struct VideoDetailPage: View {
                                     .lineLimit(1)
                             }
                         }
-                        .buttonStyle(.glass)
-                        .remoteFocused($focusedChapter, equals: chapter.id)
-                        .pageItem("detail_chapter_\(Int(chapter.startSeconds))")
+                        .modifier(ChapterButtonStyle())
+                        .tvFocused($focusedChapter, equals: chapter.id)
+                        .pageItem(Self.chapterID(chapter))
                     }
                 }
             }
         }
         .pageRowScroll()
-        .focusSection()
+        .tvFocusSection()
         // The row is entered at its first chapter, not at whichever one is under Play, and after
         // that at the chapter focus last left it from.
-        .defaultFocus($focusedChapter, lastChapter ?? effectiveChapters.first?.id, priority: .userInitiated)
+        .systemDefaultFocus($focusedChapter, lastChapter ?? effectiveChapters.first?.id, priority: .userInitiated)
+        .environment(\.pageEntry, (effectiveChapters.first { $0.id == lastChapter } ?? effectiveChapters.first).map(Self.chapterID))
+    }
+
+    private static func chapterID(_ chapter: VideoChapter) -> String {
+        "detail_chapter_\(Int(chapter.startSeconds))"
     }
 
     private func loadVideoContext() async {

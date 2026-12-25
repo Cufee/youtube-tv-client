@@ -77,8 +77,8 @@ struct MainTabView: View {
     /// Right from the rail returns to (see `PageFocusModel`).
     @FocusState private var pageFocus: String?
     @State private var focusModel = PageFocusModel()
-    /// The pushed page now showing, if any, and how to pop it.
-    @State private var pushedPage: (id: UUID, dismiss: DismissAction, isSettings: Bool)?
+    /// The pushed pages, the one now showing last.
+    @State private var pushedPages: [(id: UUID, isSettings: Bool)] = []
     /// A Back-opened rail closes before the next Back can leave the bare root.
     @State private var railOpenedByBack = false
     @State private var openRailCameFromBack = false
@@ -117,8 +117,10 @@ struct MainTabView: View {
     @State private var railDrawnOpen = false
     /// The open rail is as wide as its longest name needs, so it grows with the text size.
     @ScaledMetric(relativeTo: .body) private var railPanelWidth = Theme.railPanelWidth
+    #if os(tvOS)
     @Namespace private var mainNamespace
     @Environment(\.resetFocus) private var resetFocus
+    #endif
 
     private var isRailExpanded: Bool {
         focusedRailTab != nil
@@ -126,11 +128,11 @@ struct MainTabView: View {
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            NavigationStack {
+            PageStack {
                 tabRoot(selectedTab)
                     // Back at a page's root returns to the rail (pushed screens still pop first),
                     // so a destination never strands the remote inside its content.
-                    .onExitCommand(perform: focusModel.backLeavesFrom != nil ? nil : {
+                    .tvExitCommand(focusModel.backLeavesFrom != nil ? nil : {
                         railOpenedByBack = true
                         focusedRailTab = selectedTab
                     })
@@ -147,16 +149,18 @@ struct MainTabView: View {
             .environment(\.channelResolver, { [appState] in await appState.channel(for: $0) })
             .environment(\.videoCardState, appState)
             .environment(\.pushedPageRegistrar, PushedPageRegistrar(
-                show: { id, dismiss, isSettings in pushedPage = (id, dismiss, isSettings) },
-                hide: { id in if pushedPage?.id == id { pushedPage = nil } }
+                show: { id, isSettings in pushedPages.append((id, isSettings)) },
+                hide: { id in pushedPages.removeAll { $0.id == id } }
             ))
             // The page is one focus target from the rail; without it Right never left the rail
             // for any page switched to after launch.
-            .focusSection()
+            .tvFocusSection()
             // Entering it from the rail lands on the control focus left it from, when the page
             // still has that control; otherwise on whatever the system picks.
-            .defaultFocus($pageFocus, focusModel.returnFocus, priority: .userInitiated)
+            .systemDefaultFocus($pageFocus, focusModel.returnFocus, priority: .userInitiated)
+            #if os(tvOS)
             .prefersDefaultFocus(true, in: mainNamespace)
+            #endif
 
             // The system sidebar dims the page behind its panel by about 40%.
             Color.black
@@ -168,10 +172,10 @@ struct MainTabView: View {
             rail
         }
         .background(Theme.canvas.ignoresSafeArea())
-        .alert(item: $appState.videoActionError) { error in
-            Alert(title: Text(error.rawValue), dismissButton: .default(Text("OK")))
-        }
+        .modifier(VideoActionAlert(appState: appState))
+        #if os(tvOS)
         .focusScope(mainNamespace)
+        #endif
         .animation(.easeOut(duration: 0.18), value: railDrawnOpen)
         .onChange(of: pageFocus) { old, new in
             if let old { focusModel.didBlur(old) }
@@ -184,9 +188,9 @@ struct MainTabView: View {
             if expanded {
                 railOpenings += 1
                 focusModel.railOpened()
-                railReturnsToPage = focusModel.returnFocus != nil || (pushedPage == nil && pageFallback != nil)
+                railReturnsToPage = focusModel.returnFocus != nil || (pushedPages.isEmpty && pageFallback != nil)
                 // Bound now, so Back can focus it at once.
-                if focusModel.returnFocus == nil, pushedPage == nil, let pageFallback { focusModel.request(pageFallback) }
+                if focusModel.returnFocus == nil, pushedPages.isEmpty, let pageFallback { focusModel.request(pageFallback) }
                 openRailCameFromBack = railOpenedByBack
                 railOpenedByBack = false
             } else {
@@ -196,11 +200,11 @@ struct MainTabView: View {
         .onChange(of: selectedTab) { _, _ in
             pageFallback = nil
             focusModel.reset()
-            pushedPage = nil
+            pushedPages = []
         }
         .onChange(of: appState.accountGeneration) { _, _ in
             // Discard the last viewer's cards and playlists, but keep the sign-in page open.
-            guard pushedPage?.isSettings != true else { return }
+            guard pushedPages.last?.isSettings != true else { return }
             resetTabNavigation()
             #if os(tvOS)
             if !isRailExpanded { yieldRailToPage() }
@@ -210,7 +214,7 @@ struct MainTabView: View {
             // A link from outside plays over Home's root, so Back from its player lands there.
             if selectedTab != .home {
                 selectedTab = .home
-            } else if pushedPage != nil {
+            } else if !pushedPages.isEmpty {
                 resetTabNavigation()
             }
         }
@@ -245,7 +249,6 @@ struct MainTabView: View {
         .modifier(PlayerCover(appState: appState))
     }
 
-    #if os(tvOS)
     /// Keeps focus off the rail so that it starts in the page: with the rail out of reach, the
     /// system gives focus to the page's first control. The rail takes focus again the moment a
     /// page control has it. Nothing here waits on a clock, and no press is lost: until the page
@@ -253,21 +256,24 @@ struct MainTabView: View {
     private func yieldRailToPage() {
         railYieldsFocus = true
         focusModel.onNextFocus = { endRailYield() }
+        #if os(tvOS)
         NextRemotePress.onNext { press in
             guard press == .left || press == .back else { return false }
             endRailYield(focusingRail: true)
             return true
         }
+        #endif
     }
 
     /// The rail can take focus again, and takes it now when asked to and nothing in the page has it.
     private func endRailYield(focusingRail: Bool = false) {
         focusModel.onNextFocus = nil
+        #if os(tvOS)
         NextRemotePress.onNext(nil)
+        #endif
         railYieldsFocus = false
         if focusingRail, focusModel.focused == nil, focusedRailTab == nil { focusedRailTab = selectedTab }
     }
-    #endif
 
     private var rail: some View {
         // The rail's focus section is a strip down the leading safe area, full height, so Left from
@@ -292,15 +298,14 @@ struct MainTabView: View {
                 .padding(.top, Theme.railInset)
             }
             .padding(.leading, Theme.railInset)
-            .focusSection()
-            .spatialFocusEnteredFromRight()
-            // Left or Back from a page lands on its own rail item, not whichever item is nearest.
-            .defaultFocus($focusedRailTab, selectedTab, priority: .userInitiated)
             #if os(tvOS)
-            .onExitCommand { closeRail() }
+            .tvFocusSection()
             #else
-            .onExitCommand(perform: pushedPage == nil && !railReturnsToPage ? nil : { closeRail() })
+            .tvFocusSection(entry: .left)
             #endif
+            // Left or Back from a page lands on its own rail item, not whichever item is nearest.
+            .systemDefaultFocus($focusedRailTab, selectedTab, priority: .userInitiated)
+            .tvExitCommand { closeRail() }
             .disabled(railYieldsFocus)
             .ignoresSafeArea()
     }
@@ -310,18 +315,15 @@ struct MainTabView: View {
     /// and has not had focus yet), the page takes focus where it does when it opens. Nothing is
     /// popped: Back on the rail closes the rail.
     private func closeRail() {
-        let pushed = pushedPage
         let opening = railOpenings
-        let target = focusModel.returnFocus ?? (pushed == nil ? pageFallback : nil)
-        #if os(tvOS)
+        let target = focusModel.returnFocus ?? (pushedPages.isEmpty ? pageFallback : nil)
         // `railReturnsToPage` is false for a section selected on the rail: Search then opens on
         // its keyboard, not on the fallback under it that a rail opened from Search returns to.
         guard railReturnsToPage, target != nil else {
             closeRailOntoPage()
             return
         }
-        #endif
-        if openRailCameFromBack, pushed == nil { focusModel.backWillLeave(from: target) }
+        if openRailCameFromBack, pushedPages.isEmpty { focusModel.backWillLeave(from: target) }
         // A fallback that came after the rail opened is not bound yet.
         if focusModel.returnFocus == nil, let target { focusModel.request(target) }
         if let returnFocus = focusModel.returnFocus {
@@ -341,20 +343,11 @@ struct MainTabView: View {
             try? await Task.sleep(for: .milliseconds(300))
             guard focusedRailTab != nil, railOpenings == opening else { return }
             returningToFallback = false
-            #if os(tvOS)
             // The control is gone, as a loading placeholder is once its list has arrived under
             // the open rail. It is forgotten, and the page takes focus where it does when it opens.
             focusModel.forgetReturn()
             pageFocus = nil
             closeRailOntoPage()
-            #else
-            if let pushed, pushedPage?.id == pushed.id {
-                pushed.dismiss()
-            } else if pushed == nil {
-                railReturnsToPage = false
-                focusModel.backWillLeave(from: nil)
-            }
-            #endif
         }
     }
 
@@ -366,13 +359,10 @@ struct MainTabView: View {
         openRailCameFromBack = false
         railOpenings += 1
         if tab == selectedTab { reloadSelectedTab() } else { selectedTab = tab }
-        #if os(tvOS)
         // Once the section's root is in place.
         Task { @MainActor in closeRailOntoPage() }
-        #endif
     }
 
-    #if os(tvOS)
     /// Back on the rail over a page with no control to return to, as after a section was selected
     /// on the rail: the rail gives up focus, and the page takes it where it does when it opens,
     /// on its first control or its loading placeholder. A page that turns out to have nothing to
@@ -380,22 +370,27 @@ struct MainTabView: View {
     private func closeRailOntoPage() {
         let opening = railOpenings
         yieldRailToPage()
+        #if os(tvOS)
         // Focus does not leave a control for being disabled; the system is asked to place it anew.
         resetFocus(in: mainNamespace)
+        #endif
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(300))
             // Still yielding: no control the page names took focus.
             guard railYieldsFocus, railOpenings == opening else { return }
             // One it does not name did, such as the search keyboard: the rail is back in reach
             // of Left from there, and takes no focus of its own accord.
+            #if os(tvOS)
             endRailYield(focusingRail: !SystemFocus.isOnSomething)
+            #else
+            endRailYield()
+            #endif
         }
     }
-    #endif
 
     private func resetTabNavigation() {
         focusModel.reset()
-        pushedPage = nil
+        pushedPages = []
         reloadCount += 1
     }
 
@@ -453,7 +448,7 @@ struct MainTabView: View {
                     Color.clear
                         .frame(width: RailRowStyle.tileWidth, height: Theme.railRowHeight)
                 }
-                .buttonStyle(RailRowStyle(
+                .tvButtonStyle(RailRowStyle(
                     icon: tab.systemImage,
                     title: tab.title(homeDestination: appState.homeDestination),
                     isSelected: selectedTab == tab,
@@ -461,13 +456,15 @@ struct MainTabView: View {
                     panelWidth: railPanelWidth,
                     isFocused: focusedRailTab == tab
                 ))
-                .remoteFocused($focusedRailTab, equals: tab)
+                .tvFocused($focusedRailTab, equals: tab)
                 // Right on a section that is not the one showing opens it, as Select does. It used
                 // to go back to the page that was showing, as if nothing had been chosen.
-                .onMoveCommand { direction in
-                    guard direction == .right, tab != selectedTab else { return }
+                .tvMoveCommand { direction in
+                    guard direction == .right, tab != selectedTab else { return false }
                     openFromRail(tab)
+                    return true
                 }
+                .tvSectionEntry(tab == selectedTab)
                 .accessibilityLabel(tab.title(homeDestination: appState.homeDestination))
                 .accessibilityAddTraits(selectedTab == tab ? .isSelected : [])
                 .accessibilityIdentifier("rail_\(tab.rawValue)")
@@ -478,7 +475,7 @@ struct MainTabView: View {
         .background {
             // System Liquid Glass; it turns opaque with Reduce Transparency.
             Color.clear
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 40, style: .continuous))
+                .tvGlass(in: RoundedRectangle(cornerRadius: 40, style: .continuous))
                 .opacity(railDrawnOpen ? 1 : 0)
         }
     }
@@ -510,13 +507,13 @@ private struct RailPill: View {
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: "chevron.left")
-                .font(.caption2.weight(.bold))
+                .font(.tv(.caption2).weight(.bold))
                 .foregroundStyle(Theme.textSecondary)
             Image(systemName: icon)
                 .symbolVariant(.fill)
-                .font(.caption.weight(.semibold))
+                .font(.tv(.caption1).weight(.semibold))
             Text(title)
-                .font(.caption.weight(.semibold))
+                .font(.tv(.caption1).weight(.semibold))
                 .lineLimit(1)
         }
         .foregroundStyle(.white)
@@ -524,7 +521,7 @@ private struct RailPill: View {
         .frame(height: Theme.railPillHeight)
         .frame(maxWidth: 420, alignment: .leading)
         .fixedSize()
-        .glassEffect(.regular, in: Capsule())
+        .tvGlass(in: Capsule())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
         .accessibilityAddTraits(.isStaticText)
@@ -552,10 +549,10 @@ private struct RailRowStyle: ButtonStyle {
                 HStack(spacing: 18) {
                     Image(systemName: icon)
                         .symbolVariant(isSelected ? .fill : .none)
-                        .font(.body.weight(.medium))
+                        .font(.tv(.body).weight(.medium))
                         .frame(width: 44)
                     Text(title)
-                        .font(.body.weight(.medium))
+                        .font(.tv(.body).weight(.medium))
                         .lineLimit(1)
                 }
                 .foregroundStyle(foreground)
@@ -578,6 +575,18 @@ private struct RailRowStyle: ButtonStyle {
     }
 }
 
+private struct VideoActionAlert: ViewModifier {
+    @Bindable var appState: AppState
+
+    func body(content: Content) -> some View {
+        let isPresented = Binding(
+            get: { appState.videoActionError != nil },
+            set: { if !$0 { appState.videoActionError = nil } }
+        )
+        content.tvAlert(appState.videoActionError?.rawValue ?? "", isPresented: isPresented)
+    }
+}
+
 /// The player over the shell. It reads the playing video on its own, so starting or ending
 /// playback does not update the shell and, with it, the page under the player.
 private struct PlayerCover: ViewModifier {
@@ -594,11 +603,18 @@ private struct PlayerCover: ViewModifier {
             get: { appState.presentedVideo.map(Presentation.init) },
             set: { if $0 == nil, appState.activeVideo != nil { appState.exitPlayback() } }
         )
-        content.platformFullScreenCover(item: presentation) { item in
+        #if os(tvOS)
+        content.fullScreenCover(item: presentation) { item in
             PlayerView(appState: appState, video: item.video)
         }
         .transaction(value: presentation.wrappedValue != nil) { transaction in
             if presentation.wrappedValue != nil { transaction.disablesAnimations = true }
         }
+        #else
+        let isPresented = Binding(get: { presentation.wrappedValue != nil }, set: { if !$0 { presentation.wrappedValue = nil } })
+        content.tvCover(isPresented: isPresented) {
+            if let video = appState.presentedVideo { PlayerView(appState: appState, video: video) }
+        }
+        #endif
     }
 }

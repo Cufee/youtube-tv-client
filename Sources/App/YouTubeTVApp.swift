@@ -1,5 +1,6 @@
 import SwiftUI
 
+#if os(tvOS)
 @main
 struct YouTubeTVApp: App {
     @State private var appState: AppState
@@ -8,11 +9,7 @@ struct YouTubeTVApp: App {
     init() {
         FrameTrace.startIfRequested()
         ProfileTrace.startIfRequested()
-        let appState = AppState()
-        _appState = State(initialValue: appState)
-        #if os(macOS)
-        MacTVWindow.install(appState: appState)
-        #endif
+        _appState = State(initialValue: AppState())
     }
 
     var body: some Scene {
@@ -25,17 +22,18 @@ struct YouTubeTVApp: App {
                 }
                 // `youtubetv://` links, also the one a launch carries.
                 .onOpenURL { appState.open($0) }
-                .onChange(of: scenePhase) { _, phase in
-                    if phase == .active { appState.appBecameActive() }
-                    if phase == .background {
-                        appState.discardPlaybackPreparation()
-                        appState.debugLog.flushBeforeSuspension()
-                    }
-                }
-                #if os(macOS)
-                // The one window takes every link; without this each would open another window.
-                .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
-                #endif
+                .onChange(of: scenePhase) { _, phase in appState.scenePhaseChanged(to: phase) }
+        }
+    }
+}
+#endif
+
+extension AppState {
+    func scenePhaseChanged(to phase: ScenePhase) {
+        if phase == .active { appBecameActive() }
+        if phase == .background {
+            discardPlaybackPreparation()
+            debugLog.flushBeforeSuspension()
         }
     }
 }

@@ -58,13 +58,13 @@ enum Theme {
 
     // Text styles, so tvOS's Large Text setting scales them. On tvOS: title2 57, title3 48,
     // headline 38, callout 31, body 29, caption 25, caption2 23 (the smallest size used anywhere).
-    static let pageTitle = Font.title3.weight(.bold)
+    static let pageTitle = Font.tv(.title3).weight(.bold)
     static let shelfTitle = TVStyle.shelfTitle
     static let cardTitle = TVStyle.cardTitle
     static let cardSubtitle = TVStyle.cardSubtitle
-    static let message = Font.body.weight(.regular)
-    static let fact = Font.callout.weight(.medium)
-    static let badge = Font.caption2.weight(.semibold).monospacedDigit()
+    static let message = Font.tv(.body).weight(.regular)
+    static let fact = Font.tv(.callout).weight(.medium)
+    static let badge = Font.tv(.caption2).weight(.semibold).monospacedDigit()
 }
 
 enum ArtworkSize {
@@ -308,7 +308,7 @@ struct PageScroll<Backdrop: View, Content: View>: View {
         clearsPill ? -PageTopFade.lift : 24
     }
 
-    /// Where a row scrolled to the top rests, from the top of the screen (see `FocusedRowAtTop`,
+    /// Where a row scrolled to the top rests, from the top of the screen (see `RowRestingPlace`,
     /// and `ScrollViewProxy.scrollTo` with a top anchor). Above it the page fades out, so the row
     /// before, most of all the last line of its caption, does not show there.
     private var rowTop: CGFloat {
@@ -458,7 +458,7 @@ extension PageScroll where Backdrop == EmptyView {
 // MARK: - A page scrolls only to show the focused row
 
 /// Where a page's rows are: the frames of its grids and headed sections, in the page's own
-/// coordinates (see `pageRows()`). Nothing observes it: `FocusedRowAtTop` reads it when focus moves.
+/// coordinates (see `pageRows()`). Nothing observes it: `RowRestingPlace` reads it when focus moves.
 @MainActor
 final class PageRowModel {
     nonisolated static let space = "page"
@@ -518,44 +518,50 @@ private struct PageRowsModifier: ViewModifier {
 extension View {
     /// Marks a part of a page that is laid out in rows: a grid, or a headed section. When focus
     /// moves to a control in it that is not whole on screen, the page scrolls that control's row
-    /// to where the page's content starts (see `FocusedRowAtTop`).
+    /// to where the page's content starts (see `RowRestingPlace`).
     func pageRows() -> some View {
         modifier(PageRowsModifier())
     }
 
     @ViewBuilder
     fileprivate func focusedRowRestsAtTop(_ rows: PageRowModel?, pageTop: CGFloat, rowTop: CGFloat, pageBottom: CGFloat) -> some View {
-        #if os(tvOS)
         if let rows {
+            let rest = RowRestingPlace(rows: rows, pageTop: pageTop, rowTop: rowTop, pageBottom: pageBottom)
             // Only a strip under where rows rest counts as safe for content. The system then asks
             // where to scroll on every focus move, not only when the focused row is near an edge,
             // and the page's last row has the room to rest at the top like every other.
-            safeAreaPadding(.bottom, max(0, pageBottom - rowTop - FocusedRowAtTop.safeStrip))
-                .scrollTargetBehavior(FocusedRowAtTop(rows: rows, pageTop: pageTop, rowTop: rowTop, pageBottom: pageBottom))
+            safeAreaPadding(.bottom, max(0, pageBottom - rowTop - RowRestingPlace.safeStrip))
+                #if os(tvOS)
+                .scrollTargetBehavior(FocusedRowAtTop(rest: rest))
+                #else
+                .tvFocusScroll { control, visible in
+                    // Unscrolled, the content starts where rows rest, under the page's bar.
+                    rest.scrollTarget(
+                        for: control.offsetBy(dx: 0, dy: rowTop - pageTop),
+                        onScreen: control.offsetBy(dx: 0, dy: -visible.minY),
+                        scrolled: visible.minY + rowTop
+                    ) - rowTop
+                }
+                #endif
         } else {
             self
         }
-        #else
-        self
-        #endif
     }
 }
 
-#if os(tvOS)
 /// Scrolls a page only when the control that takes focus is not whole on screen under the page's
 /// bar, and then puts its row at the top of the page. A page that fits never scrolls, opening a
 /// page does not scroll it, and focus coming back to a control leaves the page where it is.
 ///
-/// Left alone, the system scrolls just far enough to show the focused row and a strip of the next
-/// one. That cuts off the row above under the page's bar, and where the page stops depends on
-/// which way focus came from. At the top, the rows on screen are whole, and under a bar that is
-/// where the first row is when the page opens.
+/// Scrolled just far enough to show the focused row and a strip of the next one, a page would cut
+/// off the row above under its bar, and where it stopped would depend on which way focus came from.
+/// At the top, the rows on screen are whole, and under a bar that is where the first row is when
+/// the page opens.
 ///
-/// The system asks for the scroll target each time focus moves inside the page (see
-/// `focusedRowRestsAtTop`). A section's heading comes with its first row. For a control outside
-/// the marked parts of the page (see `pageRows()`), like the buttons in a page's header, the page
-/// goes back to where it starts, or to the last row above the control that still shows it whole.
-private struct FocusedRowAtTop: ScrollTargetBehavior {
+/// A section's heading comes with its first row. For a control outside the marked parts of the page
+/// (see `pageRows()`), like the buttons in a page's header, the page goes back to where it starts,
+/// or to the last row above the control that still shows it whole.
+private struct RowRestingPlace {
     let rows: PageRowModel
     /// Where the page's content starts when the page is at rest, from the top of the screen.
     let pageTop: CGFloat
@@ -569,31 +575,10 @@ private struct FocusedRowAtTop: ScrollTargetBehavior {
     static let safeStrip: CGFloat = 120
     private static let slack: CGFloat = 4
 
-    func updateTarget(_ target: inout ScrollTarget, context: TargetContext) {
-        guard context.axes == .vertical else { return }
-        // `ScrollViewProxy.scrollTo` names its own target, with an anchor.
-        guard target.anchor == nil else {
-            if target.anchor == .top { target.rect.origin.y -= MainActor.assumeIsolated { rows.scrollToOffset } }
-            return
-        }
-        let scrolled = context.originalTarget.rect.origin.y
-        let width = context.contentSize.width
-        let top = MainActor.assumeIsolated { scrollTarget(scrolled: scrolled, contentWidth: width) }
-        if let top { target.rect.origin.y = top }
-    }
-
-    /// How far to scroll from rest: the scroll target's origin.
+    /// How far from rest the page scrolls for a control at `focus` in the page's coordinates, as the
+    /// marked parts are.
     @MainActor
-    private func scrollTarget(scrolled: CGFloat, contentWidth: CGFloat) -> CGFloat? {
-        guard let onScreen = Self.focusedFrame() else { return nil }
-        // In the page's coordinates, as the marked parts are.
-        let focus = onScreen.offsetBy(dx: -Theme.safeAreaSide, dy: scrolled - pageTop)
-        // Focus is somewhere else while this page is covered: on the player as it closes, say.
-        // A card cut off by the screen's left or right edge is the page's own: focus reaches it
-        // as its shelf scrolls sideways, and the page stays where it is, as for any control that
-        // shows whole from top to bottom. Left to the system, the page would scroll the card up
-        // into the strip `focusedRowRestsAtTop` leaves it.
-        guard focus.width < contentWidth else { return nil }
+    func scrollTarget(for focus: CGRect, onScreen: CGRect, scrolled: CGFloat) -> CGFloat {
         rows.scrollToOffset = 0
         let target = isWhole(onScreen) ? scrolled : restingTarget(for: focus)
         rows.focusedRowOffset = pageTop + focus.minY - target - rowTop
@@ -623,6 +608,41 @@ private struct FocusedRowAtTop: ScrollTargetBehavior {
         let rests = [0] + frames.map { scroll(to: withHeading($0.minY)) }
         let shows = rests.filter { $0 <= scroll(to: focus.minY) && pageTop + focus.maxY - $0 <= pageBottom }
         return shows.max() ?? scroll(to: focus.minY)
+    }
+}
+
+#if os(tvOS)
+/// The system asks for the scroll target each time focus moves inside the page (see
+/// `focusedRowRestsAtTop`).
+private struct FocusedRowAtTop: ScrollTargetBehavior {
+    let rest: RowRestingPlace
+
+    func updateTarget(_ target: inout ScrollTarget, context: TargetContext) {
+        guard context.axes == .vertical else { return }
+        // `ScrollViewProxy.scrollTo` names its own target, with an anchor.
+        guard target.anchor == nil else {
+            if target.anchor == .top { target.rect.origin.y -= MainActor.assumeIsolated { rest.rows.scrollToOffset } }
+            return
+        }
+        let scrolled = context.originalTarget.rect.origin.y
+        let width = context.contentSize.width
+        let top = MainActor.assumeIsolated { scrollTarget(scrolled: scrolled, contentWidth: width) }
+        if let top { target.rect.origin.y = top }
+    }
+
+    /// How far to scroll from rest: the scroll target's origin.
+    @MainActor
+    private func scrollTarget(scrolled: CGFloat, contentWidth: CGFloat) -> CGFloat? {
+        guard let onScreen = Self.focusedFrame() else { return nil }
+        // In the page's coordinates, as the marked parts are.
+        let focus = onScreen.offsetBy(dx: -Theme.safeAreaSide, dy: scrolled - rest.pageTop)
+        // Focus is somewhere else while this page is covered: on the player as it closes, say.
+        // A card cut off by the screen's left or right edge is the page's own: focus reaches it
+        // as its shelf scrolls sideways, and the page stays where it is, as for any control that
+        // shows whole from top to bottom. Left to the system, the page would scroll the card up
+        // into the strip `focusedRowRestsAtTop` leaves it.
+        guard focus.width < contentWidth else { return nil }
+        return rest.scrollTarget(for: focus, onScreen: onScreen, scrolled: scrolled)
     }
 
     /// The focused control's frame on screen. The system has already moved focus when it asks for
@@ -657,7 +677,7 @@ extension EnvironmentValues {
 /// Which page control has focus and which one focus returns to from the rail.
 ///
 /// Page controls do not all share the shell's focus state. When every control on a page was bound
-/// to one shared state with `.remoteFocused(_:equals:)`, SwiftUI updated all of them each time focus
+/// to one shared state with `.tvFocused(_:equals:)`, SwiftUI updated all of them each time focus
 /// moved, and in a long feed a press took two to three frames. Only the controls focus can be sent
 /// to share it: those under `pageEntryFocus` or `sharesPageFocus()`, the one focus returns to from
 /// the rail, and one a page asked to focus. Each of the others has its own focus state and reports here, which updates
@@ -826,10 +846,10 @@ extension EnvironmentValues {
     }
 }
 
-/// How a page pushed onto a tab's stack tells the shell it is showing, and how to pop it. The rail
-/// is outside the stack, so without this Back on the rail leaves the app even from a pushed page.
+/// How a page pushed onto a tab's stack tells the shell it is showing. The rail is outside the
+/// stack, so without this Back on the rail leaves the app even from a pushed page.
 struct PushedPageRegistrar {
-    let show: (UUID, DismissAction, Bool) -> Void
+    let show: (UUID, Bool) -> Void
     let hide: (UUID) -> Void
 }
 
@@ -844,6 +864,8 @@ private struct ChannelResolverKey: EnvironmentKey {
 
 extension EnvironmentValues {
     @Entry var videoCardState: AppState? = nil
+    /// On the Mac: the page item focus enters at.
+    @Entry var pageEntry: String? = nil
     @Entry var preparesFocusedCards = true
 
     var channelResolver: (@MainActor (YouTubeVideo) async -> YouTubeChannel?)? {
@@ -858,15 +880,14 @@ extension EnvironmentValues {
 }
 
 private struct PushedPageReporter: ViewModifier {
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.pushedPageRegistrar) private var registrar
     @State private var id = UUID()
     let isSettings: Bool
 
     func body(content: Content) -> some View {
         content
-            // A page covered by another disappears, and appears again when that one is popped.
-            .onAppear { registrar?.show(id, dismiss, isSettings) }
+            // On tvOS a page covered by another disappears, and appears again when that one is popped.
+            .onAppear { registrar?.show(id, isSettings) }
             .onDisappear { registrar?.hide(id) }
     }
 }
@@ -903,8 +924,8 @@ private struct PlaceholderFocus: ViewModifier {
             .shadow(color: .white.opacity(isFocused ? 0.16 : 0), radius: 14)
             .animation(.easeOut(duration: 0.18), value: isFocused)
             .accessibilityElement(children: .ignore)
-            .focusable()
-            .focused($isFocused)
+            .tvFocusable()
+            .tvFocused($isFocused)
             .onChange(of: isFocused) { _, now in reports?.wrappedValue = now }
             .pageItem(id)
     }
@@ -945,6 +966,7 @@ private struct PageItemModifier: ViewModifier {
     @Environment(\.pageFocusModel) private var model
     @Environment(\.sharesPageFocus) private var sharesAll
     @Environment(\.pageListFocus) private var listFocus
+    @Environment(\.pageEntry) private var entry
     /// The focus state of a control that does not share the shell's.
     @FocusState private var ownFocus: String?
 
@@ -952,13 +974,14 @@ private struct PageItemModifier: ViewModifier {
         if let pageFocus, let model {
             content
                 .modifier(ListFocusModifier(focus: listFocus, id: id))
-                .remoteFocused(sharesAll || model.shares(id) ? pageFocus : $ownFocus, equals: id)
+                .tvFocused(sharesAll || model.shares(id) ? pageFocus : $ownFocus, equals: id)
                 .onChange(of: ownFocus) { old, new in
                     if old == id { model.didBlur(id) }
                     if new == id { model.didFocus(id) }
                 }
                 // A control removed with focus, such as a loading placeholder, reports no change.
                 .onDisappear { if ownFocus == id { model.didBlur(id) } }
+                .tvSectionEntry(entry == id)
                 .accessibilityIdentifier(identifier)
         } else {
             content.accessibilityIdentifier(identifier)
@@ -973,7 +996,7 @@ private struct ListFocusModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         if let focus {
-            content.remoteFocused(focus, equals: id)
+            content.tvFocused(focus, equals: id)
         } else {
             content
         }
@@ -992,7 +1015,8 @@ private struct PageEntryFocusModifier: ViewModifier {
             // left from, wherever in the page that is.
             content
                 .environment(\.sharesPageFocus, true)
-                .defaultFocus(pageFocus, returnFocus ?? id, priority: .userInitiated)
+                .environment(\.pageEntry, returnFocus ?? id)
+                .systemDefaultFocus(pageFocus, returnFocus ?? id, priority: .userInitiated)
         } else {
             content
         }
@@ -1093,6 +1117,41 @@ extension View {
     }
 }
 
+/// tvOS's glass button. macOS's own one is a small control with a pointer's focus ring.
+struct ChapterButtonStyle: ViewModifier {
+    func body(content: Content) -> some View {
+        #if os(tvOS)
+        content.buttonStyle(.glass)
+        #else
+        content.tvButtonStyle(Glass())
+        #endif
+    }
+
+    #if os(macOS)
+    private struct Glass: ButtonStyle {
+        func makeBody(configuration: Configuration) -> some View { StyledBody(label: configuration.label) }
+
+        private struct StyledBody<Label: View>: View {
+            let label: Label
+            @TVControlFocus private var isFocused
+
+            var body: some View {
+                let shape = RoundedRectangle(cornerRadius: 33, style: .continuous)
+                label
+                    .foregroundStyle(isFocused ? .black : .white)
+                    .padding(.horizontal, 30)
+                    .frame(height: 89)
+                    .background(shape.fill(.white.opacity(isFocused ? 0.75 : 0)))
+                    .tvGlass(in: shape)
+                    .scaleEffect(isFocused ? 1.08 : 1)
+                    .shadow(color: .black.opacity(isFocused ? 0.35 : 0), radius: 14, y: 8)
+                    .animation(TVStyle.focusSpring, value: isFocused)
+            }
+        }
+    }
+    #endif
+}
+
 /// A one-line note inside a section. Its action, when it has one, comes first, at the leading edge
 /// in line with the rows above and below, so Up and Down reach it.
 struct SectionMessage: View {
@@ -1113,7 +1172,7 @@ struct SectionMessage: View {
                 .foregroundStyle(Theme.textSecondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .focusSection()
+        .tvFocusSection()
     }
 }
 
@@ -1155,7 +1214,7 @@ struct ChannelShelf: View {
                             // The line keeps its height when there is nothing to say, and is
                             // then no part of what VoiceOver reads.
                             Text(channel.subscriberLabel.isEmpty ? " " : channel.subscriberLabel)
-                                .font(.caption2)
+                                .font(.tv(.caption2))
                                 .foregroundStyle(Theme.textSecondary)
                                 .accessibilityHidden(channel.subscriberLabel.isEmpty)
                         }
@@ -1187,7 +1246,7 @@ struct ChannelShelfSkeleton: View {
                     // The two lines of a channel's name and subscribers, for their height.
                     VStack(spacing: 2) {
                         Text(" ").font(Theme.cardSubtitle.weight(.medium))
-                        Text(" ").font(.caption2)
+                        Text(" ").font(.tv(.caption2))
                     }
                     .lineLimit(1)
                 }
@@ -1319,12 +1378,12 @@ struct PageUnavailableView: View {
             if let onRetry {
                 Button("Try Again", action: onRetry)
                     .tvButtonStyle(TVPillButtonStyle(isPrimary: true))
-                    .remoteFocused($retryFocused)
+                    .tvFocused($retryFocused)
                     .pageItem(retryIdentifier)
             }
         }
         .frame(maxWidth: .infinity)
-        .focusSection()
+        .tvFocusSection()
         .onAppear {
             if focusesRetry { retryFocused = true }
         }
@@ -1366,6 +1425,47 @@ struct VideoCardButton: View {
         }
     }
 
+    private var menuActions: [TVMenuAction] {
+        var actions = [TVMenuAction(title: "Play", systemImage: "play.fill") { onPlayImmediate(video) }]
+        if let onOpenDetails {
+            actions.append(TVMenuAction(title: "Details", systemImage: "info.circle") {
+                afterMenu { onOpenDetails(video) }
+            })
+        }
+        if let onOpenChannel, video.channel != nil || (resolveChannel != nil && !video.channelTitle.isEmpty) {
+            actions.append(TVMenuAction(title: "Open Channel", systemImage: "person.crop.circle") {
+                if let channel = video.channel {
+                    afterMenu { onOpenChannel(channel) }
+                } else {
+                    // The lookup starts while the menu closes and the page opens once it ends,
+                    // if focus is still on this card.
+                    let lookup = Task { await resolveChannel?(video) }
+                    afterMenu {
+                        let leaves = focusLeaves
+                        Task {
+                            if let channel = await lookup.value, focusLeaves == leaves { onOpenChannel(channel) }
+                        }
+                    }
+                }
+            })
+        }
+        if let state {
+            let offered = state.videoActions(for: video, recommended: isRecommendation)
+            if offered.canMarkWatched {
+                actions.append(TVMenuAction(
+                    title: "Mark watched", systemImage: "checkmark.circle",
+                    accessibilityHint: "Marks this video as watched on this device only."
+                ) { afterMenu { Task { await state.markWatched(offered) } } })
+            }
+            if offered.canMarkNotInterested {
+                actions.append(TVMenuAction(title: "Not interested", systemImage: "minus.circle") {
+                    afterMenu { Task { await state.markNotInterested(offered) } }
+                })
+            }
+        }
+        return actions
+    }
+
     var body: some View {
         Button {
             onSelect(video)
@@ -1374,65 +1474,15 @@ struct VideoCardButton: View {
                            showsChannel: showsChannel)
         }
         .tvButtonStyle(.borderless)
-        .remoteFocused($isFocused)
+        .tvFocused($isFocused)
         .task(id: isFocused && preparesFocusedCards ? video.id : nil) {
             guard isFocused, preparesFocusedCards else { return }
             await state?.prepareAfterDwell(video)
         }
-        .remotePlayPauseCommand {
+        .tvPlayPauseCommand {
             onPlayImmediate(video)
         }
-        .contextMenu {
-            Button {
-                onPlayImmediate(video)
-            } label: {
-                Label("Play", systemImage: "play.fill")
-            }
-            if let onOpenDetails {
-                Button {
-                    afterMenu { onOpenDetails(video) }
-                } label: {
-                    Label("Details", systemImage: "info.circle")
-                }
-            }
-            if let onOpenChannel, video.channel != nil || (resolveChannel != nil && !video.channelTitle.isEmpty) {
-                Button {
-                    if let channel = video.channel {
-                        afterMenu { onOpenChannel(channel) }
-                    } else {
-                        // The lookup starts while the menu closes and the page opens once it ends,
-                        // if focus is still on this card.
-                        let lookup = Task { await resolveChannel?(video) }
-                        afterMenu {
-                            let leaves = focusLeaves
-                            Task {
-                                if let channel = await lookup.value, focusLeaves == leaves { onOpenChannel(channel) }
-                            }
-                        }
-                    }
-                } label: {
-                    Label("Open Channel", systemImage: "person.crop.circle")
-                }
-            }
-            if let state {
-                let actions = state.videoActions(for: video, recommended: isRecommendation)
-                if actions.canMarkWatched {
-                    Button {
-                        afterMenu { Task { await state.markWatched(actions) } }
-                    } label: {
-                        Label("Mark watched", systemImage: "checkmark.circle")
-                    }
-                    .accessibilityHint("Marks this video as watched on this device only.")
-                }
-                if actions.canMarkNotInterested {
-                    Button {
-                        afterMenu { Task { await state.markNotInterested(actions) } }
-                    } label: {
-                        Label("Not interested", systemImage: "minus.circle")
-                    }
-                }
-            }
-        }
+        .tvContextMenu { menuActions }
         .onChange(of: isFocused) { _, focused in
             guard focused else {
                 focusLeaves += 1

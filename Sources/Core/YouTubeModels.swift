@@ -753,7 +753,7 @@ public enum ProgressOrigin: String, Codable, Hashable, Sendable {
 
     public var badgeLabel: String {
         switch self {
-        case .localDeviceOnly: return "This Apple TV"
+        case .localDeviceOnly: return "This \(PlaybackPlatform.deviceName)"
         case .verifiedRemoteAccount: return "Account Synced"
         }
     }

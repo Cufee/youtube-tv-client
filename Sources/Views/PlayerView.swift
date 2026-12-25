@@ -20,7 +20,6 @@ struct PlayerView: View {
                 .onAppear { session.app.playerControls = model }
                 .task(id: session.nextVideo?.id) { await session.countDown() }
         }
-        .withYouTubePlayerHost()
         #if os(tvOS)
         // The controls live in a separate hosting controller. Reveal the picture on the
         // first frame instead of fading the opaque loading artwork over it for 400 ms.
@@ -68,6 +67,9 @@ final class YouTubePlayerSession: PlayerSession, PlayerEngine {
     private var pauseOnStart = false
     private var backgrounded = false
     private var keepAwake = false
+    #if os(macOS)
+    @ObservationIgnored private var awakeActivity: (any NSObjectProtocol)?
+    #endif
     private(set) var autoNextPhase: PlayerAutoNextPhase = .idle
 
     init(app: AppState, video: YouTubeVideo) {
@@ -278,6 +280,16 @@ final class YouTubePlayerSession: PlayerSession, PlayerEngine {
         #if os(tvOS)
         UIApplication.shared.isIdleTimerDisabled = awake && !backgrounded
         ProfileTrace.event("idleTimer", ["disabled": UIApplication.shared.isIdleTimerDisabled])
+        #else
+        if awake && !backgrounded {
+            guard awakeActivity == nil else { return }
+            awakeActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiated, .idleDisplaySleepDisabled], reason: "Playing video"
+            )
+        } else if let activity = awakeActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            awakeActivity = nil
+        }
         #endif
     }
     func appActiveChanged(_ isActive: Bool) {

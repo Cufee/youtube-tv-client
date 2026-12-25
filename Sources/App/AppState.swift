@@ -472,7 +472,15 @@ public final class AppState {
             let account = args.firstIndex(of: "--auto-account").flatMap { args.indices.contains($0 + 1) ? args[$0 + 1] : nil }
             client = FixtureYouTubeTVClient(baseURL: fixture, signedInAs: account)
         } else {
+            #if os(macOS)
+            // An app without a developer team loses its Keychain items to a permission dialog on every update.
+            let sessionDirectory: URL? = .applicationSupportDirectory.appending(path: Bundle.main.bundleIdentifier ?? "YouTubeTV")
+                .appending(path: "Sessions", directoryHint: .isDirectory)
+            #else
+            let sessionDirectory: URL? = nil
+            #endif
             client = YouTubeTV.client(YouTubeTVConfiguration(
+                sessionDirectory: sessionDirectory,
                 playbackAccountPolicy: .accountFirst,
                 startupSelection: { playback in
                     YouTubeTVStreamResolver.startupSelection(playback, allowHDR: YouTubeTVStreamResolver.startupAllowsHDR)
@@ -494,7 +502,7 @@ public final class AppState {
         self.sponsorBlockClient = sponsorBlockClient ?? SponsorBlockClient(baseURL: fixture ?? SponsorBlockClient.defaultBaseURL)
         self.progressEngine = WatchProgressEngine()
         // The fixture server stands in for YouTube. A run against it never reads or replaces the
-        // pairing this device keeps in the Keychain.
+        // pairing this device keeps.
         self.loungeReceiver = loungeReceiver
             ?? LoungeReceiver(baseURL: fixture?.appendingPathComponent("api/lounge") ?? LoungeWire.baseURL,
                               credentialStore: ProcessInfo.isTestRun ? InMemoryLoungeStore() : KeychainLoungeStore())

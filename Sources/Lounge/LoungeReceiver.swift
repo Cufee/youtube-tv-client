@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import TVUIKit
 
 public enum LoungeConnectionState: Equatable, Sendable {
     case disconnected
@@ -107,6 +108,19 @@ private struct SystemLoungeKeychain: LoungeKeychain {
     }
 }
 
+#if os(macOS)
+private struct LoungeSecretFiles: LoungeKeychain {
+    func read(_ account: String) throws -> Data? { try TVSecretFile(account).load() }
+
+    func write(_ data: Data, to account: String, replacing: Bool) throws {
+        if !replacing, try read(account) != nil { throw LoungeError.storageUnavailable }
+        try TVSecretFile(account).save(data)
+    }
+
+    func delete(_ account: String) -> Bool { (try? TVSecretFile(account).delete()) != nil }
+}
+#endif
+
 public final class KeychainLoungeStore: LoungeCredentialStore, @unchecked Sendable {
     private let keychain: LoungeKeychain
     private let defaults: UserDefaults
@@ -118,8 +132,12 @@ public final class KeychainLoungeStore: LoungeCredentialStore, @unchecked Sendab
         service: String? = Bundle.main.bundleIdentifier.map { $0 + ".lounge" },
         defaultsSuiteName: String? = nil
     ) {
-        self.init(keychain: SystemLoungeKeychain(service: service),
-                  defaults: defaultsSuiteName.flatMap(UserDefaults.init(suiteName:)) ?? .app)
+        #if os(macOS)
+        let keychain = LoungeSecretFiles()
+        #else
+        let keychain = SystemLoungeKeychain(service: service)
+        #endif
+        self.init(keychain: keychain, defaults: defaultsSuiteName.flatMap(UserDefaults.init(suiteName:)) ?? .app)
     }
 
     init(keychain: LoungeKeychain, defaults: UserDefaults) {

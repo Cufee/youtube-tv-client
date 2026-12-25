@@ -1142,7 +1142,7 @@ struct ChapterButtonStyle: ViewModifier {
                     .padding(.horizontal, 30)
                     .frame(height: 89)
                     .background(shape.fill(.white.opacity(isFocused ? 0.75 : 0)))
-                    .tvGlass(in: shape)
+                    .tvGlass(in: shape, isShown: !isFocused)
                     .scaleEffect(isFocused ? 1.08 : 1)
                     .shadow(color: .black.opacity(isFocused ? 0.35 : 0), radius: 14, y: 8)
                     .animation(TVStyle.focusSpring, value: isFocused)

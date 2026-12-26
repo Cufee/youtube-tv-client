@@ -17,7 +17,7 @@ settings:
 packages:
   TVUIKit:
     url: https://github.com/Cufee/tv-kit.git
-    revision: 93333adef822136238a77a89643a833b89bd2818
+    revision: 60062708f5801671ce2881673d07061f01aa7d84
   YouTubeTVKit:
     url: https://github.com/Cufee/youtube-tv-apple.git
     exactVersion: "0.14.0"

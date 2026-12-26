@@ -57,6 +57,34 @@ struct PlaybackStallWatch {
     }
 }
 
+#if os(macOS)
+/// Notices a player whose clock stands still while it says it plays, as it can after the sound moves
+/// to another output. Seeking, pausing and playing don't start it again.
+struct StoppedClockWatch {
+    static let interval: Duration = .milliseconds(500)
+    private static let restartAfter: TimeInterval = 1.5
+
+    private var still: (position: Double, since: Date)?
+    private var lastRestart: Double?
+
+    /// True once for each place the clock stops at.
+    mutating func needsRestart(position: Double, saysPlaying: Bool, now: Date = Date()) -> Bool {
+        guard saysPlaying, position.isFinite else {
+            still = nil
+            return false
+        }
+        guard let still, abs(position - still.position) < 0.05 else {
+            self.still = (position, now)
+            return false
+        }
+        guard now.timeIntervalSince(still.since) >= Self.restartAfter,
+              lastRestart.map({ abs($0 - position) > 1 }) ?? true else { return false }
+        lastRestart = position
+        return true
+    }
+}
+#endif
+
 public enum PlaybackEndReason: Equatable, Sendable {
     case verifiedAudioVideoEnd
     case networkInterruption
@@ -433,6 +461,10 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     private var lastManualSeekAt: Date?
     private var stallWatch = PlaybackStallWatch()
     private var stallWatchTask: Task<Void, Never>?
+    #if os(macOS)
+    private var clockWatch = StoppedClockWatch()
+    private var clockWatchTask: Task<Void, Never>?
+    #endif
     private let headphones = HeadphonePlayback()
     private var mediaResetObserver: NSObjectProtocol?
     private var desiredRate: Float = 1.0
@@ -485,6 +517,14 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
                 self?.checkForStall()
             }
         }
+        #if os(macOS)
+        clockWatchTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: StoppedClockWatch.interval)
+                self?.restartStoppedClock()
+            }
+        }
+        #endif
     }
 
     isolated deinit {
@@ -492,6 +532,9 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         firstFrameDisplay.cancel()
         headphones.stop()
         stallWatchTask?.cancel()
+        #if os(macOS)
+        clockWatchTask?.cancel()
+        #endif
         if let mediaResetObserver { NotificationCenter.default.removeObserver(mediaResetObserver) }
     }
 
@@ -564,6 +607,16 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
             emitSnapshot()
         }
     }
+
+    #if os(macOS)
+    private func restartStoppedClock() {
+        let position = player.currentTime().seconds
+        guard clockWatch.needsRestart(position: position, saysPlaying: wantsToPlay && player.timeControlStatus == .playing),
+              let asset = player.currentItem?.asset as? AVURLAsset else { return }
+        Task { await DiagnosticsTrace.shared.addNote("AVPlayer clock restarted") }
+        replaceQualityItem(asset: asset, handle: fixedAsset)
+    }
+    #endif
 
     #if os(tvOS)
     /// The system restarted its audio and video services. The player in hand cannot play any

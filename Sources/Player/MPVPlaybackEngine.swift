@@ -80,6 +80,10 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     private var loadedEntryID: Int64 = 0
     private var startedEntryID: Int64?
     private var openDeadline: Task<Void, Never>?
+    #if os(macOS)
+    private var clockWatch = StoppedClockWatch()
+    private var clockWatchTask: Task<Void, Never>?
+    #endif
     private var nextPrimedFiles: ResolvedStream.PrimedFiles?
     private var limitInitialReadAhead = false
     private var loadedHeaders: [String: String] = [:]
@@ -146,10 +150,30 @@ public final class MPVPlaybackEngine: PlaybackEngine {
             self?.scheduleFirstFrame()
         }
         initializeMPV()
+        #if os(macOS)
+        clockWatchTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: StoppedClockWatch.interval)
+                self?.restartStoppedClock()
+            }
+        }
+        #endif
     }
+
+    #if os(macOS)
+    private func restartStoppedClock() {
+        let saysPlaying = snapshot.phase == .playing && !seekPending && !getFlag("core-idle")
+        guard clockWatch.needsRestart(position: getDouble("time-pos"), saysPlaying: saysPlaying) else { return }
+        Task { await DiagnosticsTrace.shared.addNote("mpv audio restarted") }
+        runCommand(["ao-reload"])
+    }
+    #endif
 
     isolated deinit {
         openDeadline?.cancel()
+        #if os(macOS)
+        clockWatchTask?.cancel()
+        #endif
         firstFrameDisplay.cancel()
         headphones.stop()
         if let mpv {
@@ -623,6 +647,9 @@ public final class MPVPlaybackEngine: PlaybackEngine {
                        "load-positioning", "load-commands", "load-context-menu"] {
             setOption(handle, script, "no")
         }
+        // mpv's Core Audio output can't open on current macOS, and leaves a listener on freed memory that
+        // crashes the app at the next change of output.
+        setOption(handle, "ao", "avfoundation")
         #endif
 
         let status = mpv_initialize(handle)

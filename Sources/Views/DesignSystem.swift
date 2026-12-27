@@ -1171,8 +1171,7 @@ struct SectionMessage: View {
                 .font(Theme.message)
                 .foregroundStyle(Theme.textSecondary)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .tvFocusSection()
+        .tvFocusRow()
     }
 }
 

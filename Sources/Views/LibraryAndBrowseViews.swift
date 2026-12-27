@@ -431,8 +431,7 @@ private struct SignInPrompt: View {
             }
             .lineLimit(1)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .tvFocusSection()
+        .tvFocusRow()
     }
 }
 
@@ -686,6 +685,7 @@ struct SearchView: View {
                     .pageItem(Self.showPopularID)
                 }
                 .frame(maxWidth: .infinity)
+                .tvFocusSection()
             }
         } else {
             Button {
@@ -702,8 +702,7 @@ struct SearchView: View {
             }
             .tvButtonStyle(TVPillButtonStyle())
             .pageItem(Self.clearID)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .tvFocusSection()
+            .tvFocusRow()
 
             if !catalog.channels.isEmpty {
                 ChannelShelf(channels: catalog.channels, idPrefix: "search_channel_") {
@@ -1145,7 +1144,7 @@ private struct VideoDetailPage: View {
                 .padding(.top, 12)
         }
         .frame(maxWidth: .infinity, minHeight: 500, alignment: .bottomLeading)
-        .tvFocusSection()
+        .tvFocusSection(ownsNestedEntries: true)
         // Up from the chapters or the related videos returns to the action focus left from.
         .pageEntryFocus(lastAction)
     }
@@ -1230,8 +1229,7 @@ private struct VideoDetailPage: View {
                         .tvFocused($focusedAction, equals: "detail_dislike")
                         .pageItem("detail_dislike")
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .tvFocusSection()
+                    .tvFocusRow()
                 }
             }
         }

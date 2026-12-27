@@ -449,6 +449,7 @@ public final class AppState {
     private var loungeCallbacksConfigured = false
     private var pairingGeneration = 0
     private var skippedSponsorSegmentIDs: Set<String> = []
+    private var lastSponsorSkip: (end: Double, at: Date)?
 
     public init(
         defaults: UserDefaults = .app,
@@ -2532,6 +2533,7 @@ public final class AppState {
         where seg.startSeconds < notice.segment.endSeconds && seg.endSeconds > notice.skippedFromSeconds {
             skippedSponsorSegmentIDs.insert(seg.id)
         }
+        lastSponsorSkip = (notice.segment.endSeconds, Date())
         seekPlayback(to: notice.skippedFromSeconds)
     }
 
@@ -2598,6 +2600,7 @@ public final class AppState {
                     alreadySkippedIDs: skippedSponsorSegmentIDs
                ) {
                 skippedSponsorSegmentIDs.insert(seg.id)
+                lastSponsorSkip = (seg.endSeconds, Date())
                 let skipTarget = min(snap.durationSeconds, seg.endSeconds)
                 Task { await DiagnosticsTrace.shared.addNote("SponsorBlock skip") }
                 let notice = SponsorBlockSkipNotice(
@@ -3109,6 +3112,10 @@ public final class AppState {
 
         case .seekTo(let seconds):
             recordRemoteEvent(RecordedRemoteEvent(channel: "Lounge", name: "seekTo"))
+            // A paired remote can skip sponsors too. Its seek arrives after ours and would replay
+            // the segment's end, or cancel Undo.
+            if let skip = lastSponsorSkip, Date().timeIntervalSince(skip.at) < 5,
+               abs(seconds - skip.end) < 0.5 { return }
             if isResolvingPlayback {
                 pendingLoungeSeekSeconds = max(0, seconds)
             } else if activeVideo != nil {

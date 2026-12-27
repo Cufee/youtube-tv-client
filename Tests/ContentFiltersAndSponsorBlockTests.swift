@@ -162,10 +162,19 @@ final class ContentFiltersAndSponsorBlockTests: XCTestCase {
             XCTAssertEqual(fakeEngine.lastSeekTarget, 65.0)
             XCTAssertEqual(controls.undoSkipTitle, "Undo Skip: Sponsor")
 
+            // A paired remote that skips the same segment must not play its end again.
+            fakeEngine.lastSeekTarget = nil
+            state.handleLoungeCommand(.seekTo(seconds: 65.0))
+            XCTAssertNil(fakeEngine.lastSeekTarget)
+            state.handleLoungeCommand(.seekTo(seconds: 60.0))
+            XCTAssertEqual(fakeEngine.lastSeekTarget, 60.0, "The phone can still seek after a skip")
+
             // User clicks Undo -> returns to 31.5s and does NOT re-skip when playback ticks at 32.0s!
             controls.handle(.select)
             XCTAssertEqual(fakeEngine.lastSeekTarget, 31.5)
             XCTAssertNil(controls.undoSkipTitle)
+            state.handleLoungeCommand(.seekTo(seconds: 65.0))
+            XCTAssertEqual(fakeEngine.lastSeekTarget, 31.5, "A remote's skip must not cancel Undo")
 
             fakeEngine.lastSeekTarget = nil
             var snap2 = PlaybackSnapshot()

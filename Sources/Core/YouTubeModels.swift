@@ -558,6 +558,7 @@ public struct ResolvedStream: Equatable, Codable, Sendable {
     /// Original, then provider default, when the app's language is unavailable.
     public var audioFallbackLanguages: [String] = []
     public var separateAudio: [MPVSeparateAudio] = []
+    var loudness = AudioLoudness()
     struct PrimedFiles: Equatable, Sendable {
         let video: URL
         let audio: URL

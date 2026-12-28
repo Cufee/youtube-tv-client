@@ -616,6 +616,38 @@ final class HLSQualityTests: XCTestCase {
         XCTAssertEqual(engine.snapshot.audioTracks.first { $0.id == engine.snapshot.selectedAudioTrackID }?.languageCode, "es")
     }
 
+    func testEachTrackKeepsItsGainUntilTheVideoStartsAgain() async throws {
+        try await requireFixture()
+        let master = base.appendingPathComponent("media/hls/quality.m3u8")
+        func measured(_ english: Double, _ spanish: Double) -> ResolvedStream {
+            var stream = stream(master)
+            // Without languages, only the playlist's own names can tell the tracks apart.
+            stream.loudness = .init(video: -40, tracks: [
+                .init(name: "English original", languageCode: nil, lufs: english), .init(name: "Spanish", languageCode: nil, lufs: spanish),
+            ])
+            return stream
+        }
+        let (app, engine, player) = try makeApp(RenewingResolver(measured(-20, -17), measured(-13, -13)))
+        defer { app.exitPlayback() }
+        func waitForEnglish(_ state: String) async throws {
+            try await waitFor(state) {
+                engine.snapshot.audioTracks.first { $0.id == engine.snapshot.selectedAudioTrackID }?.languageCode == "en"
+                    && player.currentItem?.status == .readyToPlay
+            }
+        }
+        app.startPlayback(video: video)
+        try await waitForEnglish("English")
+        XCTAssertEqual(player.volume, 0.708, accuracy: 0.001, "-20 LUFS needs -3 dB")
+        engine.selectAudioTrack(id: try XCTUnwrap(engine.snapshot.audioTracks.first { $0.languageCode == "es" }).id)
+        XCTAssertEqual(player.volume, 0.501, accuracy: 0.001, "-17 LUFS needs -6 dB")
+        app.retryPlayback(explicitStartPosition: 2)
+        try await waitForEnglish("English after Retry")
+        XCTAssertEqual(player.volume, 0.708, accuracy: 0.001)
+        app.startPlayback(video: video)
+        try await waitForEnglish("the same video opened again")
+        XCTAssertEqual(player.volume, 0.316, accuracy: 0.001, "-13 LUFS needs -10 dB")
+    }
+
     func testChangedLadderPrefersExactChoiceThenSameResolutionThenNextLowerStep() {
         let labels = ["2160p", "1080p60", "1080p", "720p", "480p"]
         XCTAssertEqual(PlaybackQualityOption.retainedLabel("1080p", in: labels), "1080p")

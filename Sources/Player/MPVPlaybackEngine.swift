@@ -39,6 +39,8 @@ public struct MPVSeparateAudio: Equatable, Sendable {
     /// YouTube's label, since a dubbed file may carry the original language in its container.
     public let label: String
     public let languageCode: String?
+    /// In LUFS, as YouTube measured it.
+    var loudness: Double?
 }
 
 /// libmpv playback backend for VP9/AV1 and adaptive HLS on Apple TV.
@@ -95,6 +97,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     private var sidecarTracks: [CaptionTrack] = []
     private var embeddedCaptionTracks: [PlaybackCaptionTrack] = []
     private var embeddedCaptionIDs: [String: String] = [:]
+    public var loudness = AudioLoudness()
     private var separateAudioOptions: [MPVSeparateAudio] = []
     /// The separate audio file load() opens: the one last heard, so a quality reload keeps it.
     private var separateAudioChoiceID: String?
@@ -209,6 +212,15 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         pendingSeparateAudio = nil
     }
 
+    /// One gain for the whole track, which mpv keeps when it opens another file or sound output.
+    private func applyLoudness() {
+        guard let mpv else { return }
+        let playing = snapshot.audioTracks.first { $0.id == snapshot.selectedAudioTrackID }
+        let languages = [playing?.languageCode ?? separateAudioChoice?.languageCode, PlaybackAudioTrack.appLanguage].compactMap { $0 }
+        var gain = loudness.gain(track: playing?.label ?? separateAudioChoice?.label, languages: languages)
+        mpv_set_property(mpv, "volume-gain", MPV_FORMAT_DOUBLE, &gain)
+    }
+
     private var separateAudioChoice: MPVSeparateAudio? {
         separateAudioOptions.first { $0.id == separateAudioChoiceID }
     }
@@ -256,6 +268,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         isPreparing = false
         currentTitle = title
         currentChannel = channel
+        applyLoudness()
         startAudio()
         // Hold the video clock until FILE_LOADED can select the prepared audio.
         waitingForPreparedAudio = !fileLoaded
@@ -387,6 +400,8 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         isPaused = shouldStartPaused() || isPaused
         if isPaused { snapshot.phase = .paused }
         mpv_set_property_string(mpv, "pause", isPaused ? "yes" : "no")
+
+        applyLoudness()
 
         openDeadline?.cancel()
         openDeadline = nil
@@ -1087,6 +1102,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         }
         snapshot.audioTracks = audio
         snapshot.selectedAudioTrackID = selectedAudio
+        applyLoudness()
 
         embeddedCaptionTracks = embedded
         embeddedCaptionIDs = captionIDs

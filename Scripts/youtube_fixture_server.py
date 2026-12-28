@@ -498,8 +498,16 @@ def finish_hls_demo(hls: Path) -> None:
 
 def ensure_hls_quality(hls: Path, source: Path) -> None:
     """Two real video sizes on the same clock, with a distinct tone for each language."""
-    master = hls / "quality.m3u8"
-    if master.exists():
+    (hls / "quality.m3u8").write_text(
+        "#EXTM3U\n#EXT-X-VERSION:3\n"
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="English original",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,URI="quality_en.m3u8"\n'
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Spanish",LANGUAGE="es",DEFAULT=NO,AUTOSELECT=YES,URI="quality_es.m3u8"\n'
+        '#EXT-X-STREAM-INF:BANDWIDTH=160000,RESOLUTION=1280x720,CODECS="avc1.64001f,mp4a.40.2",AUDIO="audio"\n'
+        "quality_720.m3u8\n"
+        '#EXT-X-STREAM-INF:BANDWIDTH=240000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2",AUDIO="audio"\n'
+        "quality_1080.m3u8\n"
+    )
+    if (hls / "quality_es.m3u8").exists():
         return
     subprocess.run(FFMPEG + [
         "-y", "-t", "24", "-i", str(source),
@@ -512,15 +520,6 @@ def ensure_hls_quality(hls: Path, source: Path) -> None:
         "-hls_segment_filename", str(hls / "quality_%v_%03d.ts"),
         "-var_stream_map", "v:0,name:720 v:1,name:1080 a:0,name:en a:1,name:es", str(hls / "quality_%v.m3u8"),
     ], check=True)
-    master.write_text(
-        "#EXTM3U\n#EXT-X-VERSION:3\n"
-        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="English",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,URI="quality_en.m3u8"\n'
-        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Spanish",LANGUAGE="es",DEFAULT=NO,AUTOSELECT=YES,URI="quality_es.m3u8"\n'
-        '#EXT-X-STREAM-INF:BANDWIDTH=160000,RESOLUTION=1280x720,CODECS="avc1.64001f,mp4a.40.2",AUDIO="audio"\n'
-        "quality_720.m3u8\n"
-        '#EXT-X-STREAM-INF:BANDWIDTH=240000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2",AUDIO="audio"\n'
-        "quality_1080.m3u8\n"
-    )
 
 
 CATALOG_WORDS = (

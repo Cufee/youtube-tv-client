@@ -241,6 +241,7 @@ private final class FakeSponsorPlaybackEngine: PlaybackEngine {
     var onFirstFrame: ((Int) -> Void)?
     var onDidSeek: ((Double) -> Void)?
     var onHeadphoneResume: (() -> Void)?
+    var loudness = AudioLoudness()
     var lastSeekTarget: Double?
 
     func emit(_ snap: PlaybackSnapshot) {

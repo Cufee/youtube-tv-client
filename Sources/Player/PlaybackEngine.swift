@@ -387,6 +387,8 @@ public protocol PlaybackEngine: AnyObject {
     func setRate(_ rate: Float)
     func stop()
     func makePlayerView() -> PlatformView
+    /// Set before `load`, it gives each audio track its volume.
+    var loudness: AudioLoudness { get set }
     /// Resolver sidecar captions for the loaded video; merged with the item's embedded `.legible` options.
     func selectAudioTrack(id: String?)
     func setSidecarCaptionTracks(_ tracks: [CaptionTrack])
@@ -478,8 +480,11 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     /// The item's audio tracks, to find the forced subtitles that go with the one playing.
     private var audibleGroup: AVMediaSelectionGroup?
     private var audibleOptions: [String: AVMediaSelectionOption] = [:]
+    /// The playlist's own names. `displayName` is only the language, so two German tracks share it.
+    private var audibleNames: [String: String] = [:]
     private var selectionObserver: NSObjectProtocol?
     var audioFallbackLanguages: [String] = []
+    public var loudness = AudioLoudness()
     var nextAudioLanguage: String?
     var nextQualityLabel: String?
     private var legibleGroup: AVMediaSelectionGroup?
@@ -711,6 +716,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
             item = PreparedAVPlayer.makeItem(url: url, headers: headers, asset: asset)
             PreparedAVPlayer.configureAudio(player, preferred: nextAudioLanguage, fallback: audioFallbackLanguages)
         }
+        applyLoudness(track: nil, languages: [nextAudioLanguage, PlaybackAudioTrack.appLanguage].compactMap { $0 } + audioFallbackLanguages)
         nextAudioLanguage = nil
 
         snapshot = PlaybackSnapshot()
@@ -965,6 +971,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         embeddedOptions = [:]
         audibleGroup = nil
         audibleOptions = [:]
+        audibleNames = [:]
         // The previous item's audio IDs cannot be selected on the replacement.
         snapshot.audioTracks = []
         snapshot.selectedAudioTrackID = nil
@@ -986,8 +993,14 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         Task {
             let group = try? await item.asset.loadMediaSelectionGroup(for: .legible)
             let audible = try? await item.asset.loadMediaSelectionGroup(for: .audible)
+            var names: [String: String] = [:]
+            for (index, option) in (audible?.options ?? []).enumerated() {
+                let titles = AVMetadataItem.metadataItems(from: option.commonMetadata, filteredByIdentifier: .commonIdentifierTitle)
+                names["audio_\(index)"] = try? await titles.first?.load(.stringValue)
+            }
             guard player.currentItem === item else { return }
             audibleGroup = audible
+            audibleNames = names
             if let audible {
                 audibleOptions = Dictionary(uniqueKeysWithValues: audible.options.enumerated().map { index, option in
                     ("audio_\(index)", option)
@@ -1064,7 +1077,15 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
             .flatMap { selected in audibleOptions.first { $0.value == selected }?.key }
         guard id != snapshot.selectedAudioTrackID else { return }
         snapshot.selectedAudioTrackID = id
+        if let playing = snapshot.audioTracks.first(where: { $0.id == id }) {
+            applyLoudness(track: audibleNames[playing.id], languages: [playing.languageCode].compactMap { $0 })
+        }
         emitSnapshot()
+    }
+
+    /// One gain for the whole track. The player keeps it through quality changes, renewals and sound outputs.
+    private func applyLoudness(track: String?, languages: [String]) {
+        player.volume = Float(pow(10, loudness.gain(track: track, languages: languages) / 20))
     }
 
     /// Rebuilds the track list and re-applies the user's choice (or mirrors AVFoundation's automatic pick).

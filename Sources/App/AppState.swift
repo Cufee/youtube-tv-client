@@ -449,6 +449,8 @@ public final class AppState {
     private var loungeCallbacksConfigured = false
     private var pairingGeneration = 0
     private var skippedSponsorSegmentIDs: Set<String> = []
+    /// From this viewing's first answer, because what plays must not change volume.
+    private var loudness: AudioLoudness?
     private var lastSponsorSkip: (end: Double, at: Date)?
 
     public init(
@@ -2016,6 +2018,7 @@ public final class AppState {
         playerSnapshot.selectedQualityLabel = retryQuality
         if retryQuality != nil { playerSnapshot.positionSeconds = explicitStartPosition ?? 0 }
         lastSelectedAudio = retryAudio
+        if retry == nil { loudness = nil }
         linkedVideoID = nil
         refreshDisplayOutput()
         playbackOptions = nil
@@ -2291,6 +2294,7 @@ public final class AppState {
         } else {
             playbackEngine = nativePlaybackEngine
         }
+        applyLoudness(of: stream)
         if previous !== playbackEngine {
             previous.onSnapshotChange = nil
             previous.onFirstFrame = nil
@@ -2299,6 +2303,17 @@ public final class AppState {
             if !isResolvingPlayback { previous.stop() }
         }
         configurePlaybackCallbacks()
+    }
+
+    private func applyLoudness(of stream: ResolvedStream) {
+        var measured = loudness ?? stream.loudness
+        // Copies of one track are numbered, so another list can give the same name to another copy.
+        if !measured.tracks.isEmpty, !stream.loudness.tracks.isEmpty,
+           measured.tracks.map(\.name) != stream.loudness.tracks.map(\.name) { measured = stream.loudness }
+        loudness = measured
+        // A progressive file's one track is the video's own, whatever dubs the other formats offer.
+        let hasTracks = stream.primaryFormat.isHLS || stream.primaryFormat.id.hasPrefix("codec-")
+        playbackEngine.loudness = hasTracks ? measured : AudioLoudness(video: measured.video)
     }
 
     private static func makeAlternatePlaybackEngine() -> PlaybackEngine? { MPVPlaybackEngine() }
@@ -2324,6 +2339,7 @@ public final class AppState {
         guard current(), var stream = try? options.stream(allowHDR: hdr) else { return false }
         if stream.primaryFormat.isHLS {
             guard await native.installRenewedQuality(stream, label: label, stillCurrent: current) else { return false }
+            applyLoudness(of: stream)
             playbackOptions = options
             activeStream = stream
             native.setSidecarCaptionTracks(stream.captions)

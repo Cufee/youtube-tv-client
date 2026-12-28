@@ -159,13 +159,21 @@ public actor YouTubeTVStreamResolver: StreamResolver {
         let tracks = audio.compactMap(\.audioTrack).filter { !$0.isDescriptive }
         stream.audioFallbackLanguages = [tracks.first(where: \.isOriginal), tracks.first(where: \.isDefault)].compactMap { $0?.languageCode }
         if !alternateCodecs.isEmpty { stream.separateAudio = separateAudio(audio) }
+        stream.loudness.video = playback.loudness ?? playback.formats.lazy.compactMap(\.loudness).first
+        stream.loudness.tracks = (playback.hlsManifest?.audio ?? []).compactMap { rendition in
+            rendition.loudness.map { .init(name: rendition.name, languageCode: rendition.languageCode, lufs: $0) }
+        } + stream.separateAudio.compactMap { file in
+            file.loudness.map { .init(name: file.label, languageCode: file.languageCode, lufs: $0) }
+        }
         return stream
     }
 
-    /// One file per rendition. Bitrate chooses an encoding, never a language.
+    /// One file per rendition, without YouTube's compressed or voice-boosted copies where the track has a
+    /// plain one. Bitrate chooses an encoding, never a language.
     static func separateAudio(_ formats: [YouTubeTVStreamFormat], language: String = PlaybackAudioTrack.appLanguage) -> [MPVSeparateAudio] {
         var seen = Set<YouTubeTVStreamFormat.AudioTrack?>()
-        let choices = formats.sorted { ($0.bitrate ?? 0) > ($1.bitrate ?? 0) }
+        let choices = formats
+            .sorted { ($0.isAlteredMix ? 1 : 0, -($0.bitrate ?? 0)) < ($1.isAlteredMix ? 1 : 0, -($1.bitrate ?? 0)) }
             .filter { seen.insert($0.audioTrack).inserted }
         func rank(_ format: YouTubeTVStreamFormat) -> (Int, Int, Int, Int, String) {
             let track = format.audioTrack
@@ -177,7 +185,7 @@ public actor YouTubeTVStreamResolver: StreamResolver {
             let track = format.audioTrack
             let name = track?.displayName ?? track?.languageCode.flatMap { Locale.current.localizedString(forIdentifier: $0) }
             return MPVSeparateAudio(id: "\(index)-\(format.id)", url: format.url, label: name ?? "Audio",
-                                    languageCode: track?.languageCode)
+                                    languageCode: track?.languageCode, loudness: format.loudness)
         }
     }
 

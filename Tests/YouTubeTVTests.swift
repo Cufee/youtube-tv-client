@@ -1681,6 +1681,29 @@ final class YouTubeTVTests: XCTestCase {
         XCTAssertEqual(YouTubeTVStreamResolver.separateAudio(Array(formats.prefix(2)), language: "fr").first?.languageCode, "de")
     }
 
+    func testEachTrackGetsOneGainTowardsTheSameLoudness() throws {
+        func audio(_ name: String?, _ bitrate: Int, _ loudness: Double, altered: Bool = false) -> YouTubeTVStreamFormat {
+            YouTubeTVStreamFormat(id: "251", url: URL(string: "https://stream.example.invalid/\(bitrate)")!, content: .audioOnly,
+                                  bitrate: bitrate, audioTrack: name.map { .init(displayName: $0, languageCode: $0) },
+                                  loudness: loudness, isAlteredMix: altered)
+        }
+        // A signed-in answer has the voice-boosted copy at the highest bitrate.
+        XCTAssertEqual(YouTubeTVStreamResolver.separateAudio([audio(nil, 135, -14.2, altered: true), audio(nil, 132, -19.8)])
+            .map(\.loudness), [-19.8])
+
+        let master = YouTubeTVHLSManifest(url: URL(string: "https://stream.example.invalid/master.m3u8")!, audio: [
+            .init(name: "English", languageCode: "en-US", loudness: -13), .init(name: "German", languageCode: "de", loudness: -30),
+        ])
+        let playback = YouTubeTVPlayback(videoID: "v", hlsManifest: master, formats: [], expiresAt: .distantFuture, loudness: -18)
+        let loudness = try XCTUnwrap(YouTubeTVStreamResolver.stream(from: playback)).loudness
+        XCTAssertEqual(loudness.gain(track: "English"), -10)
+        XCTAssertEqual(loudness.gain(track: "German"), 0, "A quiet track is never boosted")
+        XCTAssertEqual(loudness.gain(track: nil, languages: ["fr", "de"]), 0)
+        XCTAssertEqual(loudness.gain(track: nil), -10, "The default track is first")
+        XCTAssertEqual(AudioLoudness(video: -18).gain(track: "English"), -5)
+        XCTAssertEqual(AudioLoudness().gain(track: nil), -9)
+    }
+
     func testYouTubeTVStreamResolverMapsPlaybackAndFailures() throws {
         let playback = YouTubeTVPlayback(
             videoID: "vid4k",

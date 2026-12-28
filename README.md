@@ -27,6 +27,8 @@ Mac launcher integration is optional. Set `LAUNCHER_FEED_PATH` to a trusted dire
 
 On Apple TV, **Settings → HDR → Auto** follows the active display output before playback. An HDR-capable TV set to SDR stays on SDR. You can also change this preference in the player when a video offers HDR. An explicit On or Off choice survives updates.
 
+Loud videos are turned down to −23 LUFS so that videos play at a similar volume. Quiet videos keep their own level, and the sound is never compressed.
+
 If you linked a phone before YouTube began requiring a screen secret, **link it again once**. Open **Settings → Phone as Remote → Get a Pairing Code** on the TV. In the YouTube phone app, open **Settings → Watch on TV → Link with TV code** and enter the code. The app saves the new screen identity for future connections. This does not change your signed-in account.
 
 On Mac, local resume positions now belong to each bundle ID. Older builds used a shared cache with no owner information. This version leaves that file untouched and starts a new local history rather than importing another installation’s viewing data. Apple TV updates retain the existing store.

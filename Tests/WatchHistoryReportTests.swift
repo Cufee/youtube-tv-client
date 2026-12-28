@@ -1038,6 +1038,7 @@ final class HandoffPlayer: PlaybackEngine {
     var onFirstFrame: ((Int) -> Void)?
     var onDidSeek: ((Double) -> Void)?
     var onHeadphoneResume: (() -> Void)?
+    var loudness = AudioLoudness()
     private(set) var starts: [Double] = []
     private(set) var loadedURLs: [URL] = []
 

@@ -30,6 +30,8 @@ final class MacApp: NSObject, NSApplicationDelegate {
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
+        // The open player takes the link's video itself. Anything else open would stay above the player.
+        if appState.presentedVideo == nil { TVAppWindow.dismissPresentations() }
         urls.forEach(appState.open)
     }
 

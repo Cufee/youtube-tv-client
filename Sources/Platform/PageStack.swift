@@ -83,7 +83,7 @@ private struct PageDestination<Item: Hashable, Page: View>: ViewModifier {
 
     func body(content: Content) -> some View {
         content.onChange(of: item) { _, item in
-            if let item { pages?.push(page(item)) { self.item = nil } }
+            if let item { pages?.push(page(item)) { [$item] in $item.wrappedValue = nil } }
         }
     }
 }

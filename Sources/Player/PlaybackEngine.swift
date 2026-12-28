@@ -611,7 +611,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     #if os(macOS)
     private func restartStoppedClock() {
         let position = player.currentTime().seconds
-        guard clockWatch.needsRestart(position: position, saysPlaying: wantsToPlay && player.timeControlStatus == .playing),
+        guard clockWatch.needsRestart(position: position, saysPlaying: wantsToPlay && qualityTask == nil && player.timeControlStatus == .playing),
               let asset = player.currentItem?.asset as? AVURLAsset else { return }
         Task { await DiagnosticsTrace.shared.addNote("AVPlayer clock restarted") }
         replaceQualityItem(asset: asset, handle: fixedAsset)
@@ -675,6 +675,8 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     ) {
         #if os(tvOS)
         if player.currentItem != nil { captureTransitionFrame() }
+        #else
+        clockWatch = StoppedClockWatch()
         #endif
         tearDownItemObservers()
         let prepared = mediaServicesWereReset || nextAudioLanguage != nil || nextQualityLabel != nil ? nil : nextPreparedPlayer

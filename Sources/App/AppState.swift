@@ -2039,6 +2039,7 @@ public final class AppState {
         chosenQualityLabel = nil
         activeSponsorSegments = []
         skippedSponsorSegmentIDs = []
+        lastSponsorSkip = nil
         playerError = nil
         isResolvingPlayback = true
         lastPublishedLoungeVideoID = nil
@@ -3116,6 +3117,7 @@ public final class AppState {
             // the segment's end, or cancel Undo.
             if let skip = lastSponsorSkip, Date().timeIntervalSince(skip.at) < 5,
                abs(seconds - skip.end) < 0.5 { return }
+            lastSponsorSkip = nil
             if isResolvingPlayback {
                 pendingLoungeSeekSeconds = max(0, seconds)
             } else if activeVideo != nil {

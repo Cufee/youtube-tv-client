@@ -324,6 +324,9 @@ public final class MPVPlaybackEngine: PlaybackEngine {
             fail("Failed to initialize libmpv.")
             return
         }
+        #if os(macOS)
+        clockWatch = StoppedClockWatch()
+        #endif
 
         // FFmpeg opens both files at zero to read their headers, even on a
         // resume. Limit those local ranges so the server doesn't fetch minutes

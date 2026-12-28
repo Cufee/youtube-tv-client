@@ -97,7 +97,13 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     private var sidecarTracks: [CaptionTrack] = []
     private var embeddedCaptionTracks: [PlaybackCaptionTrack] = []
     private var embeddedCaptionIDs: [String: String] = [:]
-    public var loudness = AudioLoudness()
+    private var loudness = AudioLoudness()
+    /// mpv keeps it when it opens another file or sound output.
+    private lazy var gain = PlaybackGain { [weak self] in
+        guard let mpv = self?.mpv else { return }
+        var gain = $0
+        mpv_set_property(mpv, "volume-gain", MPV_FORMAT_DOUBLE, &gain)
+    }
     private var separateAudioOptions: [MPVSeparateAudio] = []
     /// The separate audio file load() opens: the one last heard, so a quality reload keeps it.
     private var separateAudioChoiceID: String?
@@ -212,13 +218,24 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         pendingSeparateAudio = nil
     }
 
-    /// One gain for the whole track, which mpv keeps when it opens another file or sound output.
-    private func applyLoudness() {
-        guard let mpv else { return }
+    public var playingLoudness: AudioLoudness.Track? {
         let playing = snapshot.audioTracks.first { $0.id == snapshot.selectedAudioTrackID }
         let languages = [playing?.languageCode ?? separateAudioChoice?.languageCode, PlaybackAudioTrack.appLanguage].compactMap { $0 }
-        var gain = loudness.gain(track: playing?.label ?? separateAudioChoice?.label, languages: languages)
-        mpv_set_property(mpv, "volume-gain", MPV_FORMAT_DOUBLE, &gain)
+        return loudness.track(playing?.label ?? separateAudioChoice?.label, languages: languages)
+    }
+
+    private func applyLoudness(gliding: Bool = false) {
+        gain.set(loudness.gain(for: playingLoudness), gliding: gliding)
+    }
+
+    public func setLoudness(_ loudness: AudioLoudness, gliding: Bool) {
+        self.loudness = loudness
+        applyLoudness(gliding: gliding)
+    }
+
+    /// Of the three seconds `cache-secs` allows.
+    public var hasSpareBuffer: Bool {
+        snapshot.bufferedSeconds >= min(snapshot.positionSeconds + 2, snapshot.durationSeconds - 1)
     }
 
     private var separateAudioChoice: MPVSeparateAudio? {
@@ -503,6 +520,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
             shutdown()
             return
         }
+        gain.endGlide()
         headphones.stop()
         isActivePlayback = false
         PlaybackPlatform.clearDisplayMatch(in: surfaceView)
@@ -656,6 +674,8 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         // mpv uses the larger of cache-secs and demuxer-readahead-secs.
         // The default cache-secs otherwise defeats both of our time limits.
         setOption(handle, "cache-secs", "3")
+        // The default stops at 12 dB. The track's peak is what limits a raise.
+        setOption(handle, "volume-gain-max", "60")
         setOption(handle, "network-timeout", "60")
         setOption(handle, "user-agent", "YouTubeTV/0.1 (Apple TV; tvOS)")
 

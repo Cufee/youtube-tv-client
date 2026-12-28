@@ -1038,7 +1038,9 @@ final class HandoffPlayer: PlaybackEngine {
     var onFirstFrame: ((Int) -> Void)?
     var onDidSeek: ((Double) -> Void)?
     var onHeadphoneResume: (() -> Void)?
-    var loudness = AudioLoudness()
+    func setLoudness(_ loudness: AudioLoudness, gliding: Bool) {}
+    let playingLoudness: AudioLoudness.Track? = nil
+    let hasSpareBuffer = false
     private(set) var starts: [Double] = []
     private(set) var loadedURLs: [URL] = []
 

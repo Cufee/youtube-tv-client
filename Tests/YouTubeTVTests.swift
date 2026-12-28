@@ -1693,15 +1693,49 @@ final class YouTubeTVTests: XCTestCase {
 
         let master = YouTubeTVHLSManifest(url: URL(string: "https://stream.example.invalid/master.m3u8")!, audio: [
             .init(name: "English", languageCode: "en-US", loudness: -13), .init(name: "German", languageCode: "de", loudness: -30),
+            .init(name: "French", languageCode: "fr"),
         ])
-        let playback = YouTubeTVPlayback(videoID: "v", hlsManifest: master, formats: [], expiresAt: .distantFuture, loudness: -18)
-        let loudness = try XCTUnwrap(YouTubeTVStreamResolver.stream(from: playback)).loudness
-        XCTAssertEqual(loudness.gain(track: "English"), -10)
-        XCTAssertEqual(loudness.gain(track: "German"), 0, "A quiet track is never boosted")
-        XCTAssertEqual(loudness.gain(track: nil, languages: ["fr", "de"]), 0)
-        XCTAssertEqual(loudness.gain(track: nil), -10, "The default track is first")
-        XCTAssertEqual(AudioLoudness(video: -18).gain(track: "English"), -5)
-        XCTAssertEqual(AudioLoudness().gain(track: nil), -9)
+        let playback = YouTubeTVPlayback(videoID: "v", hlsManifest: master, formats: [], expiresAt: .distantFuture)
+        var loudness = try XCTUnwrap(YouTubeTVStreamResolver.stream(from: playback)).loudness
+        func gain(_ name: String?, _ languages: [String] = []) -> Double { loudness.gain(for: loudness.track(name, languages: languages)) }
+        XCTAssertEqual(gain("English"), -7)
+        XCTAssertEqual(gain(nil), -7, "The default track is first")
+        XCTAssertEqual(gain(nil, ["it", "de"]), 0, "A quiet track isn't raised before its peak is known")
+        XCTAssertEqual(gain("French"), 0)
+        XCTAssertEqual(loudness.tracks.map(loudness.isWorthMeasuring), [false, true, true])
+
+        loudness.add(.init(loudness: -31, peak: -7), to: loudness.tracks[1])
+        loudness.add(.init(loudness: -24, peak: -12), to: loudness.tracks[2])
+        XCTAssertEqual(gain("German"), 6, "Its peak stops the raise at -1 dBTP")
+        XCTAssertEqual(gain("French"), 4)
+        XCTAssertEqual(loudness.tracks.map(loudness.isWorthMeasuring), [false, false, false])
+    }
+
+    @MainActor
+    func testALateRaiseGlidesOnceAndNotIntoTheNextVideo() async throws {
+        var heard: [Double] = []
+        let gain = PlaybackGain { heard.append($0) }
+        gain.set(6, gliding: true)
+        try await Task.sleep(for: .milliseconds(600))
+        gain.set(6)
+        XCTAssertLessThan(try XCTUnwrap(heard.last), 1, "The same track loaded again goes on with its glide")
+        XCTAssertGreaterThan(try XCTUnwrap(heard.last), 0)
+        gain.endGlide()
+        gain.set(6)
+        XCTAssertEqual(heard.last, 6, "The next video starts at its own level")
+    }
+
+    func testWholeAudioFileIsMeasured() async throws {
+        guard await isFixtureReachable() else { throw XCTSkip("Fixture server not running") }
+        let file = URL(string: "\(fixtureBaseURL)/media/split-audio.mp4")!
+        var scan: LoudnessScan?
+        let result = await withCheckedContinuation { continuation in
+            scan = LoudnessScan(.init(location: .file(file), headers: [:])) { continuation.resume(returning: $0) }
+            scan?.setAllowed(true)
+        }
+        // A 440 Hz tone at an eighth of full scale, one channel heard from both speakers.
+        XCTAssertEqual(try XCTUnwrap(result).peak, -18.06, accuracy: 0.2)
+        XCTAssertEqual(try XCTUnwrap(result).loudness, -18.8, accuracy: 0.2)
     }
 
     func testYouTubeTVStreamResolverMapsPlaybackAndFailures() throws {

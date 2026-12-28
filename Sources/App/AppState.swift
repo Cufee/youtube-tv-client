@@ -289,6 +289,7 @@ public final class AppState {
     public var hideLiveContent: Bool = false
     private(set) var hideMovies: Bool
     public var sponsorBlockEnabled: Bool = true
+    public private(set) var levelsVolume = true
     public var sponsorBlockCategories: Set<SponsorBlockCategory> = SponsorBlockCategory.defaultEnabled
 
     // Home Public Browse Shelves (always available, signed out or signed in)
@@ -451,6 +452,9 @@ public final class AppState {
     private var skippedSponsorSegmentIDs: Set<String> = []
     /// From this viewing's first answer, because what plays must not change volume.
     private var loudness: AudioLoudness?
+    @ObservationIgnored private lazy var loudnessMemory = LoudnessMemory(defaults: defaults)
+    /// The one read of the playing track in this viewing, also once it is over.
+    @ObservationIgnored private var loudnessScan: (track: AudioLoudness.Track, scan: LoudnessScan)?
     private var lastSponsorSkip: (end: Double, at: Date)?
 
     public init(
@@ -529,6 +533,7 @@ public final class AppState {
         self.hideShorts = defaults.bool(forKey: "filter_hide_shorts")
         self.hideLiveContent = defaults.bool(forKey: "filter_hide_live")
         self.hideMovies = defaults.object(forKey: "filter_hide_movies") as? Bool ?? true
+        self.levelsVolume = defaults.object(forKey: "level_volume") as? Bool ?? true
         if defaults.object(forKey: "sponsorblock_enabled") != nil {
             self.sponsorBlockEnabled = defaults.bool(forKey: "sponsorblock_enabled")
         } else {
@@ -851,6 +856,12 @@ public final class AppState {
     func setStillWatchingLimit(_ limit: StillWatchingLimit) {
         stillWatchingLimit = limit
         defaults.set(limit.rawValue, forKey: "still_watching_after")
+    }
+
+    public func setLevelsVolume(_ enabled: Bool) {
+        levelsVolume = enabled
+        defaults.set(enabled, forKey: "level_volume")
+        updateVolume()
     }
 
     public func setSponsorBlockEnabled(_ enabled: Bool) {
@@ -2019,6 +2030,7 @@ public final class AppState {
         if retryQuality != nil { playerSnapshot.positionSeconds = explicitStartPosition ?? 0 }
         lastSelectedAudio = retryAudio
         if retry == nil { loudness = nil }
+        stopLoudnessScan()
         linkedVideoID = nil
         refreshDisplayOutput()
         playbackOptions = nil
@@ -2306,14 +2318,48 @@ public final class AppState {
     }
 
     private func applyLoudness(of stream: ResolvedStream) {
-        var measured = loudness ?? stream.loudness
         // Copies of one track are numbered, so another list can give the same name to another copy.
-        if !measured.tracks.isEmpty, !stream.loudness.tracks.isEmpty,
-           measured.tracks.map(\.name) != stream.loudness.tracks.map(\.name) { measured = stream.loudness }
-        loudness = measured
+        let known = loudness?.tracks.map(\.name), new = stream.loudness.tracks.map(\.name)
+        if known == nil || known != [] && new != [] && known != new {
+            var measured = stream.loudness
+            for track in measured.tracks {
+                if let result = loudnessMemory.result(video: stream.videoID, track: track) { measured.add(result, to: track) }
+            }
+            loudness = measured
+        }
+        updateVolume()
+    }
+
+    private func updateVolume(gliding: Bool = false) {
+        var playing = levelsVolume ? loudness ?? AudioLoudness() : AudioLoudness()
         // A progressive file's one track is the video's own, whatever dubs the other formats offer.
-        let hasTracks = stream.primaryFormat.isHLS || stream.primaryFormat.id.hasPrefix("codec-")
-        playbackEngine.loudness = hasTracks ? measured : AudioLoudness(video: measured.video)
+        if let format = activeStream?.primaryFormat, !format.isHLS, !format.id.hasPrefix("codec-") { playing.tracks = [] }
+        playbackEngine.setLoudness(playing, gliding: gliding)
+    }
+
+    /// YouTube gives no peak, which a raise needs, and no loudness for some videos.
+    private func measureLoudness(_ snap: PlaybackSnapshot) {
+        guard !isResolvingPlayback, let video = activeVideo, !video.isLive, let stream = activeStream, let loudness,
+              let track = playbackEngine.playingLoudness, loudness.isWorthMeasuring(track) else {
+            loudnessScan?.scan.setAllowed(false)
+            return
+        }
+        if loudnessScan?.track != track {
+            stopLoudnessScan()
+            guard let source = stream.audioSource(track.name) else { return }
+            loudnessScan = (track, LoudnessScan(source) { [weak self] result in
+                guard let self, let result else { return }
+                loudnessMemory.save(result, video: stream.videoID, track: track)
+                self.loudness?.add(result, to: track)
+                updateVolume(gliding: true)
+            })
+        }
+        loudnessScan?.scan.setAllowed([.playing, .paused].contains(snap.phase) && !snap.isSeeking && playbackEngine.hasSpareBuffer)
+    }
+
+    private func stopLoudnessScan() {
+        loudnessScan?.scan.cancel()
+        loudnessScan = nil
     }
 
     private static func makeAlternatePlaybackEngine() -> PlaybackEngine? { MPVPlaybackEngine() }
@@ -2339,9 +2385,9 @@ public final class AppState {
         guard current(), var stream = try? options.stream(allowHDR: hdr) else { return false }
         if stream.primaryFormat.isHLS {
             guard await native.installRenewedQuality(stream, label: label, stillCurrent: current) else { return false }
-            applyLoudness(of: stream)
             playbackOptions = options
             activeStream = stream
+            applyLoudness(of: stream)
             native.setSidecarCaptionTracks(stream.captions)
         } else {
             // A fresh response can provide individual files in place of the expired master.
@@ -2482,6 +2528,7 @@ public final class AppState {
         activePlaybackCPN = LoungeWire.makeCPN()
         handoffHeadphones.stop()
         playbackEngine.stop()
+        stopLoudnessScan()
         playerSnapshot = PlaybackSnapshot()
         lastSelectedAudio = nil
         activeVideo = nil
@@ -2563,6 +2610,8 @@ public final class AppState {
         if !snap.audioTracks.isEmpty {
             lastSelectedAudio = snap.audioTracks.first { $0.id == snap.selectedAudioTrackID }
         }
+
+        measureLoudness(snap)
 
         // While the player seeks, its place is the one it was asked for. The first place it
         // gives after that is where it landed, and what is watched next counts from there.

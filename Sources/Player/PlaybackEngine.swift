@@ -387,8 +387,12 @@ public protocol PlaybackEngine: AnyObject {
     func setRate(_ rate: Float)
     func stop()
     func makePlayerView() -> PlatformView
-    /// Set before `load`, it gives each audio track its volume.
-    var loudness: AudioLoudness { get set }
+    /// Set before `load`, it gives each audio track its volume. `gliding` hides the change while one plays.
+    func setLoudness(_ loudness: AudioLoudness, gliding: Bool)
+    /// The audio track that plays, once known.
+    var playingLoudness: AudioLoudness.Track? { get }
+    /// Whether enough is buffered for other requests not to hold playback up.
+    var hasSpareBuffer: Bool { get }
     /// Resolver sidecar captions for the loaded video; merged with the item's embedded `.legible` options.
     func selectAudioTrack(id: String?)
     func setSidecarCaptionTracks(_ tracks: [CaptionTrack])
@@ -484,7 +488,11 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     private var audibleNames: [String: String] = [:]
     private var selectionObserver: NSObjectProtocol?
     var audioFallbackLanguages: [String] = []
-    public var loudness = AudioLoudness()
+    private var loudness = AudioLoudness()
+    /// The playing track's name in the playlist, or until that is known, the languages asked for.
+    private var playingAudio: (name: String?, languages: [String]) = (nil, [])
+    /// The player keeps it through quality changes, renewals and sound outputs. Above 1 it amplifies.
+    private lazy var gain = PlaybackGain { [weak self] in self?.player.volume = Float(pow(10, $0 / 20)) }
     var nextAudioLanguage: String?
     var nextQualityLabel: String?
     private var legibleGroup: AVMediaSelectionGroup?
@@ -930,6 +938,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     public func stop() {
         startLimitTask?.cancel()
         loadStartedAt = nil
+        gain.endGlide()
         headphones.stop()
         tearDownItemObservers()
         seekGeneration += 1
@@ -1083,9 +1092,22 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         emitSnapshot()
     }
 
-    /// One gain for the whole track. The player keeps it through quality changes, renewals and sound outputs.
     private func applyLoudness(track: String?, languages: [String]) {
-        player.volume = Float(pow(10, loudness.gain(track: track, languages: languages) / 20))
+        playingAudio = (track, languages)
+        gain.set(loudness.gain(for: playingLoudness))
+    }
+
+    public var playingLoudness: AudioLoudness.Track? {
+        loudness.track(playingAudio.name, languages: playingAudio.languages)
+    }
+
+    public func setLoudness(_ loudness: AudioLoudness, gliding: Bool) {
+        self.loudness = loudness
+        gain.set(loudness.gain(for: playingLoudness), gliding: gliding)
+    }
+
+    public var hasSpareBuffer: Bool {
+        snapshot.bufferedSeconds >= min(snapshot.positionSeconds + 10, snapshot.durationSeconds - 1)
     }
 
     /// Rebuilds the track list and re-applies the user's choice (or mirrors AVFoundation's automatic pick).

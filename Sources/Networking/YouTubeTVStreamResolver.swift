@@ -160,11 +160,9 @@ public actor YouTubeTVStreamResolver: StreamResolver {
         stream.audioFallbackLanguages = [tracks.first(where: \.isOriginal), tracks.first(where: \.isDefault)].compactMap { $0?.languageCode }
         if !alternateCodecs.isEmpty { stream.separateAudio = separateAudio(audio) }
         stream.loudness.video = playback.loudness ?? playback.formats.lazy.compactMap(\.loudness).first
-        stream.loudness.tracks = (playback.hlsManifest?.audio ?? []).compactMap { rendition in
-            rendition.loudness.map { .init(name: rendition.name, languageCode: rendition.languageCode, lufs: $0) }
-        } + stream.separateAudio.compactMap { file in
-            file.loudness.map { .init(name: file.label, languageCode: file.languageCode, lufs: $0) }
-        }
+        stream.loudness.tracks = (playback.hlsManifest?.audio ?? []).map {
+            .init(name: $0.name, languageCode: $0.languageCode, lufs: $0.loudness)
+        } + stream.separateAudio.map { .init(name: $0.label, languageCode: $0.languageCode, lufs: $0.loudness) }
         return stream
     }
 

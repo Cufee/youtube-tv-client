@@ -27,7 +27,7 @@ Mac launcher integration is optional. Set `LAUNCHER_FEED_PATH` to a trusted dire
 
 On Apple TV, **Settings → HDR → Auto** follows the active display output before playback. An HDR-capable TV set to SDR stays on SDR. You can also change this preference in the player when a video offers HDR. An explicit On or Off choice survives updates.
 
-Loud videos are turned down to −23 LUFS so that videos play at a similar volume. Quiet videos keep their own level, and the sound is never compressed.
+Videos play at a similar volume, −20 LUFS. A quiet video is raised only until its highest peak reaches −1 dBTP, and the sound is never compressed. **Settings → Playback & Remote → Level Volume** turns this off.
 
 If you linked a phone before YouTube began requiring a screen secret, **link it again once**. Open **Settings → Phone as Remote → Get a Pairing Code** on the TV. In the YouTube phone app, open **Settings → Watch on TV → Link with TV code** and enter the code. The app saves the new screen identity for future connections. This does not change your signed-in account.
 

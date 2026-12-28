@@ -180,7 +180,7 @@ struct SettingsView: View {
     @State private var describedRow: Row = .account
 
     enum Row: Hashable {
-        case account, home, hideShorts, hideLive, hideMovies, sponsorBlock, sponsorBlockCategories, autoplay, stillWatching, allowHDR, tvCode, diagnostics
+        case account, home, hideShorts, hideLive, hideMovies, sponsorBlock, sponsorBlockCategories, autoplay, stillWatching, allowHDR, levelVolume, tvCode, diagnostics
     }
 
     var body: some View {
@@ -321,6 +321,20 @@ struct SettingsView: View {
                 .pageItem("settings_hdr")
                 .tvListChevron()
 
+                Toggle(isOn: Binding(
+                    get: { appState.levelsVolume },
+                    set: { appState.setLevelsVolume($0) }
+                )) {
+                    Label {
+                        Text("Level Volume")
+                    } icon: {
+                        SettingGlyph(on: "speaker.wave.2.fill", off: "speaker.wave.2", isOn: appState.levelsVolume)
+                    }
+                }
+                .tvFocused($focusedRow, equals: .levelVolume)
+                .tvListCompactToggle()
+                .pageItem("settings_toggle_level_volume")
+
                 PageLink {
                     TVRemotePairingView(appState: appState)
                 } label: {
@@ -360,6 +374,7 @@ struct SettingsView: View {
         case .autoplay: return appState.autoplayQueue ? "Autoplay Is On" : "Autoplay Is Off"
         case .stillWatching: return "Still Watching?"
         case .allowHDR: return "High Dynamic Range"
+        case .levelVolume: return appState.levelsVolume ? "Volume Is Level" : "Volume Is Original"
         case .tvCode: return "Phone as Remote"
         case .diagnostics: return "Diagnostics"
         }
@@ -392,6 +407,8 @@ struct SettingsView: View {
         case .stillWatching:
             return StillWatchingPicker.detail
         case .allowHDR: return HDRPicker.detail
+        case .levelVolume:
+            return "Plays every video at a similar volume, without changing its dynamics."
         case .tvCode:
             return "Use the YouTube app on a phone to pick videos and control playback here. Pairing does not sign you in."
         case .diagnostics:

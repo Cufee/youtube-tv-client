@@ -627,7 +627,7 @@ final class HLSQualityTests: XCTestCase {
             ])
             return stream
         }
-        let (app, engine, player) = try makeApp(RenewingResolver(measured(-20, -17), measured(-13, -13)))
+        let (app, engine, player) = try makeApp(RenewingResolver(measured(-17, -14), measured(-10, -10)))
         defer { app.exitPlayback() }
         func waitForEnglish(_ state: String) async throws {
             try await waitFor(state) {
@@ -637,15 +637,19 @@ final class HLSQualityTests: XCTestCase {
         }
         app.startPlayback(video: video)
         try await waitForEnglish("English")
-        XCTAssertEqual(player.volume, 0.708, accuracy: 0.001, "-20 LUFS needs -3 dB")
+        XCTAssertEqual(player.volume, 0.708, accuracy: 0.001, "-17 LUFS needs -3 dB")
         engine.selectAudioTrack(id: try XCTUnwrap(engine.snapshot.audioTracks.first { $0.languageCode == "es" }).id)
-        XCTAssertEqual(player.volume, 0.501, accuracy: 0.001, "-17 LUFS needs -6 dB")
+        XCTAssertEqual(player.volume, 0.501, accuracy: 0.001, "-14 LUFS needs -6 dB")
+        app.setLevelsVolume(false)
+        XCTAssertEqual(player.volume, 1, "Off plays the original sound")
+        app.setLevelsVolume(true)
+        XCTAssertEqual(player.volume, 0.501, accuracy: 0.001)
         app.retryPlayback(explicitStartPosition: 2)
         try await waitForEnglish("English after Retry")
         XCTAssertEqual(player.volume, 0.708, accuracy: 0.001)
         app.startPlayback(video: video)
         try await waitForEnglish("the same video opened again")
-        XCTAssertEqual(player.volume, 0.316, accuracy: 0.001, "-13 LUFS needs -10 dB")
+        XCTAssertEqual(player.volume, 0.316, accuracy: 0.001, "-10 LUFS needs -10 dB")
     }
 
     func testChangedLadderPrefersExactChoiceThenSameResolutionThenNextLowerStep() {

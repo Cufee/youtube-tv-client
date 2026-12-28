@@ -559,6 +559,13 @@ public struct ResolvedStream: Equatable, Codable, Sendable {
     public var audioFallbackLanguages: [String] = []
     public var separateAudio: [MPVSeparateAudio] = []
     var loudness = AudioLoudness()
+    /// Where the app can read an audio track by itself.
+    func audioSource(_ track: String) -> LoudnessScan.Source? {
+        // Core reads for the player and the app in one session. Anything else would ask YouTube twice.
+        guard primaryFormat.url.host == "127.0.0.1" else { return nil }
+        if primaryFormat.isHLS { return .init(location: .rendition(track, master: primaryFormat.url), headers: primaryFormat.headers) }
+        return separateAudio.first { $0.label == track }.map { .init(location: .file($0.url), headers: primaryFormat.headers) }
+    }
     struct PrimedFiles: Equatable, Sendable {
         let video: URL
         let audio: URL

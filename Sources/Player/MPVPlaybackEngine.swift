@@ -4,6 +4,9 @@ import Foundation
 import MediaPlayer
 import QuartzCore
 import TVPlayerKit
+#if os(macOS)
+import TVPlayerSound
+#endif
 import VideoToolbox
 
 #if canImport(Libmpv)
@@ -98,12 +101,19 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     private var embeddedCaptionTracks: [PlaybackCaptionTrack] = []
     private var embeddedCaptionIDs: [String: String] = [:]
     private var loudness = AudioLoudness()
+    #if os(macOS)
+    private lazy var gain = PlaybackGain { [weak self] in
+        // Another player may be the one heard.
+        if self?.isPreparing == false { MPVSound.level.set(decibels: $0) }
+    }
+    #else
     /// mpv keeps it when it opens another file or sound output.
     private lazy var gain = PlaybackGain { [weak self] in
         guard let mpv = self?.mpv else { return }
         var gain = $0
         mpv_set_property(mpv, "volume-gain", MPV_FORMAT_DOUBLE, &gain)
     }
+    #endif
     private var separateAudioOptions: [MPVSeparateAudio] = []
     /// The separate audio file load() opens: the one last heard, so a quality reload keeps it.
     private var separateAudioChoiceID: String?
@@ -688,6 +698,9 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         // mpv's Core Audio output can't open on current macOS, and leaves a listener on freed memory that
         // crashes the app at the next change of output.
         setOption(handle, "ao", "avfoundation")
+        // The limiter only takes floating point.
+        setOption(handle, "audio-format", "float")
+        MPVSound.start()
         #endif
 
         let status = mpv_initialize(handle)

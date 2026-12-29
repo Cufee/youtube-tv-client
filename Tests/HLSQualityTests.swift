@@ -364,7 +364,7 @@ final class HLSQualityTests: XCTestCase {
             defer { engine.stop(); surface.removeFromSuperview() }
             let before = try await mediaRequests()
             if preparing {
-                engine.nextPreparedPlayer = PreparedAVPlayer(stream: stream(url), startPosition: 61)
+                engine.nextPreparedPlayer = PreparedAVPlayer(stream: stream(url), startPosition: 61, levelsVolume: true)
             }
             engine.load(url: url, startPosition: 61, title: "Resume", channel: "Test", qualityLabel: "Auto",
                         shouldStartPaused: { true })

@@ -4,10 +4,11 @@ import Libavformat
 import Libavutil
 import TVPlayerKit
 
-/// Reads a whole audio track beside playback for its loudness and highest peak.
+/// Reads an audio track beside playback for its loudness and highest peak.
 ///
-/// It asks for one piece of about ten seconds of sound at a time, at most one a second, and only while
-/// playback has enough buffered. After a failed request it gives up instead of asking again.
+/// It asks for one piece of about ten seconds of sound at a time, and only while playback has enough buffered.
+/// For a peak it needs the whole track, at most one piece a second. With a limiter it only needs the loudness, and
+/// soon, so it reads a few pieces. After a failed request it stops instead of asking again.
 final class LoudnessScan: @unchecked Sendable {
     struct Source: Equatable, Sendable {
         enum Location: Equatable, Sendable {
@@ -26,6 +27,12 @@ final class LoudnessScan: @unchecked Sendable {
         let peak: Double
     }
 
+    private struct Piece {
+        let url: URL
+        var range: Range<Int>?
+    }
+
+    private static let isWhole = !PlaybackLoudness.hasLimiter
     private static let chunk = 256 << 10
     private static let limit = 4 << 20
 
@@ -37,7 +44,7 @@ final class LoudnessScan: @unchecked Sendable {
     private var task: URLSessionDataTask?
     private var lastRequest = Date.distantPast
     /// What is still to be read, and the piece being decoded.
-    private var pieces: ArraySlice<URL> = []
+    private var pieces: ArraySlice<Piece> = []
     private var file: (url: URL, offset: Int, length: Int?)?
     private var data = Data()
     private var failed = false
@@ -85,11 +92,15 @@ final class LoudnessScan: @unchecked Sendable {
                   let lines = playlist(media),
                   let map = lines.first(where: { $0.hasPrefix("#EXT-X-MAP:") }),
                   let header = Self.attribute("URI", in: map).flatMap({ URL(string: $0, relativeTo: media) }) else { return false }
-            if lines.contains(where: { $0.hasPrefix("#EXT-X-BYTERANGE:") }) {
-                // Every range is of the one file that also holds the header.
-                file = (header, 0, nil)
+            // Every range is of the one file that also holds the header.
+            let ranges = lines.filter { $0.hasPrefix("#EXT-X-BYTERANGE:") }.compactMap(Self.range)
+            if let first = ranges.first {
+                if Self.isWhole { file = (header, 0, nil) } else {
+                    pieces = [Piece(url: header, range: 0..<first.lowerBound)] + Self.spread(ranges.map { Piece(url: header, range: $0) })[...]
+                }
             } else {
-                pieces = ([header] + lines.filter { !$0.hasPrefix("#") }.compactMap { URL(string: String($0), relativeTo: media) })[...]
+                let sound = lines.filter { !$0.hasPrefix("#") }.compactMap { URL(string: String($0), relativeTo: media).map { Piece(url: $0) } }
+                pieces = [Piece(url: header)] + (Self.isWhole ? sound : Self.spread(sound))[...]
             }
         }
         return true
@@ -105,10 +116,20 @@ final class LoudnessScan: @unchecked Sendable {
         return String(line[start..<end])
     }
 
+    private static func range(in line: Substring) -> Range<Int>? {
+        let numbers = line.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+        return numbers.count == 2 ? numbers[1]..<numbers[1] + numbers[0] : nil
+    }
+
+    /// Eight pieces from all over the track, as an intro says little about the rest.
+    private static func spread(_ pieces: [Piece]) -> [Piece] {
+        pieces.count <= 8 ? pieces : (0..<8).map { pieces[(2 * $0 + 1) * pieces.count / 16] }
+    }
+
     private func waitForTurn() -> Bool {
         condition.withLock {
             while !isCancelled {
-                let next = lastRequest.addingTimeInterval(1)
+                let next = lastRequest.addingTimeInterval(Self.isWhole ? 1 : 0)
                 if !isAllowed { condition.wait() } else if next > .now { condition.wait(until: next) } else { break }
             }
             lastRequest = .now
@@ -140,11 +161,12 @@ final class LoudnessScan: @unchecked Sendable {
     /// The next piece of the track; nil at its end.
     private func nextPiece() -> Data? {
         if let next = pieces.first {
-            guard waitForTurn(), let piece = get(next) else { failed = true; return nil }
+            guard waitForTurn(), let piece = get(next.url, range: next.range) else { failed = true; pieces = []; return nil }
             pieces.removeFirst()
             return piece.data
         }
-        guard let file, file.offset < file.length ?? .max else { return nil }
+        // Without its index, a file can only be read from the start. Its first minute has to do.
+        guard let file, !failed, file.offset < min(file.length ?? .max, Self.isWhole ? .max : 4 * Self.chunk) else { return nil }
         guard waitForTurn(), let piece = get(file.url, range: file.offset..<min(file.offset + Self.chunk, file.length ?? .max)),
               !piece.data.isEmpty,
               let length = piece.response.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last.flatMap({ Int($0) }) else {
@@ -216,7 +238,7 @@ final class LoudnessScan: @unchecked Sendable {
                 samples.withUnsafeBufferPointer { meter?.add($0) }
             }
         }
-        guard !failed, status == endOfFile, let loudness = meter?.integrated, let peak = meter?.truePeak else { return nil }
+        guard !Self.isWhole || !failed && status == endOfFile, let loudness = meter?.integrated, let peak = meter?.truePeak else { return nil }
         return Result(loudness: loudness, peak: peak)
     }
 }

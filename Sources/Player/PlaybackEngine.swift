@@ -5,6 +5,9 @@ import MediaAccessibility
 import MediaPlayer
 import SwiftUI
 import TVPlayerKit
+#if os(macOS)
+import TVPlayerSound
+#endif
 import VideoToolbox
 import YouTubeTVKit
 
@@ -491,8 +494,14 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     private var loudness = AudioLoudness()
     /// The playing track's name in the playlist, or until that is known, the languages asked for.
     private var playingAudio: (name: String?, languages: [String]) = (nil, [])
+    #if os(macOS)
+    /// Every item of a video shares it, through quality changes, renewals and sound outputs.
+    private var level = SoundLevel()
+    private lazy var gain = PlaybackGain { [weak self] in self?.level.set(decibels: $0) }
+    #else
     /// The player keeps it through quality changes, renewals and sound outputs. Above 1 it amplifies.
     private lazy var gain = PlaybackGain { [weak self] in self?.player.volume = Float(pow(10, $0 / 20)) }
+    #endif
     var nextAudioLanguage: String?
     var nextQualityLabel: String?
     private var legibleGroup: AVMediaSelectionGroup?
@@ -697,6 +706,9 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         let warmed = prepared?.take()
         if let warmed {
             replacePlayer(with: warmed)
+            #if os(macOS)
+            if let prepared { level = prepared.level }
+            #endif
         } else if mediaServicesWereReset {
             replacePlayer(with: AVPlayer())
             PlaybackPlatform.setPlaybackCategory()
@@ -722,6 +734,9 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
             ProfileTrace.event("adopt")
         } else {
             item = PreparedAVPlayer.makeItem(url: url, headers: headers, asset: asset)
+            #if os(macOS)
+            level.apply(to: item)
+            #endif
             PreparedAVPlayer.configureAudio(player, preferred: nextAudioLanguage, fallback: audioFallbackLanguages)
         }
         applyLoudness(track: nil, languages: [nextAudioLanguage, PlaybackAudioTrack.appLanguage].compactMap { $0 } + audioFallbackLanguages)
@@ -1107,7 +1122,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     }
 
     public var hasSpareBuffer: Bool {
-        snapshot.bufferedSeconds >= min(snapshot.positionSeconds + 10, snapshot.durationSeconds - 1)
+        snapshot.bufferedSeconds >= min(snapshot.positionSeconds + (PlaybackLoudness.hasLimiter ? 2 : 10), snapshot.durationSeconds - 1)
     }
 
     /// Rebuilds the track list and re-applies the user's choice (or mirrors AVFoundation's automatic pick).
@@ -1342,6 +1357,9 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         default: return
         }
         let item = AVPlayerItem(asset: asset)
+        #if os(macOS)
+        level.apply(to: item)
+        #endif
         let time = player.currentItem?.currentTime().seconds ?? snapshot.positionSeconds
         let position = pendingSeekSeconds ?? (isSeekInFlight ? snapshot.positionSeconds : nil)
             ?? heldPositionSeconds ?? (time.isFinite ? time : snapshot.positionSeconds)

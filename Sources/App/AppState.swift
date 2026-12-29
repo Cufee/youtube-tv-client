@@ -1926,7 +1926,7 @@ public final class AppState {
             video: video, accountID: activeAccount?.id, accountGeneration: accountGeneration, owner: owner,
             resolver: streamResolver, progress: progressEngine,
             accountPlace: activeAccount == nil ? nil : accountPlaces[video.id],
-            explicitStart: start, displayedProgress: progressByVideoID[video.id], allowHDR: allowHDR
+            explicitStart: start, displayedProgress: progressByVideoID[video.id], allowHDR: allowHDR, levelsVolume: levelsVolume
         )
         ProfileTrace.event("preparing")
         return true
@@ -2335,12 +2335,11 @@ public final class AppState {
 
     private func updateVolume(gliding: Bool = false) {
         var playing = levelsVolume ? loudness ?? AudioLoudness() : AudioLoudness()
-        // A progressive file's one track is the video's own, whatever dubs the other formats offer.
-        if let format = activeStream?.primaryFormat, !format.isHLS, !format.id.hasPrefix("codec-") { playing.tracks = [] }
+        if let format = activeStream?.primaryFormat { playing = playing.playing(format) }
         playbackEngine.setLoudness(playing, gliding: gliding)
     }
 
-    /// YouTube gives no peak, which a raise needs, and no loudness for some videos.
+    /// YouTube gives no peak, which a raise without a limiter needs, and no loudness for some videos.
     private func measureLoudness(_ snap: PlaybackSnapshot) {
         guard !isResolvingPlayback, let video = activeVideo, !video.isLive, let stream = activeStream, let loudness,
               let track = playbackEngine.playingLoudness, loudness.isWorthMeasuring(track) else {

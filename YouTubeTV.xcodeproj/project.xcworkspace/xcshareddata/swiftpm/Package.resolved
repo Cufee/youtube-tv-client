@@ -15,7 +15,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Cufee/tv-kit.git",
       "state" : {
-        "revision" : "5c8826ffe378db692306dd4677ca9ca90d0f0e98"
+        "revision" : "a4435532914645bd8099a61ab8756b57cb30cc25"
       }
     },
     {
@@ -23,8 +23,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Cufee/youtube-tv-apple.git",
       "state" : {
-        "revision" : "9482378fe7071aef904059174e95a80f12713fa0",
-        "version" : "0.15.1"
+        "revision" : "3fc8df3ccb764ef5d740565a9f7c0e69c3c89c82",
+        "version" : "0.15.2"
       }
     }
   ],

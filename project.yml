@@ -17,10 +17,10 @@ settings:
 packages:
   TVUIKit:
     url: https://github.com/Cufee/tv-kit.git
-    revision: 5c8826ffe378db692306dd4677ca9ca90d0f0e98
+    revision: a4435532914645bd8099a61ab8756b57cb30cc25
   YouTubeTVKit:
     url: https://github.com/Cufee/youtube-tv-apple.git
-    exactVersion: "0.15.1"
+    exactVersion: "0.15.2"
   MPVKit:
     url: https://github.com/mpvkit/MPVKit
     exactVersion: "1.1.0-n9.0.2"
@@ -63,6 +63,9 @@ targets:
   YouTubeTVMac:
     templates: [Client]
     platform: macOS
+    dependencies:
+      - package: TVUIKit
+        product: TVPlayerSound
     sources:
       - path: Sources/MacResources
         buildPhase: resources

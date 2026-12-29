@@ -129,7 +129,16 @@ public actor LocalDeviceProgressStore {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             if let decoded = try? decoder.decode([String: [String: WatchProgressRecord]].self, from: data) {
-                self.recordsByAccount = decoded
+                // Videos cast from a phone were once saved with their ID as the title.
+                self.recordsByAccount = decoded.mapValues { records in
+                    records.mapValues { record in
+                        guard record.title == record.videoID else { return record }
+                        var unnamed = record
+                        unnamed.title = ""
+                        unnamed.channelTitle = ""
+                        return unnamed
+                    }
+                }
             }
         }
         if let url = Self.accountPlacesURL(beside: fileURL), let data = try? Data(contentsOf: url),
@@ -178,6 +187,14 @@ public actor LocalDeviceProgressStore {
         bucket[record.videoID] = record
         recordsByAccount[record.accountID] = bucket
         persist()
+    }
+
+    fileprivate func name(accountID: String, video: YouTubeVideo) {
+        guard var saved = recordsByAccount[accountID]?[video.id], saved.title.isEmpty else { return }
+        saved.title = video.title
+        saved.channelTitle = video.channelTitle
+        if !video.channelID.isEmpty { saved.channelID = video.channelID }
+        save(saved)
     }
 
     /// Keep the last actual position. Reading and replacing it in one store operation
@@ -323,6 +340,11 @@ public actor WatchProgressEngine {
     }
 
     /// Starts tracking a new video session. Atomically flushes any previous active session first.
+    /// Gives a place saved without a title the title and channel of its video.
+    public func nameSavedVideo(_ video: YouTubeVideo, accountID: String) async {
+        await localStore.name(accountID: accountID, video: video)
+    }
+
     /// Gives the video being watched its title and channel once they are known: one opened by
     /// a link starts with only its ID. The places saved from then on carry them.
     public func nameSessionVideo(_ video: YouTubeVideo) {

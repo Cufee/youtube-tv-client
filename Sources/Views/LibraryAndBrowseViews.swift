@@ -1034,7 +1034,8 @@ private struct VideoDetailPage: View {
         return effectiveChapters.isEmpty ? text : VideoCaption.descriptionWithoutChapterLines(text)
     }
 
-    private var resolvedChannel: YouTubeChannel? { resolvedVideo.channel }
+    /// The uploader, which is one of the channels of a shared video.
+    private var resolvedChannel: YouTubeChannel? { videoContext?.owner ?? resolvedVideo.channel }
 
     private var playbackQueue: PlaybackQueue {
         let related = relatedState.items
@@ -1114,11 +1115,11 @@ private struct VideoDetailPage: View {
                     .pageLine()
 
                 let showsDuration = !video.isLive && video.durationSeconds > 0
-                let facts = ([resolvedChannel?.title ?? video.channelTitle] + VideoCaption.details(for: video)
-                    + (showsDuration ? [video.durationLabel] : []))
-                    .filter { !$0.isEmpty }
                 HStack(spacing: 14) {
-                    Text(facts.joined(separator: " · "))
+                    CaptionLine(
+                        names: video.channelTitle,
+                        facts: VideoCaption.details(for: video) + (showsDuration ? [video.durationLabel] : [])
+                    )
                     if video.isLive {
                         ArtworkBadge(text: "LIVE", background: Theme.youtubeRed)
                     }
@@ -1178,7 +1179,8 @@ private struct VideoDetailPage: View {
                 // The card's channel name shows at once; a signed-in feed may leave its ID to the
                 // video's page, which the button waits for only when pressed before it arrives.
                 if resolvedChannel != nil || !resolvedVideo.channelTitle.isEmpty {
-                    let channelTitle = resolvedVideo.channelTitle.isEmpty ? "Channel" : resolvedVideo.channelTitle
+                    let channelTitle = [resolvedChannel?.title, resolvedVideo.channelTitle].compactMap { $0 }
+                        .first { !$0.isEmpty } ?? "Channel"
                     Button {
                         if let channel = resolvedChannel {
                             selectedChannel = channel

@@ -183,10 +183,15 @@ struct MergedWatchHistory {
         var seen = Set<String>()
         var list = local.values.sorted {
             $0.updatedAt == $1.updatedAt ? $0.videoID < $1.videoID : $0.updatedAt > $1.updatedAt
-        }.map { record in
+        }.compactMap { record -> YouTubeVideo? in
+            if let card = cards[record.videoID] {
+                seen.insert(record.videoID)
+                return card
+            }
+            guard !record.title.isEmpty else { return nil }
             seen.insert(record.videoID)
-            return cards[record.videoID] ?? YouTubeVideo(
-                id: record.videoID, title: record.title.isEmpty ? record.videoID : record.title,
+            return YouTubeVideo(
+                id: record.videoID, title: record.title,
                 channelID: record.channelID ?? "", channelTitle: record.channelTitle,
                 thumbnailURL: record.thumbnailURL, bannerURL: record.thumbnailURL, durationSeconds: record.durationSeconds
             )

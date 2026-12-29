@@ -148,6 +148,25 @@ struct ArtworkBadge: View {
 
 // MARK: - Video Card (bare artwork + system .borderless focus lift, zero glass on content)
 
+/// "Channel · 1.4M views · 2 days ago" on one line. Only the channel names shorten to fit.
+struct CaptionLine: View {
+    let names: String
+    let facts: [String]
+
+    var body: some View {
+        let facts = facts.joined(separator: " · ")
+        HStack(spacing: 0) {
+            Text(names)
+            if !facts.isEmpty {
+                Text(names.isEmpty ? facts : " · " + facts).layoutPriority(1)
+            }
+        }
+        .lineLimit(1)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel([names, facts].filter { !$0.isEmpty }.joined(separator: " · "))
+    }
+}
+
 struct VideoCardLabel: View {
     let video: YouTubeVideo
     var progress: WatchProgressRecord? = nil
@@ -192,16 +211,12 @@ struct VideoCardLabel: View {
                     .lineLimit(2, reservesSpace: true)
                     .multilineTextAlignment(.leading)
 
-                // The fullest line that fits; a long channel name drops the view count, not the age.
-                let lines = VideoCaption.lines(for: video, progress: progress, showsChannel: showsChannel)
-                ViewThatFits(in: .horizontal) {
-                    ForEach(lines, id: \.self) { line in
-                        Text(line)
-                    }
-                }
+                CaptionLine(
+                    names: showsChannel ? video.channelTitle : "",
+                    facts: progress.map { [$0.remainingLabel] } ?? VideoCaption.details(for: video)
+                )
                 .font(Theme.cardSubtitle)
                 .foregroundStyle(Theme.textSecondary)
-                .lineLimit(1)
             }
         }
         .overlay(alignment: .topLeading) {

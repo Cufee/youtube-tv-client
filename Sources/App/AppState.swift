@@ -352,6 +352,7 @@ public final class AppState {
     public var progressByVideoID: [String: WatchProgressRecord] = [:]
     /// Every place saved on this device for the viewer, finished videos included.
     @ObservationIgnored private var savedPlaces: [WatchProgressRecord] = []
+    @ObservationIgnored private var askedNames: Set<String> = []
     /// The place YouTube has for the active account in each video its pages have shown, this run
     /// and the ones before it: they are kept on the device with the places saved here.
     private var accountPlaces = AccountPlaces()
@@ -620,7 +621,7 @@ public final class AppState {
         // Launch argument for QA against YouTube itself: `--play <video id>` starts that video.
         if let playIdx = args.firstIndex(of: "--play"), args.indices.contains(playIdx + 1) {
             let videoID = args[playIdx + 1]
-            startPlayback(video: YouTubeVideo(id: videoID, title: videoID, channelTitle: ""))
+            startPlayback(video: unnamedVideo(id: videoID))
         }
 
         await refreshAllShelves()
@@ -675,6 +676,7 @@ public final class AppState {
         let saved = await progressEngine.savedPlaces(accountID: viewer ?? "guest")
         guard generation == accountGeneration, viewer == activeAccount?.id, !isChangingAccount else { return }
         showPlaces(saved: saved)
+        Task { await nameSavedVideos() }
     }
 
     /// One line for Settings, under the account: whether what plays here reaches the account's
@@ -1733,8 +1735,9 @@ public final class AppState {
             rememberAccess(in: videos)
             return videos.filter { $0.id != video.id }
         }
-        if let owner = YouTubeTVMapping.owner(metadata: record, details: details) { resolvedChannels[video.id] = owner }
-        return VideoContext(video: enriched, rating: details?.rating, relatedVideos: related)
+        let owner = YouTubeTVMapping.owner(metadata: record, details: details)
+        if let owner { resolvedChannels[video.id] = owner }
+        return VideoContext(video: enriched, owner: owner, rating: details?.rating, relatedVideos: related)
     }
 
     func channelPage(for channel: YouTubeChannel) async throws -> ChannelPage {
@@ -2950,7 +2953,7 @@ public final class AppState {
         }
     }
 
-    private func play(_ link: WatchLink) async {
+    func play(_ link: WatchLink) async {
         let id = link.videoID
         // A card can show a video this run has not loaded. One the viewer has started is among
         // the saved places.
@@ -2961,20 +2964,46 @@ public final class AppState {
             linkedVideoID = id
             return
         }
-        // Any other starts at once with only its ID and thumbnail, and is named when YouTube answers.
-        let thumbnail = PublicYouTubeBrowseClient.standardYouTubeThumbnail(videoID: id, hd: false)
-        startPlayback(
-            video: YouTubeVideo(id: id, title: "", channelTitle: "", thumbnailURL: thumbnail),
-            explicitStartPosition: link.startSeconds
-        )
+        startPlayback(video: unnamedVideo(id: id), explicitStartPosition: link.startSeconds)
         linkedVideoID = id
-        let cpn = activePlaybackCPN
+        await nameVideo(id: id)
+    }
+
+    /// A video of which only the ID is known. It has its thumbnail, and its title once YouTube
+    /// answers.
+    private func unnamedVideo(id: String) -> YouTubeVideo {
+        let thumbnail = PublicYouTubeBrowseClient.standardYouTubeThumbnail(videoID: id, hd: false)
+        return YouTubeVideo(id: id, title: "", channelTitle: "", thumbnailURL: thumbnail)
+    }
+
+    /// Names an unnamed video where it plays or waits in the queue, unless playback named it first.
+    private func nameVideo(id: String) async {
         guard let metadata = try? await youTubeTV.videoMetadata(id: id, parts: [.player]),
-              activePlaybackCPN == cpn, let current = activeVideo, current.id == id, current.title.isEmpty else { return }
-        let named = YouTubeTVMapping.enriched(current, metadata: metadata)
+              let video = ([activeVideo].compactMap { $0 } + activeQueue).first(where: { $0.id == id && $0.title.isEmpty })
+        else { return }
+        let named = YouTubeTVMapping.enriched(video, metadata: metadata)
         guard !named.title.isEmpty else { return }
-        setPlayingVideo(named)
-        await progressEngine.nameSessionVideo(named)
+        if activeVideo?.id == id {
+            setPlayingVideo(named)
+            await progressEngine.nameSessionVideo(named)
+        } else {
+            for index in activeQueue.indices where activeQueue[index].id == id { activeQueue[index] = named }
+            // Only a video with a known length is prepared.
+            if playbackStage == .playback { prepareNextInQueue() }
+        }
+    }
+
+    /// Names the places saved without a title. Each is asked for once.
+    private func nameSavedVideos() async {
+        var named = false
+        for place in savedPlaces where place.title.isEmpty && askedNames.insert(place.videoID).inserted {
+            guard let metadata = try? await youTubeTV.videoMetadata(id: place.videoID, parts: [.player]) else { continue }
+            let video = YouTubeTVMapping.enriched(unnamedVideo(id: place.videoID), metadata: metadata)
+            guard !video.title.isEmpty else { continue }
+            await progressEngine.nameSavedVideo(video, accountID: place.accountID)
+            named = true
+        }
+        if named { await refreshSavedPlaces() }
     }
 
     /// The place the video now playing has reached, once it has one.
@@ -3128,7 +3157,8 @@ public final class AppState {
         case .setPlaylist(let videoID, let currentTime, let listID):
             guard !videoID.isEmpty, isAvailable(videoID) else { return }
             recordRemoteEvent(RecordedRemoteEvent(channel: "Lounge", name: "setPlaylist"))
-            let video = lookupKnownVideo(id: videoID) ?? YouTubeVideo(id: videoID, title: videoID, channelTitle: "YouTube")
+            let video = lookupKnownVideo(id: videoID) ?? unnamedVideo(id: videoID)
+            defer { if video.title.isEmpty { Task { await nameVideo(id: videoID) } } }
             let playlist = listID.flatMap { $0.isEmpty ? nil : $0 }
             if playlist != loungeListID {
                 startPlayback(video: video, queue: .videos([video], listID: playlist), explicitStartPosition: currentTime)
@@ -3150,8 +3180,9 @@ public final class AppState {
             recordRemoteEvent(RecordedRemoteEvent(channel: "Lounge", name: "addVideo"))
             phoneQueueIDs.insert(videoID)
             if !activeQueue.contains(where: { $0.id == videoID }) {
-                let video = lookupKnownVideo(id: videoID) ?? YouTubeVideo(id: videoID, title: videoID, channelTitle: "YouTube")
+                let video = lookupKnownVideo(id: videoID) ?? unnamedVideo(id: videoID)
                 activeQueue.append(video)
+                if video.title.isEmpty { Task { await nameVideo(id: videoID) } }
                 if playbackStage == .playback { prepareNextInQueue() }
             }
 

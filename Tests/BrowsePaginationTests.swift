@@ -374,6 +374,60 @@ final class BrowsePaginationTests: XCTestCase {
         XCTAssertEqual(missing.videos, [])
     }
 
+    @MainActor func testVideosKnownOnlyByTheirIDGetTheirNames() async throws {
+        StubYouTubeProtocol.respond { path, body in
+            guard path.hasSuffix("/player"), let id = body["videoId"] as? String else { return nil }
+            return ["playabilityStatus": ["status": "OK"],
+                    "videoDetails": ["videoId": id, "title": "Title of \(id)", "channelId": "UCowner", "author": "Owner"]]
+        }
+        let state = stubbedApp()
+        let playing = YouTubeVideo(id: "playing", title: "Playing", channelTitle: "Owner")
+        state.activeVideo = playing
+        state.activeQueue = [playing]
+        state.handleLoungeCommand(.addVideo(videoID: "cast"))
+        XCTAssertEqual(state.activeQueue.map(\.title), ["Playing", ""])
+
+        let id = "saved"
+        await state.progressEngine.clearAccountProgress(accountID: "guest")
+        let unnamed = YouTubeVideo(id: id, title: "", channelTitle: "")
+        await state.progressEngine.beginSession(accountID: "guest", video: unnamed, startPosition: 60, duration: 600)
+        await state.progressEngine.recordPause(position: 60, duration: 600)
+        await state.refreshContinueWatchingOnly()
+        XCTAssertFalse(state.continueWatching.contains { $0.videoID == id }, "Not shown before it has a title")
+        for _ in 0..<200 where state.activeQueue.last?.title == "" || !state.continueWatching.contains(where: { $0.videoID == id }) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(state.activeQueue.last?.title, "Title of cast")
+        XCTAssertEqual(state.activeQueue.last?.channelTitle, "Owner")
+        let saved = try XCTUnwrap(state.continueWatching.first { $0.videoID == id })
+        XCTAssertEqual(saved.title, "Title of \(id)")
+        XCTAssertEqual(saved.channelID, "UCowner")
+        XCTAssertEqual(saved.positionSeconds, 60)
+        await state.progressEngine.clearAccountProgress(accountID: "guest")
+
+        // Playback cannot start here, so its answer names nothing.
+        state.setSponsorBlockEnabled(false)
+        defer { state.exitPlayback() }
+        await state.play(WatchLink(videoID: "l1nkedVideo"))
+        XCTAssertEqual(state.activeVideo?.title, "Title of l1nkedVideo")
+    }
+
+    func testAnIDSavedAsATitleIsForgotten() async {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        for (id, title) in [("6UrZJK4yIgk", "6UrZJK4yIgk"), ("named", "YouTube Rewind")] {
+            await LocalDeviceProgressStore(fileURL: file).save(WatchProgressRecord(
+                accountID: "guest", videoID: id, title: title, channelTitle: "YouTube", positionSeconds: 60, durationSeconds: 600,
+                isCompleted: false, origin: .localDeviceOnly
+            ))
+        }
+        let store = LocalDeviceProgressStore(fileURL: file)
+        let cast = await store.progress(accountID: "guest", videoID: "6UrZJK4yIgk")
+        XCTAssertEqual([cast?.title, cast?.channelTitle], ["", ""])
+        let named = await store.progress(accountID: "guest", videoID: "named")
+        XCTAssertEqual([named?.title, named?.channelTitle], ["YouTube Rewind", "YouTube"])
+    }
+
     @MainActor func testPartialVideoAndRelatedResponsesKeepKnownFields() async throws {
         let app = stubbedApp()
         let card = YouTubeVideo(id: "fixture_001", title: "Known", channelID: "UCknown", channelTitle: "Saved",
@@ -410,6 +464,11 @@ final class BrowsePaginationTests: XCTestCase {
         XCTAssertEqual(updated.video.viewCountLabel, card.viewCountLabel)
         XCTAssertEqual(updated.video.chapters.map(\.startSeconds), [0, 90, 300])
         XCTAssertEqual(updated.video.durationSeconds, 425)
+        let shared = YouTubeVideo(id: card.id, title: "Shared", channelTitle: "New owner and Guest")
+        let sharedContext = try await app.videoContext(for: shared)
+        XCTAssertEqual(sharedContext.video.channelTitle, "New owner and Guest", "The player names only the uploader")
+        XCTAssertEqual(sharedContext.owner?.title, "New owner")
+        XCTAssertEqual(sharedContext.owner?.id, "UCnew")
         StubYouTubeProtocol.respond { _, _ in nil }
         let confirmed = await app.channel(for: unknownOwner)
         XCTAssertEqual(confirmed?.id, "UCnew")

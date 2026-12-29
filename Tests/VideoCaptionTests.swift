@@ -59,21 +59,9 @@ final class VideoCaptionTests: XCTestCase {
         XCTAssertEqual(VideoCaption.age("", now: now), "")
     }
 
-    func testCaptionOffersAShorterLineThatKeepsTheAge() {
-        let full = video(views: "1420K views", published: "2026-11-18")
-        XCTAssertEqual(
-            VideoCaption.lines(for: full, now: now),
-            ["Alpine Frame · 1.4M views · 2 weeks ago", "Alpine Frame · 2 weeks ago"]
-        )
-        // A channel's own page drops the channel and has nothing shorter to fall back to.
-        XCTAssertEqual(VideoCaption.lines(for: full, showsChannel: false, now: now), ["1.4M views · 2 weeks ago"])
-        // Live: there is no age, so the count is what stays.
-        XCTAssertEqual(
-            VideoCaption.lines(for: video(views: "2.1K watching", published: ""), now: now),
-            ["Alpine Frame · 2.1K watching"]
-        )
-        XCTAssertEqual(VideoCaption.lines(for: video(views: "", published: ""), now: now), ["Alpine Frame"])
-        XCTAssertEqual(VideoCaption.details(for: full, now: now), ["1.4M views", "2 weeks ago"])
+    func testDetailsLeaveOutWhatIsMissing() {
+        XCTAssertEqual(VideoCaption.details(for: video(views: "1420K views", published: "2026-11-18"), now: now), ["1.4M views", "2 weeks ago"])
+        XCTAssertEqual(VideoCaption.details(for: video(views: "2.1K watching", published: ""), now: now), ["2.1K watching"])
     }
 
     @MainActor

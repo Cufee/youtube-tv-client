@@ -86,11 +86,14 @@ enum YouTubeTVMapping {
         let channel = owner(metadata: metadata, details: details)
         let channelID = channel?.id ?? known.channelID
         let sameOwner = known.channelID.isEmpty || channelID == known.channelID
+        let ownerTitle = text(metadata?.channelTitle, channel?.title)
+        // The player names only the uploader of a video that several channels share.
+        let knownNames = sameOwner && ownerTitle.map(known.channelTitle.contains) ?? true ? known.channelTitle : nil
         let chapters = metadata?.chapters.map(chapter) ?? []
         var result = YouTubeVideo(
             id: known.id, title: text(metadata?.title, details?.title) ?? known.title,
             channelID: channelID,
-            channelTitle: text(metadata?.channelTitle, channel?.title, sameOwner ? known.channelTitle : nil) ?? "",
+            channelTitle: text(knownNames, ownerTitle) ?? "",
             channelAvatarURL: channel?.avatarURL ?? (sameOwner ? known.channelAvatarURL : nil),
             descriptionText: text(metadata?.description) ?? known.descriptionText,
             thumbnailURL: metadata.flatMap { image($0.thumbnails) } ?? known.thumbnailURL,

@@ -4,27 +4,7 @@ import Foundation
 /// "1.4M views" and "2 days ago"; the Data API sends an ISO date and other sources send counts such as
 /// "1420K views", so both are normalised here, in one place.
 enum VideoCaption {
-    /// The caption's one line, fullest first: "Channel · 1.4M views · 2 days ago", then without the
-    /// view count. The card shows the first that fits.
-    static func lines(
-        for video: YouTubeVideo,
-        progress: WatchProgressRecord? = nil,
-        showsChannel: Bool = true,
-        now: Date = Date()
-    ) -> [String] {
-        let channel = showsChannel ? video.channelTitle.trimmingCharacters(in: .whitespacesAndNewlines) : ""
-        if let progress {
-            return [join([channel, progress.remainingLabel])]
-        }
-        let views = views(video.viewCountLabel)
-        let age = age(video.publishedLabel, now: now)
-        let full = join([channel, views, age])
-        // Without a channel there is nothing to give up: the line is already short.
-        let short = join(channel.isEmpty ? [views, age] : [channel, age.isEmpty ? views : age])
-        return full == short ? [full] : [full, short]
-    }
-
-    /// The count and age without the channel, for places that show the channel separately.
+    /// The view count and age: "1.4M views", "2 days ago".
     static func details(for video: YouTubeVideo, now: Date = Date()) -> [String] {
         [views(video.viewCountLabel), age(video.publishedLabel, now: now)].filter { !$0.isEmpty }
     }
@@ -90,9 +70,5 @@ enum VideoCaption {
             .joined(separator: "\n")
             .replacing(#/\n{3,}/#, with: "\n\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private static func join(_ parts: [String]) -> String {
-        parts.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 }

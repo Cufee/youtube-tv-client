@@ -294,6 +294,7 @@ public struct PublicBrowsePage: Equatable, Sendable {
 
 struct VideoContext {
     let video: YouTubeVideo
+    let owner: YouTubeChannel?
     let rating: YouTubeTVRating?
     /// A failed listing is retryable even if the video itself loaded.
     let relatedVideos: [YouTubeVideo]?
@@ -771,10 +772,11 @@ public struct WatchProgressRecord: Identifiable, Hashable, Codable, Sendable {
     public var id: String { "\(accountID)::\(videoID)" }
     public let accountID: String
     public let videoID: String
-    public let title: String
-    public let channelTitle: String
+    /// Empty until YouTube names a video that a link or a phone started by its ID.
+    public internal(set) var title: String
+    public internal(set) var channelTitle: String
     /// Optional so records saved before it existed still decode.
-    public let channelID: String?
+    public internal(set) var channelID: String?
     public let thumbnailURL: String?
     public let positionSeconds: Double
     public let durationSeconds: Double

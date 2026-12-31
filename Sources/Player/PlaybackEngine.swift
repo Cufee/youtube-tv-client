@@ -394,6 +394,8 @@ public protocol PlaybackEngine: AnyObject {
     func setLoudness(_ loudness: AudioLoudness, gliding: Bool)
     /// The audio track that plays, once known.
     var playingLoudness: AudioLoudness.Track? { get }
+    /// Whether a limiter holds the peaks of what plays, so that it can be raised past them.
+    var limitsPeaks: Bool { get }
     /// Whether enough is buffered for other requests not to hold playback up.
     var hasSpareBuffer: Bool { get }
     /// Resolver sidecar captions for the loaded video; merged with the item's embedded `.legible` options.
@@ -497,8 +499,19 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     #if os(macOS)
     /// Every item of a video shares it, through quality changes, renewals and sound outputs.
     private var level = SoundLevel()
-    private lazy var gain = PlaybackGain { [weak self] in self?.level.set(decibels: $0) }
+    private lazy var gain = PlaybackGain { [weak self] in
+        guard let self else { return }
+        // Only one of the two, or sound would be raised twice.
+        level.set(decibels: limitsPeaks ? $0 : 0)
+        player.volume = limitsPeaks ? 1 : Float(pow(10, $0 / 20))
+    }
+    public private(set) var limitsPeaks = true
+    /// The item with a tap that may still stop it.
+    private weak var tappedItem: AVPlayerItem?
+    private var outputObserver: NSObjectProtocol?
     #else
+    /// Whether tvOS lets a tap reach streamed sound isn't known.
+    public let limitsPeaks = false
     /// The player keeps it through quality changes, renewals and sound outputs. Above 1 it amplifies.
     private lazy var gain = PlaybackGain { [weak self] in self?.player.volume = Float(pow(10, $0 / 20)) }
     #endif
@@ -543,8 +556,12 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         clockWatchTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: StoppedClockWatch.interval)
+                self?.resumeStoppedByTap()
                 self?.restartStoppedClock()
             }
+        }
+        outputObserver = NotificationCenter.default.addObserver(forName: SoundOutput.didChange, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.outputChanged() }
         }
         #endif
     }
@@ -556,6 +573,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         stallWatchTask?.cancel()
         #if os(macOS)
         clockWatchTask?.cancel()
+        if let outputObserver { NotificationCenter.default.removeObserver(outputObserver) }
         #endif
         if let mediaResetObserver { NotificationCenter.default.removeObserver(mediaResetObserver) }
     }
@@ -631,6 +649,45 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     }
 
     #if os(macOS)
+    /// Has an item play through the limiter where the output can, and at the player's volume where it can't.
+    private func routeSound(of item: AVPlayerItem) {
+        let didLimit = limitsPeaks
+        limitsPeaks = SoundOutput.shared.takesTap
+        if limitsPeaks {
+            if item.audioMix == nil { level.apply(to: item) }
+            tappedItem = item
+        } else {
+            item.audioMix = nil
+        }
+        if limitsPeaks != didLimit { applyGain() }
+    }
+
+    private func outputChanged() {
+        guard let item = player.currentItem, SoundOutput.shared.takesTap != limitsPeaks else { return }
+        let place = player.currentTime()
+        routeSound(of: item)
+        resumeStoppedByTap()
+        // A paused item moves on a little with a new mix.
+        if playingIntent == false, item.status == .readyToPlay, !isSeekInFlight, pendingSeekSeconds == nil {
+            performPlayerSeek(to: place.seconds, notifySeekCallback: false)
+        }
+    }
+
+    /// A tap can stop the player without an error, also a moment after it was taken off. The video goes on without it.
+    private func resumeStoppedByTap() {
+        guard let item = player.currentItem, item === tappedItem, player.rate == 0, playingIntent == true,
+              item.status == .readyToPlay, !awaitingFixedItem, qualityTask == nil,
+              // At its end, a video stops by itself.
+              !(item.duration.seconds - player.currentTime().seconds < 0.5) else { return }
+        Task { await DiagnosticsTrace.shared.addNote("AVPlayer stopped by the limiter's tap") }
+        tappedItem = nil
+        if limitsPeaks {
+            SoundOutput.shared.tapFailed()
+            routeSound(of: item)
+        }
+        player.rate = desiredRate
+    }
+
     private func restartStoppedClock() {
         let position = player.currentTime().seconds
         guard clockWatch.needsRestart(position: position, saysPlaying: wantsToPlay && qualityTask == nil && player.timeControlStatus == .playing),
@@ -734,11 +791,11 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
             ProfileTrace.event("adopt")
         } else {
             item = PreparedAVPlayer.makeItem(url: url, headers: headers, asset: asset)
-            #if os(macOS)
-            level.apply(to: item)
-            #endif
             PreparedAVPlayer.configureAudio(player, preferred: nextAudioLanguage, fallback: audioFallbackLanguages)
         }
+        #if os(macOS)
+        routeSound(of: item)
+        #endif
         applyLoudness(track: nil, languages: [nextAudioLanguage, PlaybackAudioTrack.appLanguage].compactMap { $0 } + audioFallbackLanguages)
         nextAudioLanguage = nil
 
@@ -1109,7 +1166,11 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
 
     private func applyLoudness(track: String?, languages: [String]) {
         playingAudio = (track, languages)
-        gain.set(loudness.gain(for: playingLoudness))
+        applyGain()
+    }
+
+    private func applyGain(gliding: Bool = false) {
+        gain.set(loudness.gain(for: playingLoudness, limited: limitsPeaks), gliding: gliding, limited: limitsPeaks)
     }
 
     public var playingLoudness: AudioLoudness.Track? {
@@ -1118,11 +1179,11 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
 
     public func setLoudness(_ loudness: AudioLoudness, gliding: Bool) {
         self.loudness = loudness
-        gain.set(loudness.gain(for: playingLoudness), gliding: gliding)
+        applyGain(gliding: gliding)
     }
 
     public var hasSpareBuffer: Bool {
-        snapshot.bufferedSeconds >= min(snapshot.positionSeconds + (PlaybackLoudness.hasLimiter ? 2 : 10), snapshot.durationSeconds - 1)
+        snapshot.bufferedSeconds >= min(snapshot.positionSeconds + (limitsPeaks ? 2 : 10), snapshot.durationSeconds - 1)
     }
 
     /// Rebuilds the track list and re-applies the user's choice (or mirrors AVFoundation's automatic pick).
@@ -1358,7 +1419,7 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         }
         let item = AVPlayerItem(asset: asset)
         #if os(macOS)
-        level.apply(to: item)
+        routeSound(of: item)
         #endif
         let time = player.currentItem?.currentTime().seconds ?? snapshot.positionSeconds
         let position = pendingSeekSeconds ?? (isSeekInFlight ? snapshot.positionSeconds : nil)

@@ -235,13 +235,20 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     }
 
     private func applyLoudness(gliding: Bool = false) {
-        gain.set(loudness.gain(for: playingLoudness), gliding: gliding)
+        gain.set(loudness.gain(for: playingLoudness, limited: limitsPeaks), gliding: gliding, limited: limitsPeaks)
     }
 
     public func setLoudness(_ loudness: AudioLoudness, gliding: Bool) {
         self.loudness = loudness
         applyLoudness(gliding: gliding)
     }
+
+    #if os(macOS)
+    /// It limits before the sound reaches the system, whatever the output.
+    public let limitsPeaks = true
+    #else
+    public let limitsPeaks = false
+    #endif
 
     /// Of the three seconds `cache-secs` allows.
     public var hasSpareBuffer: Bool {

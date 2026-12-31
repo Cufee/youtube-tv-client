@@ -1760,18 +1760,24 @@ final class YouTubeTVTests: XCTestCase {
         ])
         let playback = YouTubeTVPlayback(videoID: "v", hlsManifest: master, formats: [], expiresAt: .distantFuture)
         var loudness = try XCTUnwrap(YouTubeTVStreamResolver.stream(from: playback)).loudness
-        func gain(_ name: String?, _ languages: [String] = []) -> Double { loudness.gain(for: loudness.track(name, languages: languages)) }
+        func gain(_ name: String?, _ languages: [String] = []) -> Double { loudness.gain(for: loudness.track(name, languages: languages), limited: false) }
         XCTAssertEqual(gain("English"), -7)
         XCTAssertEqual(gain(nil), -7, "The default track is first")
         XCTAssertEqual(gain(nil, ["it", "de"]), 0, "A quiet track isn't raised before its peak is known")
         XCTAssertEqual(gain("French"), 0)
-        XCTAssertEqual(loudness.tracks.map(loudness.isWorthMeasuring), [false, true, true])
+        XCTAssertEqual(loudness.tracks.map { loudness.isWorthMeasuring($0, limited: false) }, [false, true, true])
+        XCTAssertEqual(loudness.tracks.map { loudness.isWorthMeasuring($0, limited: true) }, [false, false, true])
+        XCTAssertEqual(loudness.tracks.map { loudness.gain(for: $0, limited: true) }, [-7, 10, 0])
+        var partly = loudness
+        partly.add(.init(loudness: -24, peak: nil), to: partly.tracks[2])
+        XCTAssertEqual(partly.gain(for: partly.tracks[2], limited: false), 0)
+        XCTAssertTrue(partly.isWorthMeasuring(partly.tracks[2], limited: false), "Without a limiter the peak is still missing")
 
         loudness.add(.init(loudness: -31, peak: -7), to: loudness.tracks[1])
         loudness.add(.init(loudness: -24, peak: -12), to: loudness.tracks[2])
         XCTAssertEqual(gain("German"), 6, "Its peak stops the raise at -1 dBTP")
         XCTAssertEqual(gain("French"), 4)
-        XCTAssertEqual(loudness.tracks.map(loudness.isWorthMeasuring), [false, false, false])
+        XCTAssertEqual(loudness.tracks.map { loudness.isWorthMeasuring($0, limited: false) }, [false, false, false])
     }
 
     @MainActor
@@ -1793,11 +1799,11 @@ final class YouTubeTVTests: XCTestCase {
         let file = URL(string: "\(fixtureBaseURL)/media/split-audio.mp4")!
         var scan: LoudnessScan?
         let result = await withCheckedContinuation { continuation in
-            scan = LoudnessScan(.init(location: .file(file), headers: [:])) { continuation.resume(returning: $0) }
+            scan = LoudnessScan(.init(location: .file(file), headers: [:]), isWhole: true) { continuation.resume(returning: $0) }
             scan?.setAllowed(true)
         }
         // A 440 Hz tone at an eighth of full scale, one channel heard from both speakers.
-        XCTAssertEqual(try XCTUnwrap(result).peak, -18.06, accuracy: 0.2)
+        XCTAssertEqual(try XCTUnwrap(result?.peak), -18.06, accuracy: 0.2)
         XCTAssertEqual(try XCTUnwrap(result).loudness, -18.8, accuracy: 0.2)
     }
 

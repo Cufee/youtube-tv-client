@@ -1,16 +1,6 @@
 import Foundation
 import TVPlayerKit
 
-extension PlaybackLoudness {
-    /// On the Mac, a limiter holds the peaks of raised sound. Whether tvOS lets it reach streamed sound isn't known,
-    /// so there a raise waits for the track's peak and stops at it.
-    #if os(macOS)
-    static let hasLimiter = true
-    #else
-    static let hasLimiter = false
-    #endif
-}
-
 /// The loudness of a video's audio tracks, and the one fixed gain it gives each.
 public struct AudioLoudness: Equatable, Sendable {
     public struct Track: Equatable, Sendable {
@@ -36,10 +26,10 @@ public struct AudioLoudness: Equatable, Sendable {
             ?? tracks.first
     }
 
-    /// In dB. A track of unknown loudness keeps its level.
-    func gain(for track: Track?) -> Double {
+    /// In dB. A track of unknown loudness keeps its level. Without a limiter, a raise waits for the track's peak and stops at it.
+    func gain(for track: Track?, limited: Bool) -> Double {
         guard let lufs = track?.lufs ?? video else { return 0 }
-        return PlaybackLoudness.hasLimiter ? PlaybackLoudness.gain(for: lufs) : PlaybackLoudness.gain(for: lufs, peak: track?.peak)
+        return limited ? PlaybackLoudness.gain(for: lufs) : PlaybackLoudness.gain(for: lufs, peak: track?.peak)
     }
 
     mutating func add(_ result: LoudnessScan.Result, to track: Track) {
@@ -50,9 +40,9 @@ public struct AudioLoudness: Equatable, Sendable {
     }
 
     /// Whether reading the track could change its gain by a decibel or more.
-    func isWorthMeasuring(_ track: Track) -> Bool {
+    func isWorthMeasuring(_ track: Track, limited: Bool) -> Bool {
         guard track.peak == nil else { return false }
-        return (track.lufs ?? video).map { !PlaybackLoudness.hasLimiter && PlaybackLoudness.target - $0 >= 1 } ?? true
+        return (track.lufs ?? video).map { !limited && PlaybackLoudness.target - $0 >= 1 } ?? true
     }
 
     /// A progressive file's one track is the video's own, whatever dubs the other formats offer.
@@ -78,8 +68,10 @@ final class PlaybackGain {
         current = target
     }
 
-    /// - Parameter gliding: For a change the viewer didn't ask for. Slow, unless it comes in the first seconds.
-    func set(_ gain: Double, gliding: Bool = false) {
+    /// - Parameters:
+    ///   - gliding: For a change the viewer didn't ask for.
+    ///   - limited: Then a change comes in the first seconds of a video, and glides faster.
+    func set(_ gain: Double, gliding: Bool = false, limited: Bool = false) {
         // Nothing new, but the player may be. A glide goes on.
         if gain == target { return apply(current) }
         target = gain
@@ -90,7 +82,7 @@ final class PlaybackGain {
         guard glide == nil else { return }
         glide = Task { [weak self] in
             while let self, !Task.isCancelled, current != target {
-                let step = PlaybackLoudness.hasLimiter ? 0.75 : 0.125
+                let step = limited ? 0.75 : 0.125
                 current += min(max(target - current, -step), step)
                 apply(current)
                 try? await Task.sleep(for: .milliseconds(250))

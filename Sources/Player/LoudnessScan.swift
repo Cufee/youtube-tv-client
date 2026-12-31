@@ -7,7 +7,7 @@ import TVPlayerKit
 /// Reads an audio track beside playback for its loudness and highest peak.
 ///
 /// It asks for one piece of about ten seconds of sound at a time, and only while playback has enough buffered.
-/// For a peak it needs the whole track, at most one piece a second. With a limiter it only needs the loudness, and
+/// For a peak it needs the whole track, at most one piece a second. Without the peak it only needs the loudness, and
 /// soon, so it reads a few pieces. After a failed request it stops instead of asking again.
 final class LoudnessScan: @unchecked Sendable {
     struct Source: Equatable, Sendable {
@@ -23,8 +23,8 @@ final class LoudnessScan: @unchecked Sendable {
     struct Result: Codable, Equatable, Sendable {
         /// In LUFS.
         let loudness: Double
-        /// In dBTP.
-        let peak: Double
+        /// In dBTP. Nil when only a few pieces were read.
+        let peak: Double?
     }
 
     private struct Piece {
@@ -32,10 +32,11 @@ final class LoudnessScan: @unchecked Sendable {
         var range: Range<Int>?
     }
 
-    private static let isWhole = !PlaybackLoudness.hasLimiter
     private static let chunk = 256 << 10
     private static let limit = 4 << 20
 
+    /// Whether it reads the whole track, for its peak.
+    let isWhole: Bool
     private let headers: [String: String]
     private let session: URLSession
     private let condition = NSCondition()
@@ -49,7 +50,8 @@ final class LoudnessScan: @unchecked Sendable {
     private var data = Data()
     private var failed = false
 
-    init(_ source: Source, completion: @escaping @MainActor (Result?) -> Void) {
+    init(_ source: Source, isWhole: Bool, completion: @escaping @MainActor (Result?) -> Void) {
+        self.isWhole = isWhole
         headers = source.headers
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForResource = 30
@@ -95,12 +97,12 @@ final class LoudnessScan: @unchecked Sendable {
             // Every range is of the one file that also holds the header.
             let ranges = lines.filter { $0.hasPrefix("#EXT-X-BYTERANGE:") }.compactMap(Self.range)
             if let first = ranges.first {
-                if Self.isWhole { file = (header, 0, nil) } else {
+                if isWhole { file = (header, 0, nil) } else {
                     pieces = [Piece(url: header, range: 0..<first.lowerBound)] + Self.spread(ranges.map { Piece(url: header, range: $0) })[...]
                 }
             } else {
                 let sound = lines.filter { !$0.hasPrefix("#") }.compactMap { URL(string: String($0), relativeTo: media).map { Piece(url: $0) } }
-                pieces = [Piece(url: header)] + (Self.isWhole ? sound : Self.spread(sound))[...]
+                pieces = [Piece(url: header)] + (isWhole ? sound : Self.spread(sound))[...]
             }
         }
         return true
@@ -129,7 +131,7 @@ final class LoudnessScan: @unchecked Sendable {
     private func waitForTurn() -> Bool {
         condition.withLock {
             while !isCancelled {
-                let next = lastRequest.addingTimeInterval(Self.isWhole ? 1 : 0)
+                let next = lastRequest.addingTimeInterval(isWhole ? 1 : 0)
                 if !isAllowed { condition.wait() } else if next > .now { condition.wait(until: next) } else { break }
             }
             lastRequest = .now
@@ -166,7 +168,7 @@ final class LoudnessScan: @unchecked Sendable {
             return piece.data
         }
         // Without its index, a file can only be read from the start. Its first minute has to do.
-        guard let file, !failed, file.offset < min(file.length ?? .max, Self.isWhole ? .max : 4 * Self.chunk) else { return nil }
+        guard let file, !failed, file.offset < min(file.length ?? .max, isWhole ? .max : 4 * Self.chunk) else { return nil }
         guard waitForTurn(), let piece = get(file.url, range: file.offset..<min(file.offset + Self.chunk, file.length ?? .max)),
               !piece.data.isEmpty,
               let length = piece.response.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last.flatMap({ Int($0) }) else {
@@ -238,8 +240,8 @@ final class LoudnessScan: @unchecked Sendable {
                 samples.withUnsafeBufferPointer { meter?.add($0) }
             }
         }
-        guard !Self.isWhole || !failed && status == endOfFile, let loudness = meter?.integrated, let peak = meter?.truePeak else { return nil }
-        return Result(loudness: loudness, peak: peak)
+        guard !isWhole || !failed && status == endOfFile, let loudness = meter?.integrated, let peak = meter?.truePeak else { return nil }
+        return Result(loudness: loudness, peak: isWhole ? peak : nil)
     }
 }
 
@@ -265,7 +267,12 @@ struct LoudnessMemory {
             self.video == video && self.track == track.name && lufs == track.lufs
         }
     }
+    #if os(macOS)
+    // The entries before had peaks from a few pieces.
+    private static let key = "measured_loudness_2"
+    #else
     private static let key = "measured_loudness"
+    #endif
 
     private let defaults: UserDefaults
     private var entries: [Entry]

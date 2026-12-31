@@ -159,13 +159,13 @@ final class PreparedAVPlayer {
         item = Self.makeItem(url: format.url, headers: format.headers, asset: stream.playbackAsset, preparing: true)
         Self.configureAudio(player, preferred: nil, fallback: stream.audioFallbackLanguages)
         #if os(macOS)
-        if levelsVolume {
+        if levelsVolume, SoundOutput.shared.takesTap {
             // Prebuffered sound already has its gain when Play takes it.
             let loudness = stream.loudness.playing(format)
             let track = loudness.track(nil, languages: [PlaybackAudioTrack.appLanguage] + stream.audioFallbackLanguages)
-            level.set(decibels: loudness.gain(for: track))
+            level.set(decibels: loudness.gain(for: track, limited: true))
         }
-        level.apply(to: item)
+        if SoundOutput.shared.takesTap { level.apply(to: item) }
         #endif
         if !positioned {
             initialSeek = InitialItemSeek(item: item, seconds: startPosition)

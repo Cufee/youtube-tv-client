@@ -2355,14 +2355,15 @@ public final class AppState {
     /// YouTube gives no peak, which a raise without a limiter needs, and no loudness for some videos.
     private func measureLoudness(_ snap: PlaybackSnapshot) {
         guard !isResolvingPlayback, let video = activeVideo, !video.isLive, let stream = activeStream, let loudness,
-              let track = playbackEngine.playingLoudness, loudness.isWorthMeasuring(track) else {
+              let track = playbackEngine.playingLoudness, loudness.isWorthMeasuring(track, limited: playbackEngine.limitsPeaks) else {
             loudnessScan?.scan.setAllowed(false)
             return
         }
-        if loudnessScan?.track != track {
+        // Without a limiter, a raise needs the peak, which a scan for the loudness alone doesn't give.
+        if loudnessScan?.track != track || !playbackEngine.limitsPeaks && loudnessScan?.scan.isWhole == false {
             stopLoudnessScan()
             guard let source = stream.audioSource(track.name) else { return }
-            loudnessScan = (track, LoudnessScan(source) { [weak self] result in
+            loudnessScan = (track, LoudnessScan(source, isWhole: !playbackEngine.limitsPeaks) { [weak self] result in
                 guard let self, let result else { return }
                 loudnessMemory.save(result, video: stream.videoID, track: track)
                 self.loudness?.add(result, to: track)

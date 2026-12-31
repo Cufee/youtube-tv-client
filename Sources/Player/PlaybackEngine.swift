@@ -1773,13 +1773,20 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         }
         refreshCaptionText()
         emitSnapshot()
+        if !didReportFirstFrame, isSoundOnly { scheduleFirstFrame() }
+    }
+
+    /// Then no picture will ever be ready.
+    private var isSoundOnly: Bool {
+        let tracks = player.currentItem?.tracks ?? []
+        return !tracks.isEmpty && !tracks.contains { $0.assetTrack?.mediaType != .audio }
     }
 
     /// Item readiness can precede the first picture, the resume seek and the player cover.
     private var canShowFirstFrame: Bool {
         !didReportFirstFrame && loadStartedAt != nil && playingIntent != nil
             && pendingSeekSeconds == nil && !isSeekInFlight && player.currentItem?.status == .readyToPlay
-            && hostView.window != nil && hostView.playerLayer.isReadyForDisplay
+            && hostView.window != nil && (hostView.playerLayer.isReadyForDisplay || isSoundOnly)
     }
 
     private func scheduleFirstFrame() {

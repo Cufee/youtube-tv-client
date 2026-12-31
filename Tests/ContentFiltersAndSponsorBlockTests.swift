@@ -156,6 +156,7 @@ final class ContentFiltersAndSponsorBlockTests: XCTestCase {
             // Playback enters [30, 65] sponsor segment at 31.5s -> auto-seeks to 65.0s!
             var snap1 = PlaybackSnapshot()
             snap1.phase = .playing
+            snap1.firstFrameMs = 100
             snap1.positionSeconds = 31.5
             snap1.durationSeconds = 210
             fakeEngine.emit(snap1)
@@ -179,6 +180,7 @@ final class ContentFiltersAndSponsorBlockTests: XCTestCase {
             fakeEngine.lastSeekTarget = nil
             var snap2 = PlaybackSnapshot()
             snap2.phase = .playing
+            snap2.firstFrameMs = 100
             snap2.positionSeconds = 32.0
             snap2.durationSeconds = 210
             fakeEngine.emit(snap2)
@@ -194,6 +196,7 @@ final class ContentFiltersAndSponsorBlockTests: XCTestCase {
             @MainActor func play(at position: Double) {
                 var snap = PlaybackSnapshot()
                 snap.phase = .playing
+                snap.firstFrameMs = 100
                 snap.positionSeconds = position
                 snap.durationSeconds = 210
                 fakeEngine.emit(snap)

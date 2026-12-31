@@ -20,12 +20,14 @@ struct PlayerView: View {
                 .onAppear { session.app.playerControls = model }
                 .task(id: session.nextVideo?.id) { await session.countDown() }
         }
+        // Reveal the picture on the first frame instead of fading the opaque loading artwork over it for 400 ms.
         #if os(tvOS)
-        // The controls live in a separate hosting controller. Reveal the picture on the
-        // first frame instead of fading the opaque loading artwork over it for 400 ms.
+        // The controls live in a separate hosting controller.
         .environment(\.playerOverlayEnvironment, PlayerOverlayEnvironment { overlay in
-            VideoReveal(session: session, overlay: overlay)
+            overlay.modifier(VideoReveal(session: session))
         })
+        #else
+        .modifier(VideoReveal(session: session))
         #endif
         .environment(\.tvAccent, Theme.youtubeRed)
         .environment(\.tvArtwork, TVArtworkProvider(id: "youtube") { request in
@@ -45,18 +47,15 @@ struct PlayerView: View {
     }
 }
 
-#if os(tvOS)
-private struct VideoReveal: View {
+private struct VideoReveal: ViewModifier {
     let session: YouTubePlayerSession
-    let overlay: AnyView
 
-    var body: some View {
-        overlay.transaction(value: session.isStartingStream || session.isAwaitingFirstFrame) {
+    func body(content: Content) -> some View {
+        content.transaction(value: session.isStartingStream || session.isAwaitingFirstFrame) {
             $0.disablesAnimations = true
         }
     }
 }
-#endif
 
 /// AppState publishes snapshots for either backend and owns watch progress and SponsorBlock.
 @MainActor @Observable
@@ -96,7 +95,12 @@ final class YouTubePlayerSession: PlayerSession, PlayerEngine {
     var displayDuration: Double { max(snapshot.durationSeconds, app.activeStream?.durationSeconds ?? video.durationSeconds) }
     var isPaused: Bool { snapshot.phase == .paused }
     var isAwaitingFirstFrame: Bool {
-        status == .idle || status == .loading || (status == .buffering && snapshot.firstFrameMs == nil)
+        switch status {
+        case .idle, .loading: true
+        // An engine can play or be paused before its first picture is on screen.
+        case .playing, .paused, .buffering: snapshot.firstFrameMs == nil
+        case .ended, .failed: false
+        }
     }
     var eofReached: Bool {
         // With a successor the kit resumes a rewind when EOF clears, after the seek lands.
@@ -297,7 +301,7 @@ final class YouTubePlayerSession: PlayerSession, PlayerEngine {
         backgrounded = !isActive
         setKeepAwake(keepAwake)
         guard !isActive else { return }
-        pauseOnStart = isStartingStream || isAwaitingFirstFrame
+        pauseOnStart = isStartingStream || status == .idle || status == .loading || (status == .buffering && isAwaitingFirstFrame)
         if !pauseOnStart && (status == .playing || status == .buffering) { pause() }
         PlaybackPlatform.releaseAudio()
     }

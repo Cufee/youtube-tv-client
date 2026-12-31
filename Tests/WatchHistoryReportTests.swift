@@ -775,6 +775,9 @@ final class WatchHistoryReportTests: XCTestCase {
         state.handleLoungeCommand(.pause)
         XCTAssertTrue(player.paused, "Phone Pause reaches the engine before the first frame")
         state.playerSnapshot.phase = .paused
+        XCTAssertEqual(controls.mode, .loading, "The artwork stays until the first frame, whatever the engine says")
+        state.playerSnapshot.firstFrameMs = 100
+        XCTAssertNotEqual(controls.mode, .loading)
         controls.scrubberMoved(forward: true)
         XCTAssertTrue(controls.isScrubbing)
         state.handleLoungeCommand(.seekTo(seconds: 48))

@@ -197,7 +197,8 @@ public actor LocalDeviceProgressStore {
     fileprivate func name(accountID: String, video: YouTubeVideo) {
         guard var saved = recordsByAccount[accountID]?[video.id], saved.needsNames else { return }
         saved.title = video.title
-        saved.channelTitle = video.channelTitle
+        // A paid episode's card lists its facts there, which would have it asked for again at every launch.
+        saved.channelTitle = video.channelTitle.components(separatedBy: " • ")[0]
         if !video.channelID.isEmpty { saved.channelID = video.channelID }
         save(saved)
     }

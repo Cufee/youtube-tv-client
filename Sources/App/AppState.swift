@@ -547,7 +547,7 @@ public final class AppState {
             self.sponsorBlockCategories = SponsorBlockCategory.defaultEnabled
         }
 
-        searchCatalog.receivedVideos = { [weak self] in self?.rememberAccess(in: $0) }
+        searchCatalog.receivedVideos = { [weak self] in self?.remember($0) }
         configurePlaybackCallbacks()
     }
 
@@ -904,9 +904,12 @@ public final class AppState {
         }
     }
 
-    /// Keep restrictions shared by overlapping listings. A public listing never establishes
+    /// Keep numbers and restrictions shared by overlapping listings. A public listing never establishes
     /// whether the signed-in viewer can watch.
-    private func rememberAccess(in videos: [YouTubeVideo]) {
+    private func remember(_ videos: [YouTubeVideo]) {
+        for video in videos where !video.isLive && !video.isUpcoming {
+            numbers.note(video.id, durationSeconds: video.durationSeconds, views: video.viewCountLabel, published: video.publishedLabel)
+        }
         var changed = false
         for video in videos {
             guard let access = video.access, listingAccess[video.id] != .offer,
@@ -1159,7 +1162,7 @@ public final class AppState {
         let start = Date()
         do {
             let videos = try await publicBrowseClient.fetchCategoryVideos(category, forceRefresh: true)
-            rememberAccess(in: videos)
+            remember(videos)
             browseShelves[category] = videos.isEmpty
                 ? .empty(reason: "No videos available in \(category.chipTitle) right now.")
                 : .loaded(videos)
@@ -1398,7 +1401,7 @@ public final class AppState {
         do {
             let videos = try await task.value
             guard generation == loadGeneration else { return }
-            rememberAccess(in: videos)
+            remember(videos)
             browseShelves[category] = videos.isEmpty
                 ? .empty(reason: "No videos available in \(category.chipTitle) right now.")
                 : .loaded(videos)
@@ -1710,7 +1713,7 @@ public final class AppState {
         }
         let items = try await publicBrowseClient.fetchPublicPlaylist(playlistID: id)
         guard asked.accountGeneration == accountGeneration else { throw CancellationError() }
-        rememberAccess(in: items)
+        remember(items)
         return items
     }
 
@@ -1734,7 +1737,7 @@ public final class AppState {
         let related = details.map { details in
             notePlaces(in: details.related.videos, from: asked)
             let videos = YouTubeTVMapping.videos(details.relatedCards, page: details.related)
-            rememberAccess(in: videos)
+            remember(videos)
             return videos.filter { $0.id != video.id }
         }
         let owner = YouTubeTVMapping.owner(metadata: record, details: details)
@@ -1752,7 +1755,7 @@ public final class AppState {
         try Task.checkCancellation()
         guard !isChangingAccount, generation == accountGeneration else { throw CancellationError() }
         let page = YouTubeTVMapping.channelPage(channel, header: header, uploads: uploads)
-        rememberAccess(in: page.videos ?? [])
+        remember(page.videos ?? [])
         return page
     }
 
@@ -1764,7 +1767,7 @@ public final class AppState {
         try Task.checkCancellation()
         guard !isChangingAccount, generation == accountGeneration else { throw CancellationError() }
         let videos = YouTubeTVMapping.videos(page.cards, owner: channel)
-        rememberAccess(in: videos)
+        remember(videos)
         return (videos, page.continuation)
     }
 
@@ -3001,8 +3004,11 @@ public final class AppState {
 
     /// Names the places saved without their names. Each is asked for once.
     private func nameSavedVideos() async {
+        let generation = accountGeneration
         var named = false
-        for place in savedPlaces where place.needsNames && askedNames.insert(place.videoID).inserted {
+        for place in savedPlaces where place.needsNames {
+            guard generation == accountGeneration else { return }
+            guard askedNames.insert("\(place.accountID)::\(place.videoID)").inserted else { continue }
             let metadata = try? await youTubeTV.videoMetadata(id: place.videoID, parts: [.player])
             var video = YouTubeTVMapping.enriched(unnamedVideo(id: place.videoID), metadata: metadata)
             // YouTube can refuse the player's answer where a search still finds the video.

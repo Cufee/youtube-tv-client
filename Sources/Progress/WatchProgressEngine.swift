@@ -132,11 +132,16 @@ public actor LocalDeviceProgressStore {
                 // Videos cast from a phone were once saved with their ID as the title.
                 self.recordsByAccount = decoded.mapValues { records in
                     records.mapValues { record in
-                        guard record.title == record.videoID else { return record }
-                        var unnamed = record
-                        unnamed.title = ""
-                        unnamed.channelTitle = ""
-                        return unnamed
+                        var record = record
+                        if record.title == record.videoID {
+                            record.title = ""
+                            record.channelTitle = ""
+                        }
+                        // An episode's title was once saved after its channel's name too.
+                        for joint in [" • ", " and "] where !record.title.isEmpty && record.channelTitle.hasSuffix(joint + record.title) {
+                            record.channelTitle.removeLast((joint + record.title).count)
+                        }
+                        return record
                     }
                 }
             }
@@ -190,7 +195,7 @@ public actor LocalDeviceProgressStore {
     }
 
     fileprivate func name(accountID: String, video: YouTubeVideo) {
-        guard var saved = recordsByAccount[accountID]?[video.id], saved.title.isEmpty else { return }
+        guard var saved = recordsByAccount[accountID]?[video.id], saved.needsNames else { return }
         saved.title = video.title
         saved.channelTitle = video.channelTitle
         if !video.channelID.isEmpty { saved.channelID = video.channelID }
@@ -340,7 +345,7 @@ public actor WatchProgressEngine {
     }
 
     /// Starts tracking a new video session. Atomically flushes any previous active session first.
-    /// Gives a place saved without a title the title and channel of its video.
+    /// Gives a place saved without its names the title and channel of its video.
     public func nameSavedVideo(_ video: YouTubeVideo, accountID: String) async {
         await localStore.name(accountID: accountID, video: video)
     }

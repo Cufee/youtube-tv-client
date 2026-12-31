@@ -1391,6 +1391,26 @@ final class YouTubeTVTests: XCTestCase {
         }
     }
 
+    @MainActor func testDetailsReplaceTheCardsNamesUnlessTheyListTheUploader() async throws {
+        guard await isFixtureReachable() else { throw XCTSkip("Fixture server not running") }
+        let app = try loopbackApp()
+        await resetFixture()
+        defer { await resetFixture() }
+        for (known, expected) in [
+            ("Good Work • Is big law cooked?", "Good Work"), ("Good Workshop", "Good Work"),
+            ("Core Memory, Good Work and WIRED", "Core Memory, Good Work and WIRED"), ("Good Work  and 2 more", "Good Work  and 2 more"),
+        ] {
+            let card = YouTubeVideo(id: "plain_clip1", title: "Good Work", channelTitle: known)
+            await injectFault(path: "/youtubei/v1/player", status: 200, body: [
+                "playabilityStatus": ["status": "OK"],
+                "videoDetails": ["videoId": card.id, "title": "Is big law cooked?", "author": "Good Work"],
+            ])
+            let context = try await app.videoContext(for: card)
+            XCTAssertEqual(context.video.title, "Is big law cooked?")
+            XCTAssertEqual(context.video.channelTitle, expected)
+        }
+    }
+
     /// Opt-in live verification against real `https://www.youtube.com/youtubei/v1/{browse,search,next}`
     /// with ZERO API keys, ZERO cookies, and ZERO sign-in.
     /// Run with `TEST_RUNNER_YT_RUN_LIVE_BROWSE=1`.

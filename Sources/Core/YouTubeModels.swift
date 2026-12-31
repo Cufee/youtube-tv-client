@@ -819,6 +819,9 @@ public struct WatchProgressRecord: Identifiable, Hashable, Codable, Sendable {
         self.markedWatchedAt = markedWatchedAt
     }
 
+    /// Whether YouTube still has to name the video. "Channel • Episode" was once saved as a channel.
+    var needsNames: Bool { title.isEmpty || channelTitle.contains(" • ") }
+
     public var fraction: Double {
         guard durationSeconds > 0 else { return 0 }
         return min(1, max(0, positionSeconds / durationSeconds))

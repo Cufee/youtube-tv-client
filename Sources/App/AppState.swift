@@ -2992,10 +2992,10 @@ public final class AppState {
         }
     }
 
-    /// Names the places saved without a title. Each is asked for once.
+    /// Names the places saved without their names. Each is asked for once.
     private func nameSavedVideos() async {
         var named = false
-        for place in savedPlaces where place.title.isEmpty && askedNames.insert(place.videoID).inserted {
+        for place in savedPlaces where place.needsNames && askedNames.insert(place.videoID).inserted {
             guard let metadata = try? await youTubeTV.videoMetadata(id: place.videoID, parts: [.player]) else { continue }
             let video = YouTubeTVMapping.enriched(unnamedVideo(id: place.videoID), metadata: metadata)
             guard !video.title.isEmpty else { continue }

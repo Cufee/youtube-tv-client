@@ -518,6 +518,29 @@ final class WatchHistoryReportTests: XCTestCase {
         XCTAssertEqual(records, [original])
     }
 
+    func testNamesSavedTogetherAreTakenApart() async {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let store = LocalDeviceProgressStore(fileURL: file)
+        let saved = [
+            ("dot", "Is big law cooked?", "Good Work • Is big law cooked?"), ("and", "Is big law cooked?", "Good Work and Is big law cooked?"),
+            ("shared", "One clock", "Core Memory and WIRED"), ("show", "Tech Support", "WIRED • Anthropologist Answers"),
+        ]
+        for (id, title, channel) in saved {
+            await store.save(.init(accountID: "a", videoID: id, title: title, channelTitle: channel, positionSeconds: 5,
+                                   durationSeconds: 60, isCompleted: false, updatedAt: then, origin: .localDeviceOnly))
+        }
+        let engine = WatchProgressEngine(localStore: LocalDeviceProgressStore(fileURL: file))
+        for id in ["shared", "show"] {
+            await engine.nameSavedVideo(.init(id: id, title: "From YouTube", channelTitle: "WIRED"), accountID: "a")
+        }
+        let records = Dictionary(uniqueKeysWithValues: await engine.savedPlaces(accountID: "a").map { ($0.videoID, $0) })
+        XCTAssertEqual(records.mapValues(\.channelTitle), ["dot": "Good Work", "and": "Good Work", "shared": "Core Memory and WIRED", "show": "WIRED"])
+        XCTAssertEqual(records["dot"]?.title, "Is big law cooked?")
+        XCTAssertEqual(records["shared"]?.title, "One clock")
+        XCTAssertEqual(records["show"]?.title, "From YouTube")
+    }
+
     func testLocalMarksSurviveRelaunchUntilSignOutOrRewatch() async {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: file) }

@@ -81,6 +81,14 @@ enum YouTubeTVMapping {
                               avatarURL: channel?.avatarURL?.absoluteString)
     }
 
+    /// Whether the names of a shared video, "A, B and C", have this one.
+    private static func lists(_ names: String, _ name: String) -> Bool {
+        let commas = { (text: String) in
+            ", " + text.split(whereSeparator: \.isWhitespace).joined(separator: " ").replacingOccurrences(of: " and ", with: ", ") + ", "
+        }
+        return commas(names).contains(commas(name))
+    }
+
     /// Any of the player, next response or original card may be the only one with a given field.
     static func enriched(_ known: YouTubeVideo, metadata: YouTubeTVVideoMetadata?, details: YouTubeTVVideoDetails? = nil) -> YouTubeVideo {
         let channel = owner(metadata: metadata, details: details)
@@ -88,7 +96,7 @@ enum YouTubeTVMapping {
         let sameOwner = known.channelID.isEmpty || channelID == known.channelID
         let ownerTitle = text(metadata?.channelTitle, channel?.title)
         // The player names only the uploader of a video that several channels share.
-        let knownNames = sameOwner && ownerTitle.map(known.channelTitle.contains) ?? true ? known.channelTitle : nil
+        let knownNames = sameOwner && ownerTitle.map { lists(known.channelTitle, $0) } ?? true ? known.channelTitle : nil
         let chapters = metadata?.chapters.map(chapter) ?? []
         var result = YouTubeVideo(
             id: known.id, title: text(metadata?.title, details?.title) ?? known.title,

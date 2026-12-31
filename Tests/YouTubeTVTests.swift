@@ -539,6 +539,49 @@ final class YouTubeTVTests: XCTestCase {
         return (AppState(defaults: defaults, publicBrowseClient: browse, youTubeTV: client), defaults)
     }
 
+    @MainActor func testEpisodesThatStandForTheirShowGetTheirNumbersOnce() async throws {
+        let (state, _) = try await recommendationState()
+        func item(_ id: String, show: String?) -> [String: Any] {
+            var item: [String: Any] = ["id": id, "snippet": ["title": "Episode", "channelTitle": "Channel"]]
+            item["fixtureShow"] = show
+            return item
+        }
+        func found(_ id: String) -> [String: Any] {
+            ["videoRenderer": ["videoId": id, "title": ["simpleText": "Other title"], "lengthText": ["simpleText": "15:06"],
+                               "viewCountText": ["simpleText": "1.4M views"], "publishedTimeText": ["simpleText": "3 weeks ago"]]]
+        }
+        func shown(_ id: String) throws -> [String] {
+            let video = state.numbers.filled(try XCTUnwrap(state.recommendedVideos.first { $0.id == id }))
+            return [video.title, "\(Int(video.durationSeconds))", video.viewCountLabel, video.publishedLabel]
+        }
+        func waitForSearches(_ count: Int) async throws {
+            for _ in 0..<100 where await requestCount("POST /youtubei/v1/search") < count { try await Task.sleep(for: .milliseconds(20)) }
+            try await Task.sleep(for: .milliseconds(200))
+            let searches = await requestCount("POST /youtubei/v1/search")
+            XCTAssertEqual(searches, count)
+        }
+        await injectFault(path: "/fixture/recommendations?page=0", status: 200, body: ["items": [
+            item("vid_alpine_4k", show: "PL_weekend"), item("dLED8z8tMhQ", show: "PL_other"), item("0V-4lQYNugA", show: "PL_other"),
+            item("cTsWB9QfGIU", show: nil), item("vid_tokyo_night", show: "PL_weekend"),
+        ]])
+        await injectFault(path: "/youtubei/v1/search", status: 503)
+        await state.switchAccount(to: "acct_a")
+        // The show's page has the first one and the last one.
+        try await waitForSearches(2)
+        XCTAssertNotEqual(try shown("vid_tokyo_night")[1], "0")
+        XCTAssertNotEqual(try shown("vid_alpine_4k")[1], "0")
+        XCTAssertEqual(try shown("dLED8z8tMhQ"), ["Episode", "0", "", ""])
+
+        await injectFault(path: "/youtubei/v1/search", status: 200, body: ["contents": ["items": [found("dLED8z8tMhQ")]]])
+        await state.refreshAllShelves(forceRefresh: true)
+        try await waitForSearches(4)
+        XCTAssertEqual(try shown("dLED8z8tMhQ"), ["Episode", "906", "1.4M", "3w ago"])
+        for id in ["0V-4lQYNugA", "cTsWB9QfGIU"] { XCTAssertEqual(try shown(id), ["Episode", "0", "", ""]) }
+
+        await state.refreshAllShelves(forceRefresh: true)
+        try await waitForSearches(4)
+    }
+
     @MainActor func testMarkWatchedBelongsToOneViewerAndNeverReportsPlayback() async throws {
         let (state, _) = try await recommendationState()
         let id = UUID().uuidString

@@ -30,6 +30,11 @@ final class VideoNumbers {
             && !video.isLive && !video.isUpcoming && !video.matchesShortFilter
     }
 
+    func lacksNumbers(_ id: String) -> Bool {
+        let known = entry(id).numbers
+        return known.durationSeconds <= 0 || (known.views.isEmpty && known.published.isEmpty)
+    }
+
     /// The video with what is known of its numbers, where it came without views and a date.
     func filled(_ video: YouTubeVideo) -> YouTubeVideo {
         guard canLackNumbers(video) else { return video }
@@ -46,8 +51,8 @@ final class VideoNumbers {
         let entry = entry(id)
         var numbers = entry.numbers
         if let durationSeconds, durationSeconds > 0 { numbers.durationSeconds = durationSeconds }
-        if let views, !views.isEmpty { numbers.views = views }
-        if let published, !published.isEmpty { numbers.published = published }
+        if let views, !views.isEmpty { numbers.views = VideoCaption.compactViews(views) }
+        if let published, !published.isEmpty { numbers.published = VideoCaption.compactAge(published) }
         if numbers != entry.numbers { entry.numbers = numbers }
     }
 }

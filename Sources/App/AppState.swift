@@ -354,6 +354,12 @@ public final class AppState {
     /// Every place saved on this device for the viewer, finished videos included.
     @ObservationIgnored private var savedPlaces: [WatchProgressRecord] = []
     @ObservationIgnored private var askedNames: Set<String> = []
+    /// The episodes looked up for their numbers in this run, those still waiting for it, and the
+    /// pages read of their shows.
+    @ObservationIgnored private var askedNumbers: Set<String> = []
+    @ObservationIgnored private var episodesWaiting: [(id: String, show: String, generation: Int)] = []
+    @ObservationIgnored private var numberLookups = 0
+    @ObservationIgnored private var showPages: [String: Task<Void, Error>] = [:]
     /// The place YouTube has for the active account in each video its pages have shown, this run
     /// and the ones before it: they are kept on the device with the places saved here.
     private var accountPlaces = AccountPlaces()
@@ -2896,6 +2902,7 @@ public final class AppState {
             numbers.note(video.id, durationSeconds: video.durationSeconds, views: video.viewCountLabel, published: video.publishedLabel)
         }
         guard let accountID = activeAccount?.id, request.accountGeneration == accountGeneration else { return }
+        findEpisodeNumbers(in: videos)
         var recheck = false
         for video in videos {
             guard let access = video.access, listingAccess[video.id] != .offer else { continue }
@@ -2917,6 +2924,41 @@ public final class AppState {
                 guard generation == accountGeneration else { return }
                 await progressEngine.keepAccountPlaces(places, accountID: accountID)
             }
+        }
+    }
+
+    /// Looks up the length, views and date of episodes whose cards stand for their show, three at a
+    /// time. The page that YouTube's TV app opens for a show often has them.
+    private func findEpisodeNumbers(in videos: [YouTubeTVVideo]) {
+        for video in videos {
+            guard let show = video.showPlaylistID, numbers.lacksNumbers(video.id), askedNumbers.insert(video.id).inserted else { continue }
+            episodesWaiting.append((video.id, show, accountGeneration))
+        }
+        for _ in 0..<min(3 - numberLookups, episodesWaiting.count) {
+            numberLookups += 1
+            Task {
+                while !episodesWaiting.isEmpty {
+                    let episode = episodesWaiting.removeFirst()
+                    await findNumbers(of: episode.id, show: episode.show, generation: episode.generation)
+                }
+                numberLookups -= 1
+            }
+        }
+    }
+
+    private func findNumbers(of id: String, show: String, generation: Int) async {
+        if generation == accountGeneration {
+            let page = showPages[show] ?? Task { _ = try await fetchPlaylistVideos(id: show) }
+            showPages[show] = page
+            if case .failure = await page.result, showPages[show] == page { showPages[show] = nil }
+        }
+        guard numbers.lacksNumbers(id) else { return }
+        do {
+            guard generation == accountGeneration else { throw CancellationError() }
+            if let video = try await publicBrowseClient.card(id: id) { remember([video]) }
+        } catch {
+            // Its card can ask again when it comes back.
+            askedNumbers.remove(id)
         }
     }
 

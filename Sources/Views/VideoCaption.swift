@@ -30,6 +30,17 @@ enum VideoCaption {
         return number.replacing(#/\.0$/#, with: "") + unit + rest
     }
 
+    /// "1.4M views" → "1.4M", as YouTube's TV cards have it.
+    static func compactViews(_ label: String) -> String {
+        label.replacing(#/(\d[KMB]?) views?$/#) { $0.1 }
+    }
+
+    /// "3 weeks ago" → "3w ago", as YouTube's TV cards have it.
+    static func compactAge(_ label: String) -> String {
+        guard let match = label.wholeMatch(of: #/(\d+) (second|minute|hour|day|week|month|year)s? ago/#) else { return label }
+        return "\(match.1)\(match.2 == "month" ? "mo" : String(match.2.prefix(1))) ago"
+    }
+
     /// An ISO date ("2026-11-18" or "2026-11-18T09:30:00Z") → "2 weeks ago"; anything else, such as
     /// YouTube's own "2 days ago", is returned as it came.
     static func age(_ label: String, now: Date = Date()) -> String {

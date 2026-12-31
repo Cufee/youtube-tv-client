@@ -2271,6 +2271,8 @@ def make_handler(state: FixtureState):
                 return
 
             if parsed.path == "/youtubei/v1/search":
+                if self._maybe_fault(parsed.path):
+                    return
                 req = json.loads(body) if body else {}
                 # Results come 8 at a time, as YouTube's do; the continuation token carries the
                 # query and the next page.

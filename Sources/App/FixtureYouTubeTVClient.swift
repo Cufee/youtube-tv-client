@@ -408,7 +408,8 @@ public actor FixtureYouTubeTVClient: YouTubeTVClient {
             resumePositionSeconds: watch?["resumeSeconds"] as? Double,
             contentKind: .init(kind: item["fixtureContentKind"] as? String ?? "unknown"),
             access: (item["fixtureAccess"] as? String).flatMap(YouTubeTVCardAccess.init(rawValue:)),
-            isPlayable: item["fixtureIsPlayable"] as? Bool
+            isPlayable: item["fixtureIsPlayable"] as? Bool,
+            showPlaylistID: item["fixtureShow"] as? String
         )
     }
 

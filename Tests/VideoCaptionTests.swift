@@ -24,6 +24,12 @@ final class VideoCaptionTests: XCTestCase {
         )
     }
 
+    func testCompactLabelsMatchTheOnesOnTVCards() {
+        XCTAssertEqual(["1.4M views", "1 view", "1.4M", "No views"].map(VideoCaption.compactViews), ["1.4M", "1", "1.4M", "No views"])
+        XCTAssertEqual(["3 weeks ago", "1 month ago", "12 days ago", "2 years ago", "1mo ago", "Dec 4, 2026"].map(VideoCaption.compactAge),
+                       ["3w ago", "1mo ago", "12d ago", "2y ago", "1mo ago", "Dec 4, 2026"])
+    }
+
     func testViewCountsAreNormalisedOnlyWhenTheyOverflowTheirUnit() {
         XCTAssertEqual(VideoCaption.views("1420K views"), "1.4M views")
         XCTAssertEqual(VideoCaption.views("2500 views"), "2.5K views")

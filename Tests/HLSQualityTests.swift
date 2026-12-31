@@ -364,7 +364,7 @@ final class HLSQualityTests: XCTestCase {
             defer { engine.stop(); surface.removeFromSuperview() }
             let before = try await mediaRequests()
             if preparing {
-                engine.nextPreparedPlayer = PreparedAVPlayer(stream: stream(url), startPosition: 61, levelsVolume: true)
+                engine.nextPreparedPlayer = PreparedAVPlayer(stream: stream(url), startPosition: 61)
             }
             engine.load(url: url, startPosition: 61, title: "Resume", channel: "Test", qualityLabel: "Auto",
                         shouldStartPaused: { true })
@@ -838,6 +838,57 @@ final class HLSQualityTests: XCTestCase {
         let asset = try XCTUnwrap(recovered.playbackAsset)
         let variants = try await asset.load(.variants)
         XCTAssertEqual(variants.count, 2)
+    }
+
+    func testAQuietVideoIsSplitForMPVAndAnyOtherKeepsItsPlaylist() async throws {
+        try await requireFixture()
+        let master = base.appendingPathComponent("media/hls/quality.m3u8")
+        func options(_ lufs: Double?, mixed: Bool = false, raises: Bool = true) async -> ResolvedStream.PlaybackOptions {
+            var source = stream(mixed ? master.appending(queryItems: [.init(name: "mixed", value: "1")]) : master)
+            source.loudness = .init(video: lufs, tracks: [])
+            return await source.playbackOptions(raisesVolume: raises)
+        }
+        for lufs in [-30, nil] as [Double?] {
+            let quiet = try await options(lufs).stream(allowHDR: true)
+            XCTAssertTrue(quiet.needsAlternateBackend)
+            XCTAssertEqual(quiet.primaryFormat.height, 1080)
+            XCTAssertEqual(quiet.primaryFormat.url.lastPathComponent, "quality_1080.m3u8")
+            XCTAssertEqual(quiet.alternateFormats.map(\.height), [720])
+            XCTAssertEqual(quiet.separateAudio.map(\.label), ["English original", "Spanish"])
+        }
+        let loud = try await options(-14).stream(allowHDR: true)
+        XCTAssertTrue(loud.primaryFormat.isHLS)
+        let unraised = try await options(-30, raises: false).stream(allowHDR: true)
+        XCTAssertTrue(unraised.primaryFormat.isHLS)
+        let mixed = await options(-30, mixed: true)
+        XCTAssertTrue(try mixed.stream(allowHDR: true).primaryFormat.isHLS)
+        XCTAssertTrue(try mixed.stream(allowHDR: false).needsAlternateBackend)
+    }
+
+    func testAPlaylistInPiecesBecomesAnEditListAndByteRangesStayHLS() throws {
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:80/v/media.m3u8?itag=299"))
+        let pieces = """
+        #EXTM3U
+        #EXT-X-TARGETDURATION:6
+        #EXT-X-MAP:URI="head.mp4?n=1,2"
+        #EXTINF:5.005,
+        1.mp4
+        #EXTINF:2.5,last
+        /w/2.mp4
+        #EXT-X-ENDLIST
+        """
+        let address = MPVPlaylist.address(url, of: pieces)
+        XCTAssertNotEqual(address, url)
+        XCTAssertEqual(MPVPlaylist.source(address), url)
+        XCTAssertEqual(MPVPlaylist.editList(pieces, at: url), """
+        # mpv EDL v0
+        !mp4_dash,init=%36%http://127.0.0.1:80/v/head.mp4?n=1,2
+        %31%playlist://127.0.0.1:80/v/1.mp4,length=5.005
+        %31%playlist://127.0.0.1:80/w/2.mp4,length=2.5
+
+        """)
+        let ranges = "#EXTM3U\n#EXT-X-MAP:URI=\"all.mp4\",BYTERANGE=\"700@0\"\n#EXTINF:5,\n#EXT-X-BYTERANGE:9000@700\nall.mp4\n"
+        XCTAssertEqual(MPVPlaylist.address(url, of: ranges), url)
     }
 
     func testMixedMasterRetainsBothSDRChoicesAndAllowsManualSwitching() async throws {

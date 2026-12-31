@@ -5,9 +5,6 @@ import MediaAccessibility
 import MediaPlayer
 import SwiftUI
 import TVPlayerKit
-#if os(macOS)
-import TVPlayerSound
-#endif
 import VideoToolbox
 import YouTubeTVKit
 
@@ -496,25 +493,10 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     private var loudness = AudioLoudness()
     /// The playing track's name in the playlist, or until that is known, the languages asked for.
     private var playingAudio: (name: String?, languages: [String]) = (nil, [])
-    #if os(macOS)
-    /// Every item of a video shares it, through quality changes, renewals and sound outputs.
-    private var level = SoundLevel()
-    private lazy var gain = PlaybackGain { [weak self] in
-        guard let self else { return }
-        // Only one of the two, or sound would be raised twice.
-        level.set(decibels: limitsPeaks ? $0 : 0)
-        player.volume = limitsPeaks ? 1 : Float(pow(10, $0 / 20))
-    }
-    public private(set) var limitsPeaks = true
-    /// The item with a tap that may still stop it.
-    private weak var tappedItem: AVPlayerItem?
-    private var outputObserver: NSObjectProtocol?
-    #else
-    /// Whether tvOS lets a tap reach streamed sound isn't known.
+    /// A tap on its sound could, but Core Audio can deadlock over one when the output changes.
     public let limitsPeaks = false
     /// The player keeps it through quality changes, renewals and sound outputs. Above 1 it amplifies.
     private lazy var gain = PlaybackGain { [weak self] in self?.player.volume = Float(pow(10, $0 / 20)) }
-    #endif
     var nextAudioLanguage: String?
     var nextQualityLabel: String?
     private var legibleGroup: AVMediaSelectionGroup?
@@ -556,12 +538,8 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         clockWatchTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: StoppedClockWatch.interval)
-                self?.resumeStoppedByTap()
                 self?.restartStoppedClock()
             }
-        }
-        outputObserver = NotificationCenter.default.addObserver(forName: SoundOutput.didChange, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.outputChanged() }
         }
         #endif
     }
@@ -573,7 +551,6 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         stallWatchTask?.cancel()
         #if os(macOS)
         clockWatchTask?.cancel()
-        if let outputObserver { NotificationCenter.default.removeObserver(outputObserver) }
         #endif
         if let mediaResetObserver { NotificationCenter.default.removeObserver(mediaResetObserver) }
     }
@@ -649,45 +626,6 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
     }
 
     #if os(macOS)
-    /// Has an item play through the limiter where the output can, and at the player's volume where it can't.
-    private func routeSound(of item: AVPlayerItem) {
-        let didLimit = limitsPeaks
-        limitsPeaks = SoundOutput.shared.takesTap
-        if limitsPeaks {
-            if item.audioMix == nil { level.apply(to: item) }
-            tappedItem = item
-        } else {
-            item.audioMix = nil
-        }
-        if limitsPeaks != didLimit { applyGain() }
-    }
-
-    private func outputChanged() {
-        guard let item = player.currentItem, SoundOutput.shared.takesTap != limitsPeaks else { return }
-        let place = player.currentTime()
-        routeSound(of: item)
-        resumeStoppedByTap()
-        // A paused item moves on a little with a new mix.
-        if playingIntent == false, item.status == .readyToPlay, !isSeekInFlight, pendingSeekSeconds == nil {
-            performPlayerSeek(to: place.seconds, notifySeekCallback: false)
-        }
-    }
-
-    /// A tap can stop the player without an error, also a moment after it was taken off. The video goes on without it.
-    private func resumeStoppedByTap() {
-        guard let item = player.currentItem, item === tappedItem, player.rate == 0, playingIntent == true,
-              item.status == .readyToPlay, !awaitingFixedItem, qualityTask == nil,
-              // At its end, a video stops by itself.
-              !(item.duration.seconds - player.currentTime().seconds < 0.5) else { return }
-        Task { await DiagnosticsTrace.shared.addNote("AVPlayer stopped by the limiter's tap") }
-        tappedItem = nil
-        if limitsPeaks {
-            SoundOutput.shared.tapFailed()
-            routeSound(of: item)
-        }
-        player.rate = desiredRate
-    }
-
     private func restartStoppedClock() {
         let position = player.currentTime().seconds
         guard clockWatch.needsRestart(position: position, saysPlaying: wantsToPlay && qualityTask == nil && player.timeControlStatus == .playing),
@@ -763,9 +701,6 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         let warmed = prepared?.take()
         if let warmed {
             replacePlayer(with: warmed)
-            #if os(macOS)
-            if let prepared { level = prepared.level }
-            #endif
         } else if mediaServicesWereReset {
             replacePlayer(with: AVPlayer())
             PlaybackPlatform.setPlaybackCategory()
@@ -793,9 +728,6 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
             item = PreparedAVPlayer.makeItem(url: url, headers: headers, asset: asset)
             PreparedAVPlayer.configureAudio(player, preferred: nextAudioLanguage, fallback: audioFallbackLanguages)
         }
-        #if os(macOS)
-        routeSound(of: item)
-        #endif
         applyLoudness(track: nil, languages: [nextAudioLanguage, PlaybackAudioTrack.appLanguage].compactMap { $0 } + audioFallbackLanguages)
         nextAudioLanguage = nil
 
@@ -1418,9 +1350,6 @@ public final class AVPlayerPlaybackEngine: NSObject, PlaybackEngine {
         default: return
         }
         let item = AVPlayerItem(asset: asset)
-        #if os(macOS)
-        routeSound(of: item)
-        #endif
         let time = player.currentItem?.currentTime().seconds ?? snapshot.positionSeconds
         let position = pendingSeekSeconds ?? (isSeekInFlight ? snapshot.positionSeconds : nil)
             ?? heldPositionSeconds ?? (time.isFinite ? time : snapshot.positionSeconds)

@@ -1,9 +1,6 @@
 import AVFoundation
 import Foundation
 import Synchronization
-#if os(macOS)
-import TVPlayerSound
-#endif
 import YouTubeTVKit
 
 /// One speculative start. Play can take the resolution while it is in flight, or
@@ -47,7 +44,7 @@ final class PlaybackPreparation {
 
     init(video: YouTubeVideo, accountID: String?, accountGeneration: Int, owner: UUID,
          resolver: any StreamResolver, progress: WatchProgressEngine, accountPlace: AccountPlace?,
-         explicitStart: Double?, displayedProgress: WatchProgressRecord?, allowHDR: Bool, levelsVolume: Bool) {
+         explicitStart: Double?, displayedProgress: WatchProgressRecord?, allowHDR: Bool, raisesVolume: Bool) {
         videoID = video.id
         self.accountID = accountID
         self.accountGeneration = accountGeneration
@@ -70,7 +67,7 @@ final class PlaybackPreparation {
             }
             try Task.checkCancellation()
             guard stream.videoID == video.id, stream.isFresh() else { return nil }
-            let options = await stream.playbackOptions()
+            let options = await stream.playbackOptions(raisesVolume: raisesVolume)
             try Task.checkCancellation()
             return Source(resolved: stream, options: options)
         }
@@ -94,7 +91,7 @@ final class PlaybackPreparation {
                 player.prepare(stream: stream, startPosition: position)
                 alternate = player
             } else {
-                native = PreparedAVPlayer(stream: stream, startPosition: position, levelsVolume: levelsVolume)
+                native = PreparedAVPlayer(stream: stream, startPosition: position)
             }
             ProfileTrace.event("prebuffer")
         }
@@ -117,7 +114,7 @@ final class PlaybackPreparation {
 
 extension ResolvedStream {
     var needsAlternateBackend: Bool {
-        primaryFormat.isVP9 || primaryFormat.videoCodec?.lowercased().hasPrefix("av01") == true
+        primaryFormat.needsAlternateBackend || primaryFormat.videoCodec?.lowercased().hasPrefix("av01") == true
     }
 }
 
@@ -144,29 +141,17 @@ final class InitialItemSeek {
 final class PreparedAVPlayer {
     let player = AVPlayer()
     let item: AVPlayerItem
-    #if os(macOS)
-    let level = SoundLevel()
-    #endif
     private(set) var initialSeek: InitialItemSeek?
     private var itemStatus: NSKeyValueObservation?
     private var playerStatus: NSKeyValueObservation?
     private var claimed = false
     private(set) var positioned: Bool
 
-    init(stream: ResolvedStream, startPosition: Double, levelsVolume: Bool) {
+    init(stream: ResolvedStream, startPosition: Double) {
         positioned = startPosition <= 0.5
         let format = stream.primaryFormat
         item = Self.makeItem(url: format.url, headers: format.headers, asset: stream.playbackAsset, preparing: true)
         Self.configureAudio(player, preferred: nil, fallback: stream.audioFallbackLanguages)
-        #if os(macOS)
-        if levelsVolume, SoundOutput.shared.takesTap {
-            // Prebuffered sound already has its gain when Play takes it.
-            let loudness = stream.loudness.playing(format)
-            let track = loudness.track(nil, languages: [PlaybackAudioTrack.appLanguage] + stream.audioFallbackLanguages)
-            level.set(decibels: loudness.gain(for: track, limited: true))
-        }
-        if SoundOutput.shared.takesTap { level.apply(to: item) }
-        #endif
         if !positioned {
             initialSeek = InitialItemSeek(item: item, seconds: startPosition)
             initialSeek?.onFinish = { [weak self] finished in

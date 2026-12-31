@@ -17,6 +17,23 @@ final class MPVProtectedMetalLayer: CAMetalLayer {
             super.drawableSize = newValue
         }
     }
+
+    #if os(macOS)
+    /// SwiftUI adds the view with no size at first. mpv reads the size once, and would keep to one black pixel.
+    override var bounds: CGRect {
+        get { super.bounds }
+        set {
+            guard newValue.width > 1, newValue.height > 1 else { return }
+            super.bounds = newValue
+        }
+    }
+
+    /// mpv asks for a BT.709 that macOS shows darker than AVPlayer shows the same picture.
+    override var colorspace: CGColorSpace? {
+        get { super.colorspace }
+        set { super.colorspace = newValue?.name == CGColorSpace.itur_709 ? CGColorSpace(name: CGColorSpace.coreMedia709) : newValue }
+    }
+    #endif
 }
 
 #if canImport(UIKit)
@@ -63,7 +80,8 @@ final class MPVSurfaceView: NSView {
         wantsLayer = true
         metalLayer.framebufferOnly = true
         metalLayer.backgroundColor = NSColor.black.cgColor
-        metalLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
+        // A prepared video has no window yet to take the scale from.
+        metalLayer.contentsScale = 2
         updateDrawableSize()
     }
 
@@ -76,12 +94,6 @@ final class MPVSurfaceView: NSView {
 
     override func layout() {
         super.layout()
-        updateDrawableSize()
-    }
-
-    override func viewDidChangeBackingProperties() {
-        super.viewDidChangeBackingProperties()
-        metalLayer.contentsScale = window?.backingScaleFactor ?? 2
         updateDrawableSize()
     }
 

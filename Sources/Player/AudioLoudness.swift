@@ -39,10 +39,14 @@ public struct AudioLoudness: Equatable, Sendable {
         }
     }
 
+    /// Whether sound of this loudness is a decibel or more below the level, as unknown sound may be.
+    static func needsRaise(_ lufs: Double?) -> Bool { lufs.map { PlaybackLoudness.target - $0 >= 1 } ?? true }
+
     /// Whether reading the track could change its gain by a decibel or more.
     func isWorthMeasuring(_ track: Track, limited: Bool) -> Bool {
         guard track.peak == nil else { return false }
-        return (track.lufs ?? video).map { !limited && PlaybackLoudness.target - $0 >= 1 } ?? true
+        guard let lufs = track.lufs ?? video else { return true }
+        return !limited && Self.needsRaise(lufs)
     }
 
     /// A progressive file's one track is the video's own, whatever dubs the other formats offer.

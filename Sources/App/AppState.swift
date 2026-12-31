@@ -567,6 +567,10 @@ public final class AppState {
             guard let self else { return false }
             return await renewQuality(label, cpn: cpn, generation: accountGeneration)
         }
+        (playbackEngine as? MPVPlaybackEngine)?.onSlowNetwork = { [weak self] in
+            guard let self, activePlaybackCPN == cpn else { return }
+            playLighter()
+        }
         playbackEngine.onSnapshotChange = { [weak self] snap in
             guard self?.activePlaybackCPN == cpn else { return }
             self?.handlePlaybackSnapshot(snap)
@@ -1937,7 +1941,7 @@ public final class AppState {
             video: video, accountID: activeAccount?.id, accountGeneration: accountGeneration, owner: owner,
             resolver: streamResolver, progress: progressEngine,
             accountPlace: activeAccount == nil ? nil : accountPlaces[video.id],
-            explicitStart: start, displayedProgress: progressByVideoID[video.id], allowHDR: allowHDR, levelsVolume: levelsVolume
+            explicitStart: start, displayedProgress: progressByVideoID[video.id], allowHDR: allowHDR, raisesVolume: raisesVolume
         )
         ProfileTrace.event("preparing")
         return true
@@ -2152,7 +2156,8 @@ public final class AppState {
                         failure.withLock { $0 = report }
                     }
                     guard isStillThisStart() else { return }
-                    options = await resolved.playbackOptions()
+                    // After a failure, AVPlayer plays a quiet video too.
+                    options = await resolved.playbackOptions(raisesVolume: raisesVolume && retry == nil)
                 }
                 guard isStillThisStart() else { return }
                 // An expired playlist can still have valid SDR variants. Renew a failed read
@@ -2168,7 +2173,7 @@ public final class AppState {
                         failure.withLock { $0 = report }
                     }
                     guard isStillThisStart() else { return }
-                    options = await resolved.playbackOptions()
+                    options = await resolved.playbackOptions(raisesVolume: raisesVolume)
                     guard isStillThisStart() else { return }
                 }
                 let resolveMs = Int((CACurrentMediaTime() - resolving) * 1000)
@@ -2352,6 +2357,16 @@ public final class AppState {
         playbackEngine.setLoudness(playing, gliding: gliding)
     }
 
+    private var networkWasSlowAt: Date?
+    private var raisesVolume: Bool {
+        #if os(macOS)
+        // AVPlayer follows a slow network better.
+        levelsVolume && (networkWasSlowAt.map { $0.timeIntervalSinceNow < -600 } ?? true)
+        #else
+        false
+        #endif
+    }
+
     /// YouTube gives no peak, which a raise without a limiter needs, and no loudness for some videos.
     private func measureLoudness(_ snap: PlaybackSnapshot) {
         guard !isResolvingPlayback, let video = activeVideo, !video.isLive, let stream = activeStream, let loudness,
@@ -2449,6 +2464,17 @@ public final class AppState {
         chosenQualityLabel = label
         guard choices.count > 1, format.menuLabel != previous.activeQualityLabel else { return }
         reload(format, video: video, previous: previous, asset: nil)
+    }
+
+    /// In Auto, a video the network is too slow for goes on in a clearly lower bit rate.
+    private func playLighter() {
+        guard chosenQualityLabel == nil, let video = activeVideo else { return }
+        networkWasSlowAt = Date()
+        discardPlaybackPreparation()
+        let previous = playerSnapshot, choices = qualityChoices
+        guard let current = choices.first(where: { $0.menuLabel == previous.activeQualityLabel })?.bitrate,
+              let lighter = choices.first(where: { $0.bitrate.map { $0 * 5 <= current * 3 } ?? false }) else { return }
+        reload(lighter, video: video, previous: previous, asset: nil)
     }
 
     private func notePlayerLoad() {

@@ -471,6 +471,12 @@ public struct PlaybackFormat: Identifiable, Hashable, Codable, Sendable {
         return codec.hasPrefix("vp9") || codec.hasPrefix("vp09")
     }
 
+    /// The picture of a playlist, without its sound.
+    static let playlistPicture = "codec-hls-"
+    var isPlaylistPicture: Bool { id.hasPrefix(Self.playlistPicture) }
+
+    var needsAlternateBackend: Bool { isVP9 || isPlaylistPicture }
+
     var isSDRFile: Bool {
         let codec = videoCodec?.lowercased() ?? ""
         return !isHLS && !isHDR && (isVP9 || codec.hasPrefix("avc1") || codec.hasPrefix("h264"))
@@ -494,11 +500,11 @@ public struct PlaybackFormat: Identifiable, Hashable, Codable, Sendable {
         let playable = formats.filter { format in
             guard !format.isHLS, format.menuLabel != nil else { return false }
             let codec = format.videoCodec?.lowercased() ?? ""
-            if codec.hasPrefix("av01") { return false }
+            if codec.hasPrefix("av01"), !format.isPlaylistPicture { return false }
             if !hdrCapable && !format.isSDRFile { return false }
-            // The alternate backend plays the VP9 picture beside a separate sound; the native
+            // The alternate backend plays a picture beside a separate sound; the native
             // one plays files with both.
-            return alternateBackend == format.isVP9
+            return alternateBackend == format.needsAlternateBackend
         }
         var best: [String: PlaybackFormat] = [:]
         for format in playable {
@@ -565,7 +571,9 @@ public struct ResolvedStream: Equatable, Codable, Sendable {
         // Core reads for the player and the app in one session. Anything else would ask YouTube twice.
         guard primaryFormat.url.host == "127.0.0.1" else { return nil }
         if primaryFormat.isHLS { return .init(location: .rendition(track, master: primaryFormat.url), headers: primaryFormat.headers) }
-        return separateAudio.first { $0.label == track }.map { .init(location: .file($0.url), headers: primaryFormat.headers) }
+        return separateAudio.first { $0.label == track }.map {
+            .init(location: primaryFormat.isPlaylistPicture ? .playlist(MPVPlaylist.source($0.url)) : .file($0.url), headers: primaryFormat.headers)
+        }
     }
     struct PrimedFiles: Equatable, Sendable {
         let video: URL
@@ -582,7 +590,7 @@ public struct ResolvedStream: Equatable, Codable, Sendable {
     func automaticResumePosition(_ saved: TimeInterval) -> TimeInterval {
         guard saved > 5, saved.isFinite else { return saved }
         let segment: Range<TimeInterval>?
-        if primaryFormat.isHLS {
+        if primaryFormat.isHLS || primaryFormat.isPlaylistPicture {
             segment = sabrVideoSegment
         } else if needsAlternateBackend, let files = selectedPrimedFiles, files.signedIn {
             segment = files.videoSegment
@@ -621,7 +629,8 @@ public struct ResolvedStream: Equatable, Codable, Sendable {
     }
 
     /// Keep both selections so turning HDR off never removes the way to turn it back on.
-    func playbackOptions() async -> PlaybackOptions {
+    /// - Parameter raisesVolume: Whether a quiet video goes to mpv, which can raise it past its peaks.
+    func playbackOptions(raisesVolume: Bool = false) async -> PlaybackOptions {
         let files = [primaryFormat] + alternateFormats
         let vp9 = PlaybackFormat.menuChoices(files, alternateBackend: true, hdrCapable: true)
         let sdrFiles = files.filter(\.isSDRFile)
@@ -684,9 +693,47 @@ public struct ResolvedStream: Equatable, Codable, Sendable {
                 unrestricted = playlist
                 hasHDR = playlistHDR
             }
+            if raisesVolume, let raised = await separatedToRaise(standardVideo) {
+                if sdr?.primaryFormat.isHLS == true { sdr = raised }
+                if !hasHDR, unrestricted.primaryFormat.isHLS { unrestricted = raised }
+            }
         }
         return PlaybackOptions(unrestricted: unrestricted, sdr: sdr, offersHDR: hasHDR && sdr != nil,
                                needsSDRRefresh: needsSDRRefresh)
+    }
+
+    /// The same playlist as a picture and a sound that mpv opens side by side, for a video that is too quiet.
+    private func separatedToRaise(_ variants: [AVAssetVariant]) async -> Self? {
+        func text(_ url: URL) async -> String? {
+            (try? await URLSession.shared.data(from: url)).map { String(decoding: $0.0, as: UTF8.self) }
+        }
+        guard primaryFormat.url.host == "127.0.0.1", durationSeconds > 0, let master = await text(primaryFormat.url) else { return nil }
+        let sounds = master.split(separator: "\n").filter { $0.hasPrefix("#EXT-X-MEDIA:TYPE=AUDIO") }
+        let languages = [PlaybackAudioTrack.appLanguage] + audioFallbackLanguages
+        func rank(_ sound: Substring) -> (Int, Int) {
+            let language = LoudnessScan.attribute("LANGUAGE", in: sound)
+            return (languages.firstIndex { PlaybackAudioTrack.matches(language, $0) } ?? languages.count, sound.contains("DEFAULT=YES") ? 0 : 1)
+        }
+        var audio = sounds.sorted { rank($0) < rank($1) }.enumerated().compactMap { index, sound -> MPVSeparateAudio? in
+            guard let name = LoudnessScan.attribute("NAME", in: sound),
+                  let url = LoudnessScan.attribute("URI", in: sound).flatMap({ URL(string: $0, relativeTo: primaryFormat.url) }) else { return nil }
+            return MPVSeparateAudio(id: "\(index)-hls", url: url.absoluteURL, label: name, languageCode: LoudnessScan.attribute("LANGUAGE", in: sound),
+                                    loudness: loudness.tracks.first { $0.name == name }?.lufs)
+        }
+        guard let first = audio.first, AudioLoudness.needsRaise(first.loudness ?? loudness.video), let playlist = await text(first.url) else { return nil }
+        audio = audio.map { .init(id: $0.id, url: MPVPlaylist.address($0.url, of: playlist), label: $0.label, languageCode: $0.languageCode, loudness: $0.loudness) }
+        let video = variants.enumerated().compactMap { index, variant -> PlaybackFormat? in
+            guard let picture = variant.videoAttributes else { return nil }
+            let codec = picture.codecTypes.first.map { type in String(decoding: [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: type >> $0) }, as: UTF8.self) }
+            return PlaybackFormat(id: PlaybackFormat.playlistPicture + "\(index)", url: MPVPlaylist.address(variant.url, of: playlist), mimeType: "application/x-mpegURL",
+                                  width: Int(picture.presentationSize.width), height: Int(picture.presentationSize.height),
+                                  fps: picture.nominalFrameRate, bitrate: variant.peakBitRate.map(Int.init),
+                                  videoCodec: codec, audioCodec: nil, isHLS: false, headers: primaryFormat.headers)
+        }
+        guard let best = PlaybackFormat.menuChoices(video, alternateBackend: true, hdrCapable: true).first else { return nil }
+        var separated = selecting(best, from: video)
+        separated.separateAudio = audio
+        return separated
     }
 
     /// A renewed delivery can change URLs or switch from an HLS master to separate files.
@@ -702,7 +749,7 @@ public struct ResolvedStream: Equatable, Codable, Sendable {
     private func selecting(_ best: PlaybackFormat, from files: [PlaybackFormat]) -> Self {
         var selected = self
         selected.primaryFormat = best
-        selected.alternateFormats = files.filter { !$0.isHLS && $0.id != best.id && $0.isVP9 == best.isVP9 }
+        selected.alternateFormats = files.filter { !$0.isHLS && $0.id != best.id && $0.needsAlternateBackend == best.needsAlternateBackend }
         selected.playbackAsset = nil
         selected.playableAsset = nil
         return selected

@@ -14,6 +14,8 @@ final class LoudnessScan: @unchecked Sendable {
         enum Location: Equatable, Sendable {
             /// A rendition by its name in a master playlist.
             case rendition(String, master: URL)
+            /// A rendition's own playlist.
+            case playlist(URL)
             case file(URL)
         }
         let location: Location
@@ -90,8 +92,10 @@ final class LoudnessScan: @unchecked Sendable {
         case .rendition(let name, let master):
             guard waitForTurn(), let text = playlist(master),
                   let line = text.first(where: { $0.hasPrefix("#EXT-X-MEDIA:") && Self.attribute("NAME", in: $0) == name }),
-                  let media = Self.attribute("URI", in: line).flatMap({ URL(string: $0, relativeTo: master) }),
-                  let lines = playlist(media),
+                  let media = Self.attribute("URI", in: line).flatMap({ URL(string: $0, relativeTo: master) }) else { return false }
+            return open(.playlist(media))
+        case .playlist(let media):
+            guard let lines = playlist(media),
                   let map = lines.first(where: { $0.hasPrefix("#EXT-X-MAP:") }),
                   let header = Self.attribute("URI", in: map).flatMap({ URL(string: $0, relativeTo: media) }) else { return false }
             // Every range is of the one file that also holds the header.

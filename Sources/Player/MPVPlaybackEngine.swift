@@ -89,6 +89,12 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     private var clockWatch = StoppedClockWatch()
     private var clockWatchTask: Task<Void, Never>?
     #endif
+    private let pieceLoader = MPVPieceLoader()
+    private var isInPieces = false
+    /// The network brings pieces, but more slowly than they play.
+    var onSlowNetwork: (() -> Void)?
+    private var startedPlayingAt: Double = 0
+    private var isStalled = false
     private var nextPrimedFiles: ResolvedStream.PrimedFiles?
     private var limitInitialReadAhead = false
     private var loadedHeaders: [String: String] = [:]
@@ -386,7 +392,8 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         limitInitialReadAhead = localPair
         let ranges = localPair ? ",initial_request_size=65536,request_size=524288" : ""
         mpv_set_property_string(mpv, "stream-lavf-o", Self.reconnect + ranges)
-        if !configureCache(starting: isPreparing || localPair), isPreparing { return }
+        isInPieces = url.scheme == MPVPlaylist.scheme
+        if !configureCache(starting: isPreparing || localPair || isInPieces), isPreparing { return }
 
         captionLoadGeneration += 1
         activeSidecarID = nil
@@ -395,7 +402,8 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         audioAddRequest &+= 1
         preferredCaptionID = nil
         startedEntryID = nil
-        waitingForPreparedAudio = false
+        // mpv reads a selected sound from its beginning before it seeks to a resume.
+        waitingForPreparedAudio = isInPieces && !isPreparing
         loadedHeaders = headers
         loadedStartPosition = max(0, startPosition)
         loadedQualityLabel = qualityLabel
@@ -404,6 +412,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         firstFrameDisplay.cancel()
         loadStartedAt = CACurrentMediaTime()
         hasDecodedFrame = false
+        isStalled = false
         isActivePlayback = true
         fileLoaded = false
         isPaused = false
@@ -427,13 +436,13 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         }
         mpv_set_property_string(mpv, "start", loadedStartPosition > 0.5 ? String(format: "+%.3f", loadedStartPosition) : "none")
         mpv_set_property_string(mpv, "sid", "no")
-        if !isPreparing { mpv_set_property_string(mpv, "aid", "auto") }
+        if !isPreparing { mpv_set_property_string(mpv, "aid", waitingForPreparedAudio ? "no" : "auto") }
         mpv_set_property_string(mpv, "vid", "auto")
         var speed = Double(desiredRate)
         mpv_set_property(mpv, "speed", MPV_FORMAT_DOUBLE, &speed)
         isPaused = shouldStartPaused() || isPaused
         if isPaused { snapshot.phase = .paused }
-        mpv_set_property_string(mpv, "pause", isPaused ? "yes" : "no")
+        mpv_set_property_string(mpv, "pause", isPaused || waitingForPreparedAudio ? "yes" : "no")
 
         applyLoudness()
 
@@ -476,8 +485,8 @@ public final class MPVPlaybackEngine: PlaybackEngine {
 
     private func resume() {
         guard let mpv else { return }
-        if case .ended = snapshot.phase {
-            runCommand(["seek", "0", "absolute+exact"])
+        if case .ended(let reason) = snapshot.phase {
+            runCommand(["seek", reason == .networkInterruption ? String(snapshot.positionSeconds) : "0", "absolute+exact"])
         }
         if !waitingForPreparedAudio { mpv_set_property_string(mpv, "pause", "no") }
         isPaused = false
@@ -511,6 +520,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         snapshot.positionSeconds = target
         snapshot.isSeeking = true
         seekPending = true
+        isStalled = false
         emitSnapshot(force: true)
         runCommand(["seek", String(format: "%.3f", target), "absolute+exact"])
     }
@@ -542,6 +552,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         isActivePlayback = false
         PlaybackPlatform.clearDisplayMatch(in: surfaceView)
         fileLoaded = false
+        pieceLoader.setPatient(false)
         seekPending = false
         captionLoadGeneration += 1
         activeSidecarID = nil
@@ -718,6 +729,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
             return
         }
         mpv = handle
+        pieceLoader.register(with: handle)
 
         mpv_observe_property(handle, PropTag.timePos.rawValue, "time-pos", MPV_FORMAT_DOUBLE)
         mpv_observe_property(handle, PropTag.duration.rawValue, "duration", MPV_FORMAT_DOUBLE)
@@ -811,10 +823,12 @@ public final class MPVPlaybackEngine: PlaybackEngine {
 
             case MPV_EVENT_PLAYBACK_RESTART:
                 guard isActivePlayback, fileLoaded else { break }
+                startedPlayingAt = CACurrentMediaTime()
                 if seekPending { finishSeek() }
                 if !hasDecodedFrame {
                     startupTiming.firstRestartMs = loadfileElapsedMs()
                     hasDecodedFrame = true
+                    pieceLoader.setPatient(true)
                     let position = getDouble("time-pos")
                     if position.isFinite, position >= 0 { snapshot.positionSeconds = position }
                 }
@@ -903,8 +917,14 @@ public final class MPVPlaybackEngine: PlaybackEngine {
                   let data = property.data?.assumingMemoryBound(to: Int32.self) else { return }
             if data.pointee != 0, fileLoaded, !isPaused, snapshot.phase != .loading {
                 snapshot.phase = .buffering
+                // A start and a seek have little ahead of them.
+                isStalled = isInPieces && CACurrentMediaTime() - startedPlayingAt > 4
             } else {
                 updatePhaseFromPlayer()
+                if data.pointee == 0, isStalled {
+                    isStalled = false
+                    if !isPaused, !pieceLoader.failedJustNow { onSlowNetwork?() }
+                }
             }
             emitSnapshot()
 
@@ -1039,7 +1059,8 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     private func updatePhaseFromPlayer() {
         guard isActivePlayback, fileLoaded, hasDecodedFrame else { return }
         if getFlag("eof-reached") {
-            snapshot.phase = .ended(.verifiedAudioVideoEnd)
+            if case .ended = snapshot.phase { return }
+            handleEndOfFile()
         } else if isPaused {
             snapshot.phase = .paused
         } else if getFlag("paused-for-cache") {
@@ -1054,14 +1075,16 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         headphones.cancelResume()
         let position = getDouble("time-pos")
         if position.isFinite, position >= 0 { snapshot.positionSeconds = position }
-        if !hasDecodedFrame, snapshot.durationSeconds <= 0 {
+        // For mpv, a piece that couldn't be loaded ends the video.
+        let isCut = isInPieces && snapshot.durationSeconds - snapshot.positionSeconds > 5
+        if !hasDecodedFrame, snapshot.durationSeconds <= 0 || isCut {
             fail("The stream ended before playback started.")
             return
         }
         snapshot.isSeeking = false
         seekPending = false
         isPaused = true
-        snapshot.phase = .ended(.verifiedAudioVideoEnd)
+        snapshot.phase = .ended(isCut ? .networkInterruption : .verifiedAudioVideoEnd)
         emitSnapshot(force: true)
     }
 
@@ -1096,7 +1119,9 @@ public final class MPVPlaybackEngine: PlaybackEngine {
                 guard width > 0, height > 0 else { continue }
                 // Each track's own rate, so a 60 fps track keeps its label whether or not it plays.
                 let trackFPS = getDouble("\(prefix)/demux-fps")
-                let frameRate: Double? = trackFPS > 0 ? trackFPS : (selected ? getDouble("container-fps") : nil)
+                let playingFPS = getDouble("container-fps")
+                // The header of a video in pieces names no frame rate.
+                let frameRate: Double? = trackFPS > 0 ? trackFPS : (selected && playingFPS > 0 ? playingFPS : nil)
                 let label = qualityLabel(width: width, height: height, frameRate: frameRate)
                 let track = QualityTrack(id: id, width: width, height: height, bitrate: bitrate, label: label)
                 tracks.append(track)

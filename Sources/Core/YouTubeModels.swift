@@ -14,10 +14,10 @@ public struct YouTubeVideo: Identifiable, Hashable, Codable, Sendable {
     public let descriptionText: String
     public let thumbnailURL: String?
     public let bannerURL: String?
-    public let durationSeconds: Double
+    public internal(set) var durationSeconds: Double
     public let publishedYear: Int?
-    public let publishedLabel: String
-    public let viewCountLabel: String
+    public internal(set) var publishedLabel: String
+    public internal(set) var viewCountLabel: String
     public let chapters: [VideoChapter]
     public let accentHex: String?
     /// True while the video is an ongoing live stream (shows a LIVE badge instead of a duration).

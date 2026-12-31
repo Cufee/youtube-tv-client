@@ -257,6 +257,7 @@ enum PlaybackQueue: Hashable {
 @Observable
 public final class AppState {
     public let publicBrowseClient: PublicYouTubeBrowseClient
+    let numbers = VideoNumbers()
     /// YouTube sign-in and everything the app reads or changes for an account. The app has no
     /// other way to reach YouTube with an account.
     public var youTubeTV: any YouTubeTVClient
@@ -1729,6 +1730,7 @@ public final class AppState {
         try Task.checkCancellation()
         guard !isChangingAccount, asked.accountGeneration == accountGeneration else { throw CancellationError() }
         let enriched = YouTubeTVMapping.enriched(video, metadata: record, details: details)
+        if !enriched.isLive { numbers.note(enriched.id, durationSeconds: enriched.durationSeconds) }
         let related = details.map { details in
             notePlaces(in: details.related.videos, from: asked)
             let videos = YouTubeTVMapping.videos(details.relatedCards, page: details.related)
@@ -1999,6 +2001,7 @@ public final class AppState {
     func startPlayback(video: YouTubeVideo, queue: PlaybackQueue, explicitStartPosition: Double? = nil,
                        retry: PlaybackRetry? = nil) {
         guard !isChangingAccount, isAvailable(video.id, access: video.access) else { return }
+        let video = numbers.filled(video)
         let retryQuality = retry == nil ? nil : chosenQualityLabel ?? playerSnapshot.selectedQualityLabel
         let retryAudio = retryQuality == nil ? nil : lastSelectedAudio
         let retryPaused = retryQuality != nil && (recheckPauseRequested() || playerSnapshot.phase == .paused)
@@ -2050,7 +2053,7 @@ public final class AppState {
             phoneQueueIDs = []
         case .current: break
         }
-        activeQueue = activeQueue.sharingAccess().filter { $0.id == video.id || isVisible($0) }
+        activeQueue = activeQueue.sharingAccess().filter { $0.id == video.id || isVisible($0) }.map(numbers.filled)
         setPlayingVideo(video)
         removeUnavailableFromQueue()
         activeStream = nil
@@ -2187,6 +2190,7 @@ public final class AppState {
                 let named = YouTubeTVMapping.enriched(activeVideo ?? video, metadata: resolved.metadata)
                 setPlayingVideo(named)
                 let duration = max(resolved.durationSeconds, named.durationSeconds)
+                if !named.isLive { numbers.note(named.id, durationSeconds: duration) }
 
                 let effectiveStart: Double
                 if let pendingSeek = pendingLoungeSeekSeconds {
@@ -2853,7 +2857,7 @@ public final class AppState {
         guard
               let index = activeQueue.firstIndex(where: { $0.id == current.id }),
               index + 1 < activeQueue.count else { discardPlaybackPreparation(); return }
-        let next = activeQueue[index + 1]
+        let next = numbers.filled(activeQueue[index + 1])
         guard preparation?.videoID != next.id else { return }
         discardPlaybackPreparation()
         // The library reports no length for live and upcoming streams; neither has a stream to warm.
@@ -2885,6 +2889,9 @@ public final class AppState {
     /// now in use says nothing about this one.
     private func notePlaces(in videos: [YouTubeTVVideo], from request: PageRequest,
                             signedInPage: Bool = false, progress: [YouTubeTVVideo]? = nil) {
+        for video in videos where !video.isLive && !video.isUpcoming {
+            numbers.note(video.id, durationSeconds: video.durationSeconds, views: video.viewCountLabel, published: video.publishedLabel)
+        }
         guard let accountID = activeAccount?.id, request.accountGeneration == accountGeneration else { return }
         var recheck = false
         for video in videos {
@@ -2996,8 +3003,10 @@ public final class AppState {
     private func nameSavedVideos() async {
         var named = false
         for place in savedPlaces where place.needsNames && askedNames.insert(place.videoID).inserted {
-            guard let metadata = try? await youTubeTV.videoMetadata(id: place.videoID, parts: [.player]) else { continue }
-            let video = YouTubeTVMapping.enriched(unnamedVideo(id: place.videoID), metadata: metadata)
+            let metadata = try? await youTubeTV.videoMetadata(id: place.videoID, parts: [.player])
+            var video = YouTubeTVMapping.enriched(unnamedVideo(id: place.videoID), metadata: metadata)
+            // YouTube can refuse the player's answer where a search still finds the video.
+            if video.title.isEmpty, let found = try? await publicBrowseClient.card(id: place.videoID) { video = found }
             guard !video.title.isEmpty else { continue }
             await progressEngine.nameSavedVideo(video, accountID: place.accountID)
             named = true

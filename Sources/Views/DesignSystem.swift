@@ -1439,11 +1439,15 @@ struct VideoCardButton: View {
         }
     }
 
+    /// Feedback and the grid know the video as the feed gave it, so only what is shown is filled in.
+    private var shown: YouTubeVideo { state?.numbers.filled(video) ?? video }
+
     private var menuActions: [TVMenuAction] {
+        let shown = shown
         var actions = [TVMenuAction(title: "Play", systemImage: "play.fill") { onPlayImmediate(video) }]
         if let onOpenDetails {
             actions.append(TVMenuAction(title: "Details", systemImage: "info.circle") {
-                afterMenu { onOpenDetails(video) }
+                afterMenu { onOpenDetails(shown) }
             })
         }
         if let onOpenChannel, video.channel != nil || (resolveChannel != nil && !video.channelTitle.isEmpty) {
@@ -1481,17 +1485,18 @@ struct VideoCardButton: View {
     }
 
     var body: some View {
+        let shown = shown
         Button {
             onSelect(video)
         } label: {
-            VideoCardLabel(video: video, progress: progress, watched: state?.completedVideoIDs.contains(video.id) == true,
+            VideoCardLabel(video: shown, progress: progress, watched: state?.completedVideoIDs.contains(video.id) == true,
                            showsChannel: showsChannel)
         }
         .tvButtonStyle(.borderless)
         .tvFocused($isFocused)
-        .task(id: isFocused && preparesFocusedCards ? video.id : nil) {
+        .task(id: isFocused && preparesFocusedCards && shown.durationSeconds > 0 ? video.id : nil) {
             guard isFocused, preparesFocusedCards else { return }
-            await state?.prepareAfterDwell(video)
+            await state?.prepareAfterDwell(shown)
         }
         .tvPlayPauseCommand {
             onPlayImmediate(video)

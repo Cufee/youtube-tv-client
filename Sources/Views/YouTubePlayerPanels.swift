@@ -26,7 +26,7 @@ struct YouTubePlayerPanel: View {
                 }
             ) { item in
                 VideoCardLabel(
-                    video: item, progress: appState.progressByVideoID[item.id],
+                    video: appState.numbers.filled(item), progress: appState.progressByVideoID[item.id],
                     nowPlaying: item.id == current?.id, watched: appState.completedVideoIDs.contains(item.id)
                 )
                 .accessibilityAddTraits(item.id == current?.id ? .isSelected : [])

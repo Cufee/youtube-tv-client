@@ -90,6 +90,12 @@ public actor PublicYouTubeBrowseClient {
         return try await post(endpoint: "search", body: ["query": trimmed])
     }
 
+    /// The card of one video. TV search answers a quoted ID with little more than that video.
+    func card(id: String) async throws -> YouTubeVideo? {
+        let tv = ["clientName": "TVHTML5", "clientVersion": "7.20261202.16.00"]
+        return try await post(endpoint: "search", body: ["query": "\"\(id)\""], client: tv).videos.first { $0.id == id }
+    }
+
     /// What people search for that starts the way `query` does, from Google's suggestion service
     /// for YouTube. The request names no account: it carries no token and no cookie, whoever is
     /// signed in. Nothing to suggest, or no answer, is an empty list.
@@ -165,7 +171,9 @@ public actor PublicYouTubeBrowseClient {
 
     // MARK: - HTTP Core
 
-    private func post(endpoint: String, body: [String: Any]) async throws -> PublicBrowsePage {
+    private static let web = ["clientName": "WEB", "clientVersion": "2.20261201.00.00"]
+
+    private func post(endpoint: String, body: [String: Any], client context: [String: String] = web) async throws -> PublicBrowsePage {
         let normalized = baseURL.absoluteString.hasSuffix("/") ? baseURL : baseURL.appendingPathComponent("")
         guard var comps = URLComponents(
             url: URL(string: "youtubei/v1/\(endpoint)", relativeTo: normalized)!,
@@ -177,14 +185,7 @@ public actor PublicYouTubeBrowseClient {
         guard let url = comps.url else { throw PublicBrowseError.invalidURL }
 
         var payload = body
-        payload["context"] = [
-            "client": [
-                "clientName": "WEB",
-                "clientVersion": "2.20261201.00.00",
-                "hl": "en",
-                "gl": "US",
-            ]
-        ]
+        payload["context"] = ["client": context.merging(["hl": "en", "gl": "US"]) { value, _ in value }]
 
         var request = URLRequest(url: url, timeoutInterval: 15)
         request.httpMethod = "POST"

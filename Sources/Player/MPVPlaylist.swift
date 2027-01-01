@@ -78,6 +78,12 @@ final class MPVPieceLoader: Sendable {
 
     /// mpv reads it on one thread, and cancels on any.
     private final class Reader: @unchecked Sendable {
+        private static let session = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.urlCache = nil
+            return URLSession(configuration: configuration)
+        }()
+
         private let url: URL
         private let loader: MPVPieceLoader
         private var rest: Data?
@@ -122,7 +128,7 @@ final class MPVPieceLoader: Sendable {
         private func fetch() -> Data? {
             let answer = Mutex<Data?>(nil)
             let done = DispatchSemaphore(value: 0)
-            let task = URLSession.shared.dataTask(with: url) { data, response, _ in
+            let task = Self.session.dataTask(with: url) { data, response, _ in
                 if (response as? HTTPURLResponse)?.statusCode == 200 { answer.withLock { $0 = data } }
                 done.signal()
             }

@@ -97,7 +97,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     private var isStalled = false
     private var nextPrimedFiles: ResolvedStream.PrimedFiles?
     private var limitInitialReadAhead = false
-    private var loadedHeaders: [String: String] = [:]
+    private var loadedURL: URL?
     private var loadedStartPosition: Double = 0
     private var loadedQualityLabel = "Auto"
     private var currentTitle = ""
@@ -404,7 +404,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         startedEntryID = nil
         // mpv reads a selected sound from its beginning before it seeks to a resume.
         waitingForPreparedAudio = isInPieces && !isPreparing
-        loadedHeaders = headers
+        loadedURL = url
         loadedStartPosition = max(0, startPosition)
         loadedQualityLabel = qualityLabel
         currentTitle = title
@@ -434,34 +434,20 @@ public final class MPVPlaybackEngine: PlaybackEngine {
             let fields = headers.map { "\($0.key): \($0.value)" }.joined(separator: ",")
             mpv_set_property_string(mpv, "http-header-fields", fields)
         }
-        mpv_set_property_string(mpv, "start", loadedStartPosition > 0.5 ? String(format: "+%.3f", loadedStartPosition) : "none")
         mpv_set_property_string(mpv, "sid", "no")
-        if !isPreparing { mpv_set_property_string(mpv, "aid", waitingForPreparedAudio ? "no" : "auto") }
         mpv_set_property_string(mpv, "vid", "auto")
         var speed = Double(desiredRate)
         mpv_set_property(mpv, "speed", MPV_FORMAT_DOUBLE, &speed)
         isPaused = shouldStartPaused() || isPaused
         if isPaused { snapshot.phase = .paused }
-        mpv_set_property_string(mpv, "pause", isPaused || waitingForPreparedAudio ? "yes" : "no")
 
         applyLoudness()
 
         openDeadline?.cancel()
         openDeadline = nil
-        // Open both tracks as one file. A synchronous audio-add after FILE_LOADED
-        // blocks the UI while the video-only clock runs ahead. Length-quote signed URLs.
-        var command = ["loadfile", url.absoluteString, "replace"]
-        if let audio = separateAudioChoice?.url.absoluteString {
-            command += ["-1", "audio-files-append=%\(audio.utf8.count)%\(audio)"]
-        }
         startupTiming = DiagnosticsTrace.MPVTiming(resuming: loadedStartPosition > 0.5)
         loadfileStartedAt = CACurrentMediaTime()
-        guard runCommand(command) else {
-            fail("The stream failed to open.")
-            return
-        }
-        // loadfile replaces the playlist. A queued FILE_LOADED can still belong to the old entry.
-        loadedEntryID = getInt64("playlist/0/id")
+        guard openFile() else { return }
         if localPair {
             // A silent socket never triggers FFmpeg's reconnect policy. Only time the
             // open, not decoding, seeking, or subsequent range reads.
@@ -476,6 +462,27 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         updateNowPlaying()
     }
 
+    @discardableResult
+    private func openFile() -> Bool {
+        guard let mpv, let loadedURL else { return false }
+        mpv_set_property_string(mpv, "start", loadedStartPosition > 0.5 ? String(format: "+%.3f", loadedStartPosition) : "none")
+        if !isPreparing { mpv_set_property_string(mpv, "aid", waitingForPreparedAudio ? "no" : "auto") }
+        mpv_set_property_string(mpv, "pause", isPaused || waitingForPreparedAudio ? "yes" : "no")
+        // Open both tracks as one file. A synchronous audio-add after FILE_LOADED
+        // blocks the UI while the video-only clock runs ahead. Length-quote signed URLs.
+        var command = ["loadfile", loadedURL.absoluteString, "replace"]
+        if let audio = separateAudioChoice?.url.absoluteString {
+            command += ["-1", "audio-files-append=%\(audio.utf8.count)%\(audio)"]
+        }
+        guard runCommand(command) else {
+            fail("The stream failed to open.")
+            return false
+        }
+        // loadfile replaces the playlist. A queued FILE_LOADED can still belong to the old entry.
+        loadedEntryID = getInt64("playlist/0/id")
+        return true
+    }
+
     public func play() {
         headphones.cancelResume()
         guard ensureInitialized() else { return }
@@ -486,7 +493,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     private func resume() {
         guard let mpv else { return }
         if case .ended(let reason) = snapshot.phase {
-            runCommand(["seek", reason == .networkInterruption ? String(snapshot.positionSeconds) : "0", "absolute+exact"])
+            go(to: reason == .networkInterruption ? snapshot.positionSeconds : 0)
         }
         if !waitingForPreparedAudio { mpv_set_property_string(mpv, "pause", "no") }
         isPaused = false
@@ -522,7 +529,30 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         seekPending = true
         isStalled = false
         emitSnapshot(force: true)
-        runCommand(["seek", String(format: "%.3f", target), "absolute+exact"])
+        go(to: target)
+    }
+
+    private func go(to target: Double) {
+        // mpv can't go back in a piece it has begun to read, and goes on in the next one.
+        if isInPieces, !fileLoaded || !isBuffered(target) {
+            loadedStartPosition = target
+            fileLoaded = false
+            startedEntryID = nil
+            audioAddRequest &+= 1
+            waitingForPreparedAudio = true
+            if !isPaused { snapshot.phase = .buffering }
+            emitSnapshot(force: true)
+            openFile()
+        } else {
+            runCommand(["seek", String(format: "%.3f", target), "absolute+exact"])
+        }
+    }
+
+    private func isBuffered(_ target: Double) -> Bool {
+        let here = getDouble("time-pos")
+        guard let range = bufferedRanges().first(where: { $0.contains(here) }) else { return false }
+        // The sound's first piece can begin up to its length after the picture's.
+        return range.contains(target) && (range.lowerBound < 1 || target > range.lowerBound + 10)
     }
 
     public func setRate(_ rate: Float) {
@@ -581,9 +611,11 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         pendingSeparateAudio = nil
         audioAddRequest &+= 1
         if let option {
-            if let loaded = mpvAudioTracks().first(where: { $0.externalURL == option.url.absoluteString }) {
+            let loaded = mpvAudioTracks().first { $0.externalURL == option.url.absoluteString }
+            if let loaded, loaded.selected || !isInPieces {
                 mpv_set_property_string(mpv, "aid", loaded.id)
             } else {
+                if let loaded { runCommand(["audio-remove", loaded.id]) }
                 // Opens the language's file off the main thread; the checkmark moves once mpv
                 // reports the new track playing, and a failed open leaves the old one.
                 let arguments = ["audio-add", option.url.absoluteString, "auto", option.label, option.languageCode ?? ""]
@@ -816,6 +848,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
                 }
                 refreshTracks()
                 if let pending = pendingSeparateAudio {
+                    pendingSeparateAudio = nil
                     selectAudioTrack(id: Self.separateTrackID(pending.option))
                 }
                 updatePhaseFromPlayer()
@@ -1421,6 +1454,21 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         guard let mpv, let value = mpv_get_property_string(mpv, name) else { return "" }
         defer { mpv_free(value) }
         return String(cString: value)
+    }
+
+    private func bufferedRanges() -> [ClosedRange<Double>] {
+        func child(_ key: String, of node: mpv_node) -> mpv_node? {
+            guard node.format == MPV_FORMAT_NODE_MAP, let map = node.u.list?.pointee else { return nil }
+            return (0..<Int(map.num)).first { map.keys[$0].map { String(cString: $0) } == key }.map { map.values[$0] }
+        }
+        var state = mpv_node()
+        guard let mpv, mpv_get_property(mpv, "demuxer-cache-state", MPV_FORMAT_NODE, &state) >= 0 else { return [] }
+        defer { mpv_free_node_contents(&state) }
+        guard let ranges = child("seekable-ranges", of: state), ranges.format == MPV_FORMAT_NODE_ARRAY, let list = ranges.u.list?.pointee else { return [] }
+        return (0..<Int(list.num)).compactMap {
+            guard let start = child("start", of: list.values[$0])?.u.double_, let end = child("end", of: list.values[$0])?.u.double_, start <= end else { return nil }
+            return start...end
+        }
     }
 
     private func getDouble(_ name: String) -> Double {

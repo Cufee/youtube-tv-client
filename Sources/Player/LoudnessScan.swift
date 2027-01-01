@@ -1,7 +1,4 @@
 import Foundation
-import Libavcodec
-import Libavformat
-import Libavutil
 import TVPlayerKit
 
 /// Reads an audio track beside playback for its loudness and highest peak.
@@ -122,7 +119,7 @@ final class LoudnessScan: @unchecked Sendable {
         return String(line[start..<end])
     }
 
-    private static func range(in line: Substring) -> Range<Int>? {
+    static func range(in line: Substring) -> Range<Int>? {
         let numbers = line.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
         return numbers.count == 2 ? numbers[1]..<numbers[1] + numbers[0] : nil
     }
@@ -183,7 +180,7 @@ final class LoudnessScan: @unchecked Sendable {
         return piece.data
     }
 
-    fileprivate func read(into bytes: UnsafeMutableRawBufferPointer) -> Int {
+    private func read(into bytes: UnsafeMutableRawBufferPointer) -> Int {
         if data.isEmpty { data = nextPiece() ?? Data() }
         let count = min(data.count, bytes.count)
         data.prefix(count).copyBytes(to: bytes)
@@ -194,69 +191,15 @@ final class LoudnessScan: @unchecked Sendable {
     // MARK: - Measuring
 
     private func measure() -> Result? {
-        var format = avformat_alloc_context()
-        let size: Int32 = 64 << 10
-        var io = avio_alloc_context(av_malloc(Int(size)).assumingMemoryBound(to: UInt8.self), size, 0,
-                                    Unmanaged.passUnretained(self).toOpaque(), readBytes, nil, nil)
-        format?.pointee.pb = io
-        var decoder: UnsafeMutablePointer<AVCodecContext>?
-        var packet = av_packet_alloc()
-        var frame = av_frame_alloc()
-        defer {
-            av_frame_free(&frame)
-            av_packet_free(&packet)
-            avcodec_free_context(&decoder)
-            avformat_close_input(&format)
-            av_free(io?.pointee.buffer)
-            avio_context_free(&io)
-        }
-        // The header says all there is to know. Probing further would only read ahead.
-        guard avformat_open_input(&format, nil, nil, nil) == 0, let format, let packet, let frame,
-              format.pointee.nb_streams == 1, let track = format.pointee.streams[0],
-              let codec = avcodec_find_decoder(track.pointee.codecpar.pointee.codec_id) else { return nil }
-        decoder = avcodec_alloc_context3(codec)
-        guard let decoder, avcodec_parameters_to_context(decoder, track.pointee.codecpar) >= 0,
-              avcodec_open2(decoder, codec, nil) == 0 else { return nil }
-
         var meter: LoudnessMeter?
-        var shape: (rate: Int32, channels: Int32) = (0, 0)
-        var samples: [Float] = []
-        var status: Int32 = 0
-        while status == 0 {
-            status = av_read_frame(format, packet)
-            // Without a packet, this asks for the frames the decoder still holds.
-            avcodec_send_packet(decoder, status == 0 ? packet : nil)
-            av_packet_unref(packet)
-            while avcodec_receive_frame(decoder, frame) == 0 {
-                let now = (frame.pointee.sample_rate, frame.pointee.ch_layout.nb_channels)
-                // More channels are mixed down on the way out, to peaks this can't see.
-                guard frame.pointee.format == AV_SAMPLE_FMT_FLTP.rawValue, 1...2 ~= now.1, meter == nil || now == shape else { return nil }
-                if meter == nil { meter = LoudnessMeter(sampleRate: Double(now.0), channels: now.1 == 1 ? [.both] : [.front, .front]) }
-                shape = now
-                let channels = Int(now.1), count = Int(frame.pointee.nb_samples)
-                samples.removeAll(keepingCapacity: true)
-                guard let planes = frame.pointee.extended_data else { return nil }
-                for i in 0..<count {
-                    for channel in 0..<channels {
-                        planes[channel]!.withMemoryRebound(to: Float.self, capacity: count) { samples.append($0[i]) }
-                    }
-                }
-                samples.withUnsafeBufferPointer { meter?.add($0) }
-            }
+        let isAtEnd = TrackDecoder.decode(reading: read) { samples, _, rate, channels in
+            if meter == nil { meter = LoudnessMeter(sampleRate: rate, channels: channels == 1 ? [.both] : [.front, .front]) }
+            meter?.add(samples)
         }
-        guard !isWhole || !failed && status == endOfFile, let loudness = meter?.integrated, let peak = meter?.truePeak else { return nil }
+        guard let isAtEnd, !isWhole || isAtEnd && !failed, let loudness = meter?.integrated, let peak = meter?.truePeak else { return nil }
         return Result(loudness: loudness, peak: isWhole ? peak : nil)
     }
 }
-
-private func readBytes(_ scan: UnsafeMutableRawPointer?, _ bytes: UnsafeMutablePointer<UInt8>?, _ count: Int32) -> Int32 {
-    let read = Unmanaged<LoudnessScan>.fromOpaque(scan!).takeUnretainedValue()
-        .read(into: UnsafeMutableRawBufferPointer(start: bytes, count: Int(count)))
-    return read > 0 ? Int32(read) : endOfFile
-}
-
-/// FFmpeg's `AVERROR_EOF`, a macro that doesn't reach Swift.
-private let endOfFile: Int32 = -0x20464F45
 
 /// The newest measurements, so that a video plays at its level from the start the next time.
 struct LoudnessMemory {

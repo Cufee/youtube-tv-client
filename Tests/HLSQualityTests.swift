@@ -843,10 +843,10 @@ final class HLSQualityTests: XCTestCase {
     func testAQuietVideoIsSplitForMPVAndAnyOtherKeepsItsPlaylist() async throws {
         try await requireFixture()
         let master = base.appendingPathComponent("media/hls/quality.m3u8")
-        func options(_ lufs: Double?, mixed: Bool = false, raises: Bool = true) async -> ResolvedStream.PlaybackOptions {
+        func options(_ lufs: Double?, mixed: Bool = false, raises: Bool = true, voices: Bool = false) async -> ResolvedStream.PlaybackOptions {
             var source = stream(mixed ? master.appending(queryItems: [.init(name: "mixed", value: "1")]) : master)
             source.loudness = .init(video: lufs, tracks: [])
-            return await source.playbackOptions(raisesVolume: raises)
+            return await source.playbackOptions(raisesVolume: raises, levelsVoices: voices)
         }
         for lufs in [-30, nil] as [Double?] {
             let quiet = try await options(lufs).stream(allowHDR: true)
@@ -860,6 +860,8 @@ final class HLSQualityTests: XCTestCase {
         XCTAssertTrue(loud.primaryFormat.isHLS)
         let unraised = try await options(-30, raises: false).stream(allowHDR: true)
         XCTAssertTrue(unraised.primaryFormat.isHLS)
+        let voices = try await options(-14, raises: false, voices: true).stream(allowHDR: true)
+        XCTAssertTrue(voices.needsAlternateBackend)
         let mixed = await options(-30, mixed: true)
         XCTAssertTrue(try mixed.stream(allowHDR: true).primaryFormat.isHLS)
         XCTAssertTrue(try mixed.stream(allowHDR: false).needsAlternateBackend)

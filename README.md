@@ -29,6 +29,8 @@ On Apple TV, **Settings → HDR → Auto** follows the active display output bef
 
 Videos play at a similar volume, −20 LUFS. Each gets one gain for all of it. On Mac, a limiter holds the few peaks that would pass −1 dBTP. On Apple TV, a quiet video is raised only until its highest peak reaches −1 dBTP. **Settings → Playback & Remote → Level Volume** turns this off.
 
+On Mac, the player's audio options have **Level Voices**. It makes the people in a video about equally loud and applies to every video of that channel.
+
 If you linked a phone before YouTube began requiring a screen secret, **link it again once**. Open **Settings → Phone as Remote → Get a Pairing Code** on the TV. In the YouTube phone app, open **Settings → Watch on TV → Link with TV code** and enter the code. The app saves the new screen identity for future connections. This does not change your signed-in account.
 
 On Mac, local resume positions now belong to each bundle ID. Older builds used a shared cache with no owner information. This version leaves that file untouched and starts a new local history rather than importing another installation’s viewing data. Apple TV updates retain the existing store.

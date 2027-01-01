@@ -88,6 +88,10 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     #if os(macOS)
     private var clockWatch = StoppedClockWatch()
     private var clockWatchTask: Task<Void, Never>?
+    var voices: VoiceLeveler? {
+        didSet { if !isPreparing { MPVSound.voices = voices } }
+    }
+    private var toldPlaceAt: Double = 0
     #endif
     private let pieceLoader = MPVPieceLoader()
     private var isInPieces = false
@@ -186,6 +190,15 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     }
 
     #if os(macOS)
+    /// The kit has to know which sound its gain is for.
+    private func tellPlace() {
+        guard voices != nil, !isPreparing else { return }
+        let place = getDouble("audio-pts")
+        guard place.isFinite else { return }
+        MPVSound.playing(at: place, rate: Double(snapshot.rate))
+        toldPlaceAt = CACurrentMediaTime()
+    }
+
     private func restartStoppedClock() {
         let saysPlaying = snapshot.phase == .playing && !seekPending && !getFlag("core-idle")
         guard clockWatch.needsRestart(position: getDouble("time-pos"), saysPlaying: saysPlaying) else { return }
@@ -261,7 +274,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         snapshot.bufferedSeconds >= min(snapshot.positionSeconds + 2, snapshot.durationSeconds - 1)
     }
 
-    private var separateAudioChoice: MPVSeparateAudio? {
+    var separateAudioChoice: MPVSeparateAudio? {
         separateAudioOptions.first { $0.id == separateAudioChoiceID }
     }
 
@@ -309,6 +322,10 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         currentTitle = title
         currentChannel = channel
         applyLoudness()
+        #if os(macOS)
+        MPVSound.voices = voices
+        MPVSound.seeking(to: loadedStartPosition, rate: Double(rate))
+        #endif
         startAudio()
         // Hold the video clock until FILE_LOADED can select the prepared audio.
         waitingForPreparedAudio = !fileLoaded
@@ -406,6 +423,9 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         waitingForPreparedAudio = isInPieces && !isPreparing
         loadedURL = url
         loadedStartPosition = max(0, startPosition)
+        #if os(macOS)
+        if !isPreparing { MPVSound.seeking(to: loadedStartPosition, rate: Double(desiredRate)) }
+        #endif
         loadedQualityLabel = qualityLabel
         currentTitle = title
         currentChannel = channel
@@ -533,6 +553,9 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     }
 
     private func go(to target: Double) {
+        #if os(macOS)
+        MPVSound.seeking(to: target)
+        #endif
         // mpv can't go back in a piece it has begun to read, and goes on in the next one.
         if isInPieces, !fileLoaded || !isBuffered(target) {
             loadedStartPosition = target
@@ -578,6 +601,9 @@ public final class MPVPlaybackEngine: PlaybackEngine {
             return
         }
         gain.endGlide()
+        #if os(macOS)
+        voices = nil
+        #endif
         headphones.stop()
         isActivePlayback = false
         PlaybackPlatform.clearDisplayMatch(in: surfaceView)
@@ -613,7 +639,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         if let option {
             let loaded = mpvAudioTracks().first { $0.externalURL == option.url.absoluteString }
             if let loaded, loaded.selected || !isInPieces {
-                mpv_set_property_string(mpv, "aid", loaded.id)
+                changeAudio(to: loaded.id)
             } else {
                 if let loaded { runCommand(["audio-remove", loaded.id]) }
                 // Opens the language's file off the main thread; the checkmark moves once mpv
@@ -625,11 +651,18 @@ public final class MPVPlaybackEngine: PlaybackEngine {
                 Task { await DiagnosticsTrace.shared.addNote("mpv audio-add") }
             }
         } else {
-            mpv_set_property_string(mpv, "aid", id ?? "auto")
+            changeAudio(to: id ?? "auto")
         }
         // Settings shows what mpv selected, never the request.
         refreshTracks()
         emitSnapshot(force: true)
+    }
+
+    private func changeAudio(to id: String) {
+        #if os(macOS)
+        MPVSound.seeking(to: getDouble("time-pos"))
+        #endif
+        mpv_set_property_string(mpv, "aid", id)
     }
 
     public func setSidecarCaptionTracks(_ tracks: [CaptionTrack]) {
@@ -857,6 +890,9 @@ public final class MPVPlaybackEngine: PlaybackEngine {
             case MPV_EVENT_PLAYBACK_RESTART:
                 guard isActivePlayback, fileLoaded else { break }
                 startedPlayingAt = CACurrentMediaTime()
+                #if os(macOS)
+                tellPlace()
+                #endif
                 if seekPending { finishSeek() }
                 if !hasDecodedFrame {
                     startupTiming.firstRestartMs = loadfileElapsedMs()
@@ -892,7 +928,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
                 pendingSeparateAudio = nil
                 if event.error >= 0,
                    let track = mpvAudioTracks().first(where: { $0.externalURL == pending.option.url.absoluteString }) {
-                    mpv_set_property_string(mpv, "aid", track.id)
+                    changeAudio(to: track.id)
                 } else {
                     Task { await DiagnosticsTrace.shared.addNote("mpv audio-add failed") }
                 }
@@ -925,6 +961,9 @@ public final class MPVPlaybackEngine: PlaybackEngine {
                 limitInitialReadAhead = false
                 _ = configureCache(starting: false)
             }
+            #if os(macOS)
+            if CACurrentMediaTime() - toldPlaceAt >= 0.25 { tellPlace() }
+            #endif
             refreshSidecarCaption()
             let now = Date()
             if now.timeIntervalSince(lastEmitAt) >= 0.1 {

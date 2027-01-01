@@ -629,8 +629,10 @@ public struct ResolvedStream: Equatable, Codable, Sendable {
     }
 
     /// Keep both selections so turning HDR off never removes the way to turn it back on.
-    /// - Parameter raisesVolume: Whether a quiet video goes to mpv, which can raise it past its peaks.
-    func playbackOptions(raisesVolume: Bool = false) async -> PlaybackOptions {
+    /// - Parameters:
+    ///   - raisesVolume: Whether a quiet video goes to mpv, which can raise it past its peaks.
+    ///   - levelsVoices: Whether any video goes to mpv, whose voices can be levelled.
+    func playbackOptions(raisesVolume: Bool = false, levelsVoices: Bool = false) async -> PlaybackOptions {
         let files = [primaryFormat] + alternateFormats
         let vp9 = PlaybackFormat.menuChoices(files, alternateBackend: true, hdrCapable: true)
         let sdrFiles = files.filter(\.isSDRFile)
@@ -693,17 +695,17 @@ public struct ResolvedStream: Equatable, Codable, Sendable {
                 unrestricted = playlist
                 hasHDR = playlistHDR
             }
-            if raisesVolume, let raised = await separatedToRaise(standardVideo) {
-                if sdr?.primaryFormat.isHLS == true { sdr = raised }
-                if !hasHDR, unrestricted.primaryFormat.isHLS { unrestricted = raised }
+            if raisesVolume || levelsVoices, let separated = await separated(standardVideo, onlyToRaise: !levelsVoices) {
+                if sdr?.primaryFormat.isHLS == true { sdr = separated }
+                if !hasHDR, unrestricted.primaryFormat.isHLS { unrestricted = separated }
             }
         }
         return PlaybackOptions(unrestricted: unrestricted, sdr: sdr, offersHDR: hasHDR && sdr != nil,
                                needsSDRRefresh: needsSDRRefresh)
     }
 
-    /// The same playlist as a picture and a sound that mpv opens side by side, for a video that is too quiet.
-    private func separatedToRaise(_ variants: [AVAssetVariant]) async -> Self? {
+    /// The same playlist as a picture and a sound that mpv opens side by side.
+    private func separated(_ variants: [AVAssetVariant], onlyToRaise: Bool) async -> Self? {
         func text(_ url: URL) async -> String? {
             (try? await URLSession.shared.data(from: url)).map { String(decoding: $0.0, as: UTF8.self) }
         }
@@ -720,7 +722,7 @@ public struct ResolvedStream: Equatable, Codable, Sendable {
             return MPVSeparateAudio(id: "\(index)-hls", url: url.absoluteURL, label: name, languageCode: LoudnessScan.attribute("LANGUAGE", in: sound),
                                     loudness: loudness.tracks.first { $0.name == name }?.lufs)
         }
-        guard let first = audio.first, AudioLoudness.needsRaise(first.loudness ?? loudness.video), let playlist = await text(first.url) else { return nil }
+        guard let first = audio.first, !onlyToRaise || AudioLoudness.needsRaise(first.loudness ?? loudness.video), let playlist = await text(first.url) else { return nil }
         audio = audio.map { .init(id: $0.id, url: MPVPlaylist.address($0.url, of: playlist), label: $0.label, languageCode: $0.languageCode, loudness: $0.loudness) }
         let video = variants.enumerated().compactMap { index, variant -> PlaybackFormat? in
             guard let picture = variant.videoAttributes else { return nil }

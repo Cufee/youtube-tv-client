@@ -36,6 +36,9 @@ final class PlaybackPreparation {
     private var start: Double?
     private(set) var native: PreparedAVPlayer?
     private(set) var alternate: MPVPlaybackEngine?
+    #if os(macOS)
+    private(set) var voices: VoiceFeed?
+    #endif
 
     var readyToPlay: Bool {
         if let native { return native.positioned && native.item.status == .readyToPlay }
@@ -44,7 +47,8 @@ final class PlaybackPreparation {
 
     init(video: YouTubeVideo, accountID: String?, accountGeneration: Int, owner: UUID,
          resolver: any StreamResolver, progress: WatchProgressEngine, accountPlace: AccountPlace?,
-         explicitStart: Double?, displayedProgress: WatchProgressRecord?, allowHDR: Bool, raisesVolume: Bool) {
+         explicitStart: Double?, displayedProgress: WatchProgressRecord?, allowHDR: Bool, raisesVolume: Bool,
+         levelsVoices: @escaping @MainActor (ResolvedStream) -> Bool) {
         videoID = video.id
         self.accountID = accountID
         self.accountGeneration = accountGeneration
@@ -67,7 +71,7 @@ final class PlaybackPreparation {
             }
             try Task.checkCancellation()
             guard stream.videoID == video.id, stream.isFresh() else { return nil }
-            let options = await stream.playbackOptions(raisesVolume: raisesVolume)
+            let options = await stream.playbackOptions(raisesVolume: raisesVolume, levelsVoices: levelsVoices(stream))
             try Task.checkCancellation()
             return Source(resolved: stream, options: options)
         }
@@ -90,6 +94,9 @@ final class PlaybackPreparation {
                 let player = MPVPlaybackEngine()
                 player.prepare(stream: stream, startPosition: position)
                 alternate = player
+                #if os(macOS)
+                if levelsVoices(stream) { voices = VoiceFeed(stream, track: nil, from: position) }
+                #endif
             } else {
                 native = PreparedAVPlayer(stream: stream, startPosition: position)
             }

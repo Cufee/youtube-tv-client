@@ -291,6 +291,8 @@ public final class AppState {
     private(set) var hideMovies: Bool
     public var sponsorBlockEnabled: Bool = true
     public private(set) var levelsVolume = true
+    /// The channels whose videos play with level voices.
+    private var voiceChannels: Set<String> = []
     public var sponsorBlockCategories: Set<SponsorBlockCategory> = SponsorBlockCategory.defaultEnabled
 
     // Home Public Browse Shelves (always available, signed out or signed in)
@@ -461,6 +463,9 @@ public final class AppState {
     /// From this viewing's first answer, because what plays must not change volume.
     private var loudness: AudioLoudness?
     @ObservationIgnored private lazy var loudnessMemory = LoudnessMemory(defaults: defaults)
+    #if os(macOS)
+    @ObservationIgnored private var voices: VoiceFeed?
+    #endif
     /// The one read of the playing track in this viewing, also once it is over.
     @ObservationIgnored private var loudnessScan: (track: AudioLoudness.Track, scan: LoudnessScan)?
     private var lastSponsorSkip: (end: Double, at: Date)?
@@ -542,6 +547,7 @@ public final class AppState {
         self.hideLiveContent = defaults.bool(forKey: "filter_hide_live")
         self.hideMovies = defaults.object(forKey: "filter_hide_movies") as? Bool ?? true
         self.levelsVolume = defaults.object(forKey: "level_volume") as? Bool ?? true
+        self.voiceChannels = Set(defaults.stringArray(forKey: "level_voices_channels") ?? [])
         if defaults.object(forKey: "sponsorblock_enabled") != nil {
             self.sponsorBlockEnabled = defaults.bool(forKey: "sponsorblock_enabled")
         } else {
@@ -842,7 +848,13 @@ public final class AppState {
         if preference == .automatic { defaults.removeObject(forKey: "allow_hdr") }
         else { defaults.set(preference == .on, forKey: "allow_hdr") }
         guard previous != allowHDR, offersHDR, !isResolvingPlayback,
-              let stream = try? playbackOptions?.stream(allowHDR: allowHDR), let video = activeVideo else { return }
+              let stream = try? playbackOptions?.stream(allowHDR: allowHDR) else { return }
+        continuePlayback(in: stream)
+    }
+
+    /// Goes on at the same place with the viewer's choices, in another player if this delivery needs one.
+    private func continuePlayback(in stream: ResolvedStream) {
+        guard let video = activeVideo else { return }
         let snapshot = playerSnapshot
         let oldEngine = playbackEngine
         activeStream = stream
@@ -869,6 +881,45 @@ public final class AppState {
     func setStillWatchingLimit(_ limit: StillWatchingLimit) {
         stillWatchingLimit = limit
         defaults.set(limit.rawValue, forKey: "still_watching_after")
+    }
+
+    /// Whether the playing video's channel has level voices. Nil where they can't be levelled.
+    public var levelsVoices: Bool? {
+        #if os(macOS)
+        guard let video = activeVideo, !video.isLive, !video.channelID.isEmpty,
+              let stream = activeStream, stream.primaryFormat.url.host == "127.0.0.1",
+              // HDR playlists stay in AVPlayer.
+              stream.needsAlternateBackend || stream.primaryFormat.isHLS && !(allowHDR && offersHDR) else { return nil }
+        return voiceChannels.contains(video.channelID)
+        #else
+        return nil
+        #endif
+    }
+
+    private func levelsVoices(of stream: ResolvedStream, _ video: YouTubeVideo) -> Bool {
+        // A shared video's card can name another of its channels.
+        voiceChannels.contains(stream.metadata?.channelID ?? video.channelID)
+    }
+
+    public func setLevelsVoices(_ enabled: Bool) {
+        #if os(macOS)
+        guard let current = levelsVoices, current != enabled, let video = activeVideo, let stream = activeStream else { return }
+        if enabled { voiceChannels.insert(video.channelID) } else { voiceChannels.remove(video.channelID) }
+        defaults.set(voiceChannels.sorted(), forKey: "level_voices_channels")
+        discardPlaybackPreparation()
+        if playbackStage == .playback { prepareNextInQueue() }
+        guard enabled, !stream.needsAlternateBackend else { return followVoices(playerSnapshot) }
+        let attempt = playbackAttempt
+        Task {
+            let options = await (playbackOptions?.unrestricted ?? stream).playbackOptions(levelsVoices: true)
+            guard attempt == playbackAttempt, !isResolvingPlayback, levelsVoices == true,
+                  let separated = try? options.stream(allowHDR: allowHDR), separated.needsAlternateBackend else { return }
+            playbackOptions = options
+            let position = playerSnapshot.positionSeconds
+            continuePlayback(in: separated)
+            startVoices(in: separated, at: position)
+        }
+        #endif
     }
 
     public func setLevelsVolume(_ enabled: Bool) {
@@ -1941,7 +1992,8 @@ public final class AppState {
             video: video, accountID: activeAccount?.id, accountGeneration: accountGeneration, owner: owner,
             resolver: streamResolver, progress: progressEngine,
             accountPlace: activeAccount == nil ? nil : accountPlaces[video.id],
-            explicitStart: start, displayedProgress: progressByVideoID[video.id], allowHDR: allowHDR, raisesVolume: raisesVolume
+            explicitStart: start, displayedProgress: progressByVideoID[video.id], allowHDR: allowHDR, raisesVolume: raisesVolume,
+            levelsVoices: { [weak self] in self?.levelsVoices(of: $0, video) ?? false }
         )
         ProfileTrace.event("preparing")
         return true
@@ -2050,6 +2102,9 @@ public final class AppState {
         lastSelectedAudio = retryAudio
         if retry == nil { loudness = nil }
         stopLoudnessScan()
+        #if os(macOS)
+        voices = nil
+        #endif
         linkedVideoID = nil
         refreshDisplayOutput()
         playbackOptions = nil
@@ -2157,7 +2212,8 @@ public final class AppState {
                     }
                     guard isStillThisStart() else { return }
                     // After a failure, AVPlayer plays a quiet video too.
-                    options = await resolved.playbackOptions(raisesVolume: raisesVolume && retry == nil)
+                    options = await resolved.playbackOptions(raisesVolume: raisesVolume && retry == nil,
+                                                            levelsVoices: levelsVoices(of: resolved, video) && retry == nil)
                 }
                 guard isStillThisStart() else { return }
                 // An expired playlist can still have valid SDR variants. Renew a failed read
@@ -2173,7 +2229,7 @@ public final class AppState {
                         failure.withLock { $0 = report }
                     }
                     guard isStillThisStart() else { return }
-                    options = await resolved.playbackOptions(raisesVolume: raisesVolume)
+                    options = await resolved.playbackOptions(raisesVolume: raisesVolume, levelsVoices: levelsVoices(of: resolved, video))
                     guard isStillThisStart() else { return }
                 }
                 let resolveMs = Int((CACurrentMediaTime() - resolving) * 1000)
@@ -2259,6 +2315,10 @@ public final class AppState {
                 }
                 if let warmedMPV {
                     ProfileTrace.event("adopt")
+                    #if os(macOS)
+                    voices = prepared?.voices
+                    warmedMPV.voices = voices?.leveler
+                    #endif
                     warmedMPV.promote(title: named.title, channel: named.channelTitle, rate: rate,
                                       shouldStartPaused: recheckPauseRequested)
                 } else {
@@ -2271,6 +2331,9 @@ public final class AppState {
                     (playbackEngine as? MPVPlaybackEngine)?.setSeparateAudio(
                         streamToPlay.separateAudio, preferredLanguage: retryAudio?.languageCode, primedFiles: streamToPlay.selectedPrimedFiles
                     )
+                    #if os(macOS)
+                    if levelsVoices(of: resolved, video) { startVoices(in: streamToPlay, at: startPosition) }
+                    #endif
                     playbackEngine.load(
                         url: streamToPlay.primaryFormat.url,
                         headers: streamToPlay.primaryFormat.headers,
@@ -2387,6 +2450,30 @@ public final class AppState {
         }
         loudnessScan?.scan.setAllowed([.playing, .paused].contains(snap.phase) && !snap.isSeeking && playbackEngine.hasSpareBuffer)
     }
+
+    #if os(macOS)
+    private func startVoices(in stream: ResolvedStream, at position: Double) {
+        guard let mpv = playbackEngine as? MPVPlaybackEngine else { return }
+        voices = VoiceFeed(stream, track: mpv.separateAudioChoice?.label, from: position)
+        mpv.voices = voices?.leveler
+    }
+
+    private func followVoices(_ snap: PlaybackSnapshot) {
+        guard let mpv = playbackEngine as? MPVPlaybackEngine else {
+            voices = nil
+            return
+        }
+        if levelsVoices == true, let stream = activeStream {
+            if let track = snap.audioTracks.first(where: { $0.id == snap.selectedAudioTrackID })?.label, track != voices?.track {
+                voices = VoiceFeed(stream, track: track, from: snap.positionSeconds)
+            }
+            voices?.follow(snap.positionSeconds)
+        } else {
+            voices = nil
+        }
+        if mpv.voices !== voices?.leveler { mpv.voices = voices?.leveler }
+    }
+    #endif
 
     private func stopLoudnessScan() {
         loudnessScan?.scan.cancel()
@@ -2571,6 +2658,9 @@ public final class AppState {
         handoffHeadphones.stop()
         playbackEngine.stop()
         stopLoudnessScan()
+        #if os(macOS)
+        voices = nil
+        #endif
         playerSnapshot = PlaybackSnapshot()
         lastSelectedAudio = nil
         activeVideo = nil
@@ -2654,6 +2744,9 @@ public final class AppState {
         }
 
         measureLoudness(snap)
+        #if os(macOS)
+        followVoices(snap)
+        #endif
 
         // While the player seeks, its place is the one it was asked for. The first place it
         // gives after that is where it landed, and what is watched next counts from there.

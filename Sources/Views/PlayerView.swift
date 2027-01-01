@@ -136,6 +136,8 @@ final class YouTubePlayerSession: PlayerSession, PlayerEngine {
     func selectSubtitleTrack(id: String?) { app.playbackEngine.selectCaptionTrack(id: id) }
     var playbackRate: Float { snapshot.rate }
     func setPlaybackRate(_ rate: Float) { app.setPlaybackRate(rate) }
+    var levelsVoices: Bool? { app.levelsVoices }
+    func setLevelsVoices(_ on: Bool) { app.setLevelsVoices(on) }
 
     var startingTitles: PlayerTitles { PlayerTitles(title: video.channelTitle, subtitle: video.title) }
     var playingItemID: String? { video.id }

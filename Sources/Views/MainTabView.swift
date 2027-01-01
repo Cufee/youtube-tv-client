@@ -72,6 +72,7 @@ enum MainTab: String, CaseIterable, Hashable, Identifiable {
 struct MainTabView: View {
     @Bindable var appState: AppState
     @State private var selectedTab: MainTab = .home
+    @State private var playerChannel: YouTubeChannel?
     @FocusState private var focusedRailTab: MainTab?
     /// The page control that has focus, by identifier, for those bound to it, and the control
     /// Right from the rail returns to (see `PageFocusModel`).
@@ -130,6 +131,9 @@ struct MainTabView: View {
         ZStack(alignment: .topLeading) {
             PageStack {
                 tabRoot(selectedTab)
+                    .pageDestination(item: $playerChannel) { channel in
+                        ChannelDetailView(appState: appState, channel: channel)
+                    }
                     // Back at a page's root returns to the rail (pushed screens still pop first),
                     // so a destination never strands the remote inside its content.
                     .tvExitCommand(focusModel.backLeavesFrom != nil ? nil : {
@@ -198,6 +202,7 @@ struct MainTabView: View {
             }
         }
         .onChange(of: selectedTab) { _, _ in
+            playerChannel = nil
             pageFallback = nil
             focusModel.reset()
             pushedPages = []
@@ -246,7 +251,14 @@ struct MainTabView: View {
             yieldRailToPage()
         }
         #endif
-        .modifier(PlayerCover(appState: appState))
+        .modifier(PlayerCover(appState: appState) { channel in
+            // Playing an upload from this page already returns here on dismissal.
+            guard playerChannel?.id != channel.id else { return }
+            #if os(tvOS)
+            yieldRailToPage()
+            #endif
+            playerChannel = channel
+        })
     }
 
     /// Keeps focus off the rail so that it starts in the page: with the rail out of reach, the
@@ -389,6 +401,7 @@ struct MainTabView: View {
     }
 
     private func resetTabNavigation() {
+        playerChannel = nil
         focusModel.reset()
         pushedPages = []
         reloadCount += 1
@@ -597,6 +610,19 @@ private struct VideoActionAlert: ViewModifier {
 /// playback does not update the shell and, with it, the page under the player.
 private struct PlayerCover: ViewModifier {
     let appState: AppState
+    let showChannel: (YouTubeChannel) -> Void
+    @State private var pendingChannel: YouTubeChannel?
+
+    private func openChannel(_ channel: YouTubeChannel) {
+        pendingChannel = channel
+        appState.exitPlayback()
+    }
+
+    private func playerDismissed() {
+        guard let pendingChannel else { return }
+        self.pendingChannel = nil
+        showChannel(pendingChannel)
+    }
 
     // Switching queue items must not dismiss and re-present the remote's focus host.
     private struct Presentation: Identifiable {
@@ -610,16 +636,16 @@ private struct PlayerCover: ViewModifier {
             set: { if $0 == nil, appState.activeVideo != nil { appState.exitPlayback() } }
         )
         #if os(tvOS)
-        content.fullScreenCover(item: presentation) { item in
-            PlayerView(appState: appState, video: item.video)
+        content.fullScreenCover(item: presentation, onDismiss: playerDismissed) { item in
+            PlayerView(appState: appState, video: item.video, openChannel: openChannel)
         }
         .transaction(value: presentation.wrappedValue != nil) { transaction in
             if presentation.wrappedValue != nil { transaction.disablesAnimations = true }
         }
         #else
         let isPresented = Binding(get: { presentation.wrappedValue != nil }, set: { if !$0 { presentation.wrappedValue = nil } })
-        content.tvCover(isPresented: isPresented) {
-            if let video = appState.presentedVideo { PlayerView(appState: appState, video: video) }
+        content.tvCover(isPresented: isPresented, onDismiss: playerDismissed) {
+            if let video = appState.presentedVideo { PlayerView(appState: appState, video: video, openChannel: openChannel) }
         }
         #endif
     }

@@ -6,8 +6,8 @@ struct PlayerView: View {
     @State private var session: YouTubePlayerSession
     @Environment(\.scenePhase) private var scenePhase
 
-    init(appState: AppState, video: YouTubeVideo) {
-        _session = State(initialValue: YouTubePlayerSession(app: appState, video: video))
+    init(appState: AppState, video: YouTubeVideo, openChannel: @escaping (YouTubeChannel) -> Void) {
+        _session = State(initialValue: YouTubePlayerSession(app: appState, video: video, openChannel: openChannel))
     }
 
     var body: some View {
@@ -19,6 +19,9 @@ struct PlayerView: View {
             YouTubePlayerOverlay(appState: session.app, model: model)
                 .onAppear { session.app.playerControls = model }
                 .task(id: session.nextVideo?.id) { await session.countDown() }
+                .task(id: session.isAwaitingFirstFrame ? nil : session.playingItemID) {
+                    if !session.isAwaitingFirstFrame { await session.loadChannelIcon() }
+                }
         }
         // Reveal the picture on the first frame instead of fading the opaque loading artwork over it for 400 ms.
         #if os(tvOS)
@@ -62,6 +65,8 @@ private struct VideoReveal: ViewModifier {
 final class YouTubePlayerSession: PlayerSession, PlayerEngine {
     let app: AppState
     private let initialVideo: YouTubeVideo
+    private let openChannel: ((YouTubeChannel) -> Void)?
+    private var loadedChannel: (videoID: String, channel: YouTubeChannel)?
     private let commands = PlayerMediaCommands()
     private var pauseOnStart = false
     private var backgrounded = false
@@ -71,9 +76,10 @@ final class YouTubePlayerSession: PlayerSession, PlayerEngine {
     #endif
     private(set) var autoNextPhase: PlayerAutoNextPhase = .idle
 
-    init(app: AppState, video: YouTubeVideo) {
+    init(app: AppState, video: YouTubeVideo, openChannel: ((YouTubeChannel) -> Void)? = nil) {
         self.app = app
         initialVideo = video
+        self.openChannel = openChannel
     }
 
     private var video: YouTubeVideo { app.activeVideo ?? initialVideo }
@@ -209,6 +215,38 @@ final class YouTubePlayerSession: PlayerSession, PlayerEngine {
         guard let frame = app.activeStream?.storyboard?.frame(at: seconds) else { return nil }
         return AnyView(StoryboardFrameView(frame: frame))
     }
+
+    private var channel: YouTubeChannel? {
+        if let loadedChannel, loadedChannel.videoID == video.id,
+           video.channelID.isEmpty || video.channelID == loadedChannel.channel.id {
+            return loadedChannel.channel
+        }
+        return video.channel
+    }
+
+    /// Some cards omit the avatar or even the owner. Do extra lookups only after the first frame.
+    func loadChannelIcon() async {
+        let item = video
+        guard channel?.avatarURL == nil, let owner = await app.channel(for: item), !Task.isCancelled else { return }
+        loadedChannel = (item.id, owner)
+        guard owner.avatarURL == nil else { return }
+        if let known = app.subscribedChannels.first(where: { $0.id == owner.id && $0.avatarURL != nil })
+            ?? app.featuredChannels.first(where: { $0.id == owner.id && $0.avatarURL != nil }) {
+            loadedChannel = (item.id, known)
+            return
+        }
+        guard let header = try? await app.youTubeTV.channelMetadata(id: owner.id), !Task.isCancelled else { return }
+        loadedChannel = (item.id, YouTubeTVMapping.channelPage(owner, header: header, uploads: nil).channel)
+    }
+
+    var leadingAction: PlayerActionButton? {
+        guard let channel, let openChannel else { return nil }
+        let artwork = channel.avatarURL(pixels: 120).map { TVArtwork(url: $0) }
+        return PlayerActionButton(title: "Open Channel", symbol: "person.crop.circle", artwork: artwork) {
+            openChannel(channel)
+        }
+    }
+
     private var hasQueue: Bool { app.activeQueue.contains { $0.id != video.id } }
     var downPanel: PlayerPanel? {
         if hasQueue { return .custom("queue") }

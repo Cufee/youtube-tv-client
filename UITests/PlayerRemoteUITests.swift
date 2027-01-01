@@ -427,6 +427,32 @@ final class PlayerRemoteUITests: XCTestCase {
         return parts.count == 2 ? parts[0] * 60 + parts[1] : nil
     }
 
+    func testOpenChannelBesideSettingsAndBackToTheVideoCard() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--fixture-url", fixtureURL, "--auto-account", "acct_a", "--home-default", "--reset-progress"]
+        app.launch()
+        let card = app.buttons["grid_home_recommendations_vid_alpine_4k"]
+        XCTAssertTrue(waitFor(timeout: 15) { card.hasFocus })
+        let upload = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'grid_chan_UC_cinema_fixture_000001_'")).firstMatch
+
+        // Open it from Home, then again from the channel's own upload. One Back should still reach Home.
+        for _ in 0..<2 {
+            press(.select)
+            XCTAssertTrue(waitFor(timeout: 15) { inPlayer(app) && !app.descendants(matching: .any)["player.loading"].exists })
+            press(.up)
+            focusHUDButton(app, optionsButton)
+            press(.left)
+            let channel = app.buttons["player.hud.leadingAction"]
+            XCTAssertTrue(waitFor(timeout: 3) { channel.hasFocus })
+            XCTAssertEqual(channel.label, "Open Channel")
+            capture("player_open_channel")
+            press(.select)
+            XCTAssertTrue(waitFor(timeout: 10) { !inPlayer(app) && upload.exists && upload.hasFocus })
+        }
+        press(.menu)
+        XCTAssertTrue(waitFor(timeout: 5) { card.hasFocus })
+    }
+
     func testBackAndUpReturnToCustomPanelButtons() {
         let app = launchChapteredVideo()
         press(.playPause)

@@ -23,6 +23,35 @@ final class PlayerUXTests: XCTestCase {
         )
     }
 
+    @MainActor func testChannelButtonFollowsTheCurrentVideoAndItsArtwork() async throws {
+        let name = "PlayerUXTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        let app = AppState(defaults: defaults)
+        var first = video("a")
+        first.channelAvatarURL = "https://yt3.ggpht.com/avatar=s88-c"
+        app.activeVideo = first
+        var opened: YouTubeChannel?
+        let session = YouTubePlayerSession(app: app, video: first) { opened = $0 }
+        let button = try XCTUnwrap(session.leadingAction)
+        XCTAssertEqual(button.artwork?.url, "https://yt3.ggpht.com/avatar=s120-c")
+
+        app.activeVideo = video("b")
+        let next = try XCTUnwrap(session.leadingAction)
+        XCTAssertNil(next.artwork)
+        XCTAssertEqual(next.symbol, "person.crop.circle")
+        next.action()
+        XCTAssertEqual(opened?.id, "UCb")
+
+        app.subscribedChannels = [YouTubeChannel(id: "UCb", title: "Channel b", avatarURL: "https://example.org/b.png")]
+        await session.loadChannelIcon()
+        XCTAssertEqual(session.leadingAction?.artwork?.url, "https://example.org/b.png")
+
+        app.activeVideo = video("c")
+        app.activeVideo?.channelID = ""
+        XCTAssertNil(session.leadingAction)
+    }
+
     // MARK: Up Next eligibility
 
     @MainActor func testChannelDownNamesPreviousOnlyWhileItWouldPlay() {
